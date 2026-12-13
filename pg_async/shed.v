@@ -145,6 +145,22 @@ const describe_len = 1 + 4 + 1 + 1
 const execute_len = 1 + 4 + 1 + 4
 const sync_len = 1 + 4
 
+// unnamed_tail is the Describe, Execute and Sync every submit ends with, for
+// the unnamed portal and no row cap: what write_describe_portal(buf, ''),
+// write_execute(buf, '', 0) and write_sync(buf) append (shed_test checks it).
+// Each submit copies it with one push_many instead of writing its 22 bytes one
+// at a time; a batch copies its first unnamed_de_len bytes per statement, then
+// the Sync once.
+const unnamed_de_len = describe_len + execute_len
+const unnamed_tail_len = unnamed_de_len + sync_len
+// vfmt off
+const unnamed_tail = [
+	u8(`D`), 0, 0, 0, 6, `P`, 0, // Describe: length 6, portal, '' (NUL)
+	`E`, 0, 0, 0, 9, 0, 0, 0, 0, 0, // Execute: length 9, '' (NUL), max rows 0
+	`S`, 0, 0, 0, 4, // Sync: length 4
+]!
+// vfmt on
+
 // query_frame_len is the size of the wire frame async_submit and submit
 // write for this query: what acquire_pipelined_for needs to know. It
 // serializes nothing.
@@ -230,9 +246,7 @@ pub fn (mut c PgConn) submit(query_text string, params []?[]u8) ! {
 	c.reset_scratch()
 	write_parse(mut c.submit_scratch, '', query_text)
 	write_bind(mut c.submit_scratch, '', '', params)
-	write_describe_portal(mut c.submit_scratch, '')
-	write_execute(mut c.submit_scratch, '', 0)
-	write_sync(mut c.submit_scratch)
+	unsafe { c.submit_scratch.push_many(&unnamed_tail[0], unnamed_tail_len) }
 	return c.queue_scratch()
 }
 
@@ -247,10 +261,9 @@ pub fn (mut c PgConn) submit_batch(stmts []Stmt) ! {
 	for s in stmts {
 		write_parse(mut c.submit_scratch, '', s.sql)
 		write_bind(mut c.submit_scratch, '', '', s.params)
-		write_describe_portal(mut c.submit_scratch, '')
-		write_execute(mut c.submit_scratch, '', 0)
+		unsafe { c.submit_scratch.push_many(&unnamed_tail[0], unnamed_de_len) }
 	}
-	write_sync(mut c.submit_scratch)
+	unsafe { c.submit_scratch.push_many(&unnamed_tail[unnamed_de_len], sync_len) }
 	return c.queue_scratch()
 }
 
