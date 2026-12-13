@@ -49,7 +49,7 @@ jobs:
       - name: Set up V
         uses: ./.github/actions/setup-v
       - name: No EventLoop memdup in the workers (vlang/v#34103)
-        run: sh scripts/check_no_eventloop_heap_copy.sh
+        run: bash scripts/check_no_eventloop_heap_copy.sh
 
   doc-coverage:
     if: github.event_name == 'pull_request'
