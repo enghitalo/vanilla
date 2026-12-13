@@ -106,9 +106,12 @@ Content-Length: 41
   `getpeername` syscall, no allocation), and passes it to `real_client_ip`.
   That function takes the peer as a parameter, so the tests drive every
   branch with injected peers.
-- **CIDRs parsed once.** `parse_cidrs` turns `trusted_proxies` into
-  pre-masked `Cidr` pairs at module init; per request, `ip_in_cidrs` is a
-  mask-and-compare on the `u32`. Real masking gets ranges
+- **CIDRs parsed once, strictly.** `parse_cidrs` turns `trusted_proxies` into
+  `Cidr` pairs at module init and panics on a malformed entry: the prefix is
+  0-32 with no leading zero and nothing after it, and no address bit may be
+  set below it (`'127.0.0.1/3'` or `'10.0.0.0/0'` is a typo, not a range to
+  trust; write `'0.0.0.0/0'` to really trust everyone). Per request,
+  `ip_in_cidrs` is a mask-and-compare on the `u32`. Real masking gets ranges
   right: `10.1.2.3` is inside `10.0.0.0/8`, and `172.16.0.0/12` spans up to
   `172.31.255.255`. A hop that is not an IPv4 address never matches a trusted
   network.

@@ -106,7 +106,10 @@ sleep 1; for i in $(seq 12); do curl -s -o /dev/null -w '%{http_code} ' localhos
   [examples/proxy_aware](../proxy_aware/).
 - **`trusted_proxies` is empty by default**, so nothing is trusted until you
   list your own proxies as CIDRs (e.g. `'127.0.0.1/32'` for nginx on the same
-  host). `parse_cidrs` turns them into masks once at init.
+  host). `parse_cidrs` turns them into masks once at init and panics on a
+  malformed entry: the prefix is 0-32 with no leading zero and nothing after
+  it, and no address bit may be set below it (`'127.0.0.1/3'` is a typo, not
+  `96.0.0.0/3`).
 - **Bounded state.** A bucket that has refilled to capacity is identical to a
   new one, so `sweep` drops those at most once per refill period. On top of
   that `max_buckets` (100,000) caps the table and fails **closed**: a new
