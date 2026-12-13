@@ -243,7 +243,7 @@ fn kq_run_cont(mut reactor KqReactor, kq int, watch KqWatch, ext_fd int, ready_e
 		reactor:   unsafe { voidptr(&reactor) }
 		register:  kqueue_async_register
 	}
-	match watch.cont(mut conn.out, ext_fd, ready_err, watch.udata, state, mut event_loop) {
+	match call_wake(watch.cont, mut conn.out, ext_fd, ready_err, watch.udata, state, mut event_loop) {
 		.done {
 			response.send_response(watch.client_fd, conn.out.data, conn.out.len) or {
 				kq_close(mut reactor, kq, watch.client_fd)

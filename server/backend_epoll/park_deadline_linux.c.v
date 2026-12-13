@@ -270,7 +270,7 @@ fn on_park_timeout(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, li
 	// of the same fd (keep waiting, with a new deadline) updates it in place:
 	// a slot in a pipelined queue, a caller-owned fd, the client's own socket.
 	core.set_queue_file_allowed(false) // no file from a continuation (on_watch_ready)
-	step := cont(mut cs.write_buf, ext_fd, false, udata, state, mut event_loop)
+	step := call_wake(cont, mut cs.write_buf, ext_fd, false, udata, state, mut event_loop)
 	core.set_queue_file_allowed(true)
 	if !owned && (step != .suspend || event_loop.last_watched != ext_fd) {
 		retire_watch(mut reactor, epoll_fd, ext_fd, fd)

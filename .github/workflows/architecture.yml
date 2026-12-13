@@ -8,6 +8,8 @@ name: Architecture
 # stays so (pull requests only: it compares with the base). And one from #383:
 # every `fn C.` declaration of a C function returns the same type, since V
 # types all of a program's calls to it by one of them.
+# And one from vlang/v#34103: the workers' EventLoop locals stay on the stack
+# in the -prod C (callbacks go through call_wake / call_handler).
 
 on:
   push:
@@ -38,6 +40,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: One return type per C function (#383)
         run: sh scripts/check_c_fn_decls.sh
+
+  eventloop-stack:
+    runs-on: ubuntu-latest
+    name: EventLoop stays on the stack (-prod C)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up V
+        uses: ./.github/actions/setup-v
+      - name: No EventLoop memdup in the workers (vlang/v#34103)
+        run: sh scripts/check_no_eventloop_heap_copy.sh
 
   doc-coverage:
     if: github.event_name == 'pull_request'

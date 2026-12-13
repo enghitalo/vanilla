@@ -571,7 +571,8 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 		// Only last_watched can be dirtied between iterations (iou_register_watch
 		// is the sole runtime writer during an initial call).
 		event_loop.last_watched = -1
-		step := env.h(req, mut conn.response_buffer, conn.fd, env.state, mut event_loop)
+		step := call_handler(env.h, req, mut conn.response_buffer, conn.fd, env.state, mut
+			event_loop)
 		if qb := core.take_queued_buf() {
 			pend = qb.ptr
 			pend_len = qb.len
@@ -670,7 +671,7 @@ fn iou_start_body_drain(mut env IouEnv, mut conn io_uring.Connection, total int,
 	head := buf_view(conn.read_buf, 0, head_len)
 	core.set_queue_buf_allowed(false)
 	mut event_loop := iou_event_loop(mut env, conn.fd)
-	if env.h(head, mut conn.response_buffer, conn.fd, env.state, mut event_loop) != .done {
+	if call_handler(env.h, head, mut conn.response_buffer, conn.fd, env.state, mut event_loop) != .done {
 		// suspend/close on a streamed-body head is unsupported (as on epoll):
 		// answer 400 and condemn. The handler may ALREADY have registered a watch
 		// (armed poll + submitted query) before suspending — tear it down, or the
@@ -776,7 +777,8 @@ fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active
 	iou_unpark(env.worker, mut *conn)
 	env.cur_conn = conn
 	mut event_loop := iou_event_loop(mut env, conn.fd)
-	step := cont(mut conn.response_buffer, ext_fd, ready_err, udata, env.state, mut event_loop)
+	step := call_wake(cont, mut conn.response_buffer, ext_fd, ready_err, udata, env.state, mut
+		event_loop)
 	if step != .suspend && event_loop.last_watched >= 0 {
 		// Continuation re-watched but did not park (.done/.close after w.watch):
 		// tear the stray watch down before the connection moves on / is released.
@@ -885,7 +887,7 @@ fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err boo
 		-1
 	}
 	env.dead_held = hold >= 0
-	dead_step := slot.cont(mut env.scratch, ext_fd, ready_err, slot.udata, env.state, mut
+	dead_step := call_wake(slot.cont, mut env.scratch, ext_fd, ready_err, slot.udata, env.state, mut
 		dead_loop)
 	if hold >= 0 {
 		iou_release_hold(env.worker.socket_fd, hold)
@@ -942,8 +944,8 @@ fn drain_pipelined_iou(mut env IouEnv, ext_fd int, ready_err bool, limits Limits
 		iou_unpark(env.worker, mut *conn)
 		env.cur_conn = conn
 		mut event_loop := iou_event_loop(mut env, conn.fd)
-		step := slot.cont(mut conn.response_buffer, ext_fd, ready_err, slot.udata, env.state, mut
-			event_loop)
+		step := call_wake(slot.cont, mut conn.response_buffer, ext_fd, ready_err, slot.udata,
+			env.state, mut event_loop)
 		if step != .suspend && event_loop.last_watched >= 0 && event_loop.last_watched != ext_fd {
 			// Continuation watched a DIFFERENT fd but did not park: stray watch —
 			// tear it down. (last_watched == ext_fd can't happen on a non-suspend:
