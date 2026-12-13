@@ -1137,3 +1137,164 @@ fn test_frame_wrapper_codes_match_idx() {
 		assert err.code() == 413
 	}
 }
+
+// ci_word recomputes a header-name word the way the consts were made: bytes
+// off..off+8 of `name`, little-endian, letters lowercased (key) or 0x20 at
+// each letter and 0 elsewhere (mask).
+fn ci_word(name string, off int, mask bool) u64 {
+	mut w := u64(0)
+	for i in 0 .. 8 {
+		c := name[off + i]
+		lc := c | 0x20
+		letter := lc >= `a` && lc <= `z`
+		mut b := c
+		if mask {
+			b = if letter { u8(0x20) } else { u8(0) }
+		} else if letter {
+			b = lc
+		}
+		w |= u64(b) << (8 * i)
+	}
+	return w
+}
+
+fn test_header_name_words_are_the_names() {
+	assert cl_key0 == ci_word('Content-Length', 0, false)
+	assert cl_mask0 == ci_word('Content-Length', 0, true)
+	assert cl_key1 == ci_word('Content-Length', 6, false)
+	assert cl_mask1 == ci_word('Content-Length', 6, true)
+	assert te_key0 == ci_word('Transfer-Encoding', 0, false)
+	assert te_mask0 == ci_word('Transfer-Encoding', 0, true)
+	assert te_key1 == ci_word('Transfer-Encoding', 8, false)
+	assert te_mask1 == ci_word('Transfer-Encoding', 8, true)
+	assert te_key2 == ci_word('Transfer-Encoding', 9, false)
+	assert te_mask2 == ci_word('Transfer-Encoding', 9, true)
+	// The words cover the whole name: the last one ends on its last byte.
+	assert 6 + 8 == 'Content-Length'.len
+	assert 9 + 8 == 'Transfer-Encoding'.len
+}
+
+fn same_slice(a ?Slice, b ?Slice) bool {
+	if x := a {
+		if y := b {
+			return x.start == y.start && x.len == y.len
+		}
+		return false
+	}
+	if _ := b {
+		return false
+	}
+	return true
+}
+
+// line_value_cl / line_value_te are line_header_value for their name, on any
+// spelling of the name: case flips, bytes one case bit or one fold away from
+// a letter or `-` (CR, 0x8d, `@`, `[`, `` ` ``, `{`), truncations, whitespace
+// before the colon, and lines at every alignment.
+fn test_header_name_word_compare_matches_ascii_ci_eq() {
+	pool := [u8(`-`), 0x0d, 0x8d, 0xcd, ` `, `\t`, `@`, `[`, 0x60, `{`, `M`, `m`, `:`, `_`, `0`]
+	mut seed := u64(42)
+	mut line := []u8{}
+	mut hits := 0
+	for k in 0 .. 40000 {
+		name := if k & 1 == 0 { 'Content-Length' } else { 'Transfer-Encoding' }
+		mut nm := name.bytes()
+		for i in 0 .. nm.len {
+			seed = seed * 6364136223846793005 + 1442695040888963407
+			r := int((seed >> 33) % 100)
+			if r < 30 {
+				if (nm[i] | 0x20) >= `a` && (nm[i] | 0x20) <= `z` {
+					nm[i] ^= 0x20
+				}
+			} else if r < 33 {
+				nm[i] = pool[int((seed >> 20) % u64(pool.len))]
+			} else if r < 35 {
+				nm[i] ^= 0x20
+			}
+		}
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		if (seed >> 40) % 16 == 0 {
+			nm.trim(int((seed >> 20) % u64(nm.len)))
+		}
+		line.clear()
+		for _ in 0 .. k % 8 {
+			line << `x`
+		}
+		start := line.len
+		line << nm
+		line << [': ', ':', ' : ', '\t: ', ': \t'][k % 5].bytes()
+		line << if k & 1 == 0 { '42'.bytes() } else { 'chunked'.bytes() }
+		line_len := line.len - start
+		line << '\r\n'.bytes()
+		cl := line_value_cl(line, start, line_len)
+		te := line_value_te(line, start, line_len)
+		assert same_slice(cl, line_header_value(line, start, line_len, 'Content-Length')), line.bytestr()
+		assert same_slice(te, line_header_value(line, start, line_len, 'Transfer-Encoding')), line.bytestr()
+		if _ := cl {
+			hits++
+		} else if _ := te {
+			hits++
+		}
+	}
+	assert hits > 1000 // the spellings that do match are exercised too
+}
+
+// The length guards of line_value_cl / line_value_te at their boundary: lines
+// of name.len, name.len + 1 (`Content-Length:` / `Transfer-Encoding:` with an
+// empty value, which parse_content_length refuses with 400 only if the framer
+// sees it) and name.len + 2 bytes. Each line is checked in a buffer that ends
+// exactly at the end of the line, and in a view of a longer buffer whose next
+// bytes are the rest of a field line (`:`), so a guard that lets a short line
+// through reads that `:` and reports a value line_header_value does not.
+fn test_header_name_words_at_the_length_guards() {
+	tails := [':', ':5', ': 5', ':chunked', ' :', '\t:', 'x:']
+	for name in ['Content-Length', 'Transfer-Encoding', 'content-length', 'TRANSFER-ENCODING'] {
+		for align in 0 .. 8 {
+			for tail in tails {
+				mut full := []u8{}
+				for _ in 0 .. align {
+					full << `x`
+				}
+				start := full.len
+				full << name.bytes()
+				full << tail.bytes()
+				full << '\r\n'.bytes()
+				for extra in 0 .. 3 {
+					if extra > tail.len {
+						continue
+					}
+					line_len := name.len + extra
+					view := unsafe { full[..start + line_len] } // shares full: the next byte stays
+					exact := view.clone()
+					for buf in [view, exact] {
+						assert buf.len == start + line_len
+						cl := line_value_cl(buf, start, line_len)
+						te := line_value_te(buf, start, line_len)
+						want_cl := line_header_value(buf, start, line_len, 'Content-Length')
+						want_te := line_header_value(buf, start, line_len, 'Transfer-Encoding')
+						assert same_slice(cl, want_cl), '${name}${tail} line_len ${line_len}'
+						assert same_slice(te, want_te), '${name}${tail} line_len ${line_len}'
+					}
+				}
+			}
+			// The cases the guards exist for, spelled out.
+			line := 'x'.repeat(align) + name + ':'
+			exact := line.bytes()
+			is_cl := name.len == 14
+			got := if is_cl {
+				line_value_cl(exact, align, name.len + 1)
+			} else {
+				line_value_te(exact, align, name.len + 1)
+			}
+			// `Name:` with an empty value is a present, empty field...
+			assert same_slice(got, Slice{align + name.len + 1, 0}), line
+			// ...and the bare name, with no colon, is no field at all.
+			bare := unsafe { exact[..align + name.len] } // the next byte is still the `:`
+			assert same_slice(if is_cl {
+				line_value_cl(bare, align, name.len)
+			} else {
+				line_value_te(bare, align, name.len)
+			}, none), line
+		}
+	}
+}
