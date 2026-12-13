@@ -379,7 +379,9 @@ pub fn (mut c PgConn) async_on_readable() !QueryPoll {
 	for c.inflight.len > 0 {
 		hdr := next_message_at(c.recv_buf, c.recv_pos) or { break }
 		typ := c.recv_buf[c.recv_pos]
-		payload := c.recv_buf[c.recv_pos + 5..c.recv_pos + hdr.total]
+		// A view, not a slice: since vlang/v b153b6d33 (#33539) this slice is
+		// compiled as an implicit clone, one heap copy per message.
+		payload := unsafe { (&u8(c.recv_buf.data) + c.recv_pos + 5).vbytes(hdr.total - 5) }
 		match typ {
 			bt_command_complete {
 				c.inflight[0].rows_affected = parse_command_complete(payload)
