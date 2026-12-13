@@ -225,3 +225,222 @@ fn test_decode_into_table_entries_outlive_the_arena() ! {
 	assert fields[0].name == 'custom-key'
 	assert fields[0].value == 'custom-header'
 }
+
+// rfc7541_code_len is the code length of every symbol in the RFC 7541
+// Appendix B table (0..255, then 256 = EOS). A canonical Huffman code is fully
+// determined by its lengths, so the tests below rebuild the decode tables from
+// these 257 numbers alone.
+// vfmt off
+const rfc7541_code_len = [
+	u8(13), 23, 28, 28, 28, 28, 28, 28, 28, 24, 30, 28, 28, 30, 28, 28,
+	28, 28, 28, 28, 28, 28, 30, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+	6, 10, 10, 12, 13, 6, 8, 11, 10, 10, 8, 11, 8, 6, 6, 6,
+	5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 7, 8, 15, 6, 12, 10,
+	13, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
+	7, 7, 7, 7, 7, 7, 7, 7, 8, 7, 8, 13, 19, 13, 14, 6,
+	15, 5, 6, 5, 6, 5, 6, 6, 6, 5, 7, 7, 6, 6, 6, 5,
+	6, 7, 6, 5, 5, 6, 7, 7, 7, 7, 7, 15, 11, 14, 13, 28,
+	20, 22, 20, 20, 22, 22, 22, 23, 22, 23, 23, 23, 23, 23, 24, 23,
+	24, 24, 22, 23, 24, 23, 23, 23, 23, 21, 22, 23, 22, 23, 23, 24,
+	22, 21, 20, 22, 22, 23, 23, 21, 23, 22, 22, 24, 21, 22, 23, 23,
+	21, 21, 22, 21, 23, 22, 23, 23, 20, 22, 22, 22, 23, 22, 22, 23,
+	26, 26, 20, 19, 22, 23, 22, 25, 26, 26, 26, 27, 27, 26, 24, 25,
+	19, 21, 26, 27, 27, 26, 27, 24, 21, 21, 26, 26, 28, 27, 27, 27,
+	20, 24, 20, 21, 22, 21, 21, 23, 22, 22, 25, 25, 24, 24, 26, 23,
+	26, 27, 26, 26, 27, 27, 27, 27, 27, 28, 27, 27, 27, 27, 27, 26,
+	30,]!
+// vfmt on
+
+// canonical_codes assigns the canonical code of every symbol from its length:
+// shorter codes first, and within a length in symbol order (RFC 7541 App. B
+// is such a code).
+fn canonical_codes() []u32 {
+	mut codes := []u32{len: 257}
+	mut code := u32(0)
+	mut prev := 0
+	for l in 1 .. 31 {
+		for s in 0 .. 257 {
+			if int(rfc7541_code_len[s]) == l {
+				code <<= u32(l - prev)
+				prev = l
+				codes[s] = code
+				code++
+			}
+		}
+	}
+	// The code is complete: the codes of 30 bits fill the space exactly.
+	assert u64(code) << u64(30 - prev) == u64(1) << 30
+	return codes
+}
+
+// huffman_encode is a test-only encoder over canonical_codes, with the EOS
+// prefix as padding (RFC 7541 §5.2).
+fn huffman_encode(src []u8, codes []u32) []u8 {
+	mut out := []u8{}
+	mut cur := u64(0)
+	mut nbits := 0
+	for b in src {
+		l := int(rfc7541_code_len[b])
+		cur = cur << u64(l) | u64(codes[b])
+		nbits += l
+		for nbits >= 8 {
+			nbits -= 8
+			out << u8(cur >> u64(nbits))
+		}
+	}
+	if nbits > 0 {
+		out << u8(cur << u64(8 - nbits)) | u8(0xff >> nbits)
+	}
+	return out
+}
+
+fn test_huffman_tables_are_the_rfc_code() {
+	codes := canonical_codes()
+	// Spot checks against the RFC 7541 Appendix B table itself.
+	assert codes[`0`] == 0x0 && rfc7541_code_len[`0`] == 5
+	assert codes[`a`] == 0x3 && rfc7541_code_len[`a`] == 5
+	assert codes[` `] == 0x14 && rfc7541_code_len[` `] == 6
+	assert codes[0] == 0x1ff8 && rfc7541_code_len[0] == 13
+	assert codes[255] == 0x3ffffee && rfc7541_code_len[255] == 26
+	assert codes[256] == 0x3fffffff && rfc7541_code_len[256] == 30
+	// Every length class of the decode tables, rebuilt from the lengths.
+	mut class := 0
+	mut base := 0
+	for l in 1 .. 31 {
+		mut syms := []u16{}
+		for s in 0 .. 257 {
+			if int(rfc7541_code_len[s]) == l {
+				syms << u16(s)
+			}
+		}
+		if syms.len == 0 {
+			continue
+		}
+		assert huff_len[class] == u8(l), 'class ${class}'
+		assert huff_first[class] == codes[syms[0]], 'class ${class}'
+		assert huff_count[class] == u16(syms.len), 'class ${class}'
+		assert huff_base[class] == u16(base), 'class ${class}'
+		for j, s in syms {
+			assert huff_symbol[base + j] == s, 'class ${class} symbol ${j}'
+		}
+		base += syms.len
+		class++
+	}
+	assert class == huff_len.len
+	assert base == 257
+}
+
+fn test_huff_fast8_is_derived_from_the_tables() {
+	mut want := [256]u16{}
+	mut filled := 0
+	for i in 0 .. huff_len.len {
+		l := int(huff_len[i])
+		if l > 8 {
+			break
+		}
+		for j in 0 .. int(huff_count[i]) {
+			code := int(huff_first[i]) + j
+			e := u16(l << 8) | huff_symbol[int(huff_base[i]) + j]
+			for k in 0 .. 1 << (8 - l) {
+				want[code << (8 - l) | k] = e
+				filled++
+			}
+		}
+	}
+	assert filled == 254
+	for i in 0 .. 256 {
+		assert huff_fast8[i] == want[i], 'index ${i}'
+	}
+}
+
+fn test_huffman_decodes_every_symbol() ! {
+	codes := canonical_codes()
+	mut out := []u8{}
+	for s in 0 .. 256 {
+		// Alone, then between short codes, so long codes are decoded at
+		// every bit offset the fast path leaves behind.
+		for src in [[u8(s)], [u8(`a`), u8(s), `e`], [u8(`:`), `a`, u8(s), u8(s)]] {
+			out.clear()
+			huffman_decode(huffman_encode(src, codes), mut out)!
+			assert out == src, 'symbol ${s}'
+		}
+	}
+}
+
+// huffman_decode_scan is huffman_decode without the huff_fast8 lookup: the
+// plain canonical scan, as reference.
+fn huffman_decode_scan(src []u8, mut out []u8) ! {
+	mut cur := u64(0)
+	mut nbits := 0
+	for b in src {
+		cur = cur << 8 | u64(b)
+		nbits += 8
+		for {
+			mut matched := false
+			for i in 0 .. huff_len.len {
+				l := int(huff_len[i])
+				if l > nbits {
+					break
+				}
+				top := u32(cur >> (nbits - l))
+				if top >= huff_first[i] && top < huff_first[i] + u32(huff_count[i]) {
+					sym := huff_symbol[int(huff_base[i]) + int(top - huff_first[i])]
+					if sym == 256 {
+						return error('hpack: EOS symbol in huffman data')
+					}
+					out << u8(sym)
+					nbits -= l
+					cur &= (u64(1) << nbits) - 1
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				if nbits >= 30 {
+					return error('hpack: invalid huffman code')
+				}
+				break
+			}
+		}
+	}
+	if nbits > 7 {
+		return error('hpack: huffman padding longer than 7 bits')
+	}
+	if cur != (u64(1) << nbits) - 1 {
+		return error('hpack: invalid huffman padding')
+	}
+}
+
+fn test_huffman_fast_path_matches_the_scan() {
+	codes := canonical_codes()
+	mut seed := u64(0x9e3779b97f4a7c15)
+	mut fast := []u8{}
+	mut scan := []u8{}
+	mut src := []u8{}
+	for n in 0 .. 20000 {
+		src.clear()
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		len := int(seed >> 59) // 0..31
+		for _ in 0 .. len {
+			seed = seed * 6364136223846793005 + 1442695040888963407
+			src << u8(seed >> 56)
+		}
+		// Half raw bytes (mostly invalid codes or padding), half valid
+		// encodings of the bytes, mostly short codes.
+		input := if n % 2 == 0 {
+			src.clone()
+		} else {
+			huffman_encode(src.map(if it < 0xc0 { it & 0x7f } else { it }), codes)
+		}
+		fast.clear()
+		scan.clear()
+		mut fast_err := ''
+		mut scan_err := ''
+		huffman_decode(input, mut fast) or { fast_err = err.msg() }
+		huffman_decode_scan(input, mut scan) or { scan_err = err.msg() }
+		assert fast_err == scan_err, 'input ${input.hex()}'
+		if fast_err == '' {
+			assert fast == scan, 'input ${input.hex()}'
+		}
+	}
+}
