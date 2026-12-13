@@ -200,6 +200,15 @@ on V 0.5.2 `5516000` (2026-10-09), after the upstream fixes they led to.
     local first, then return it.
 
   Grep the emitted C for `__heap_value_param`.
+- **A `mut` local passed to a callback read from a struct field or a local
+  is copied to the heap** on every call since 2026-11 (vlang/v#34103):
+  `slot.cont(..., mut event_loop)` or `cont := w.cont; cont(..., mut
+  event_loop)` memdups `event_loop`, while the same callback as a function
+  parameter (`h(..., mut event_loop)`) keeps it on the stack. Rule: such a
+  callback is called only through a `call_*` helper whose parameter is the
+  callback (`call_wake`, `call_handler`, `call_conn_handler`: server/callbacks.v,
+  server/backend_epoll/callbacks_linux.c.v). CI runs
+  `scripts/check_no_eventloop_heap_copy.sh`.
 - **Forwarding a `mut` parameter in a comptime call works** since
   vlang/v#29404: `app.$method(req, p, mut out)`.
 - **Methods are values** since vlang/v#29551: `App.one` and `T.$method` are

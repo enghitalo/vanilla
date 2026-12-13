@@ -385,7 +385,7 @@ fn bridge_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 		register:  capture_register
 		conn_id:   event_loop.conn_id()
 	}
-	step := bridge.park_cont(mut bridge.park_res, ready_fd, ready_fd_error, bridge.park_udata,
+	step := call_wake(bridge.park_cont, mut bridge.park_res, ready_fd, ready_fd_error, bridge.park_udata,
 		worker_state, mut probe_loop)
 	if step == .suspend {
 		if capture.fd < 0 || capture.cont == unsafe { nil } {
@@ -412,6 +412,15 @@ fn bridge_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 		return .close
 	}
 	return .done
+}
+
+// call_wake calls the app's parked continuation. Through a function whose
+// parameter is the callback, not straight from bridge.park_cont: V since
+// 2026-11 copies the capture (probe_loop points at it) to the heap on every
+// resume when the callback comes from a struct field (vlang/v#34103).
+@[inline]
+fn call_wake(cont core.WakeFn, mut out []u8, ready_fd int, ready_err bool, udata voidptr, state voidptr, mut event_loop core.EventLoop) core.Step {
+	return cont(mut out, ready_fd, ready_err, udata, state, mut event_loop)
 }
 
 // frame_h1_response re-frames a complete h1 response as HEADERS + DATA for

@@ -165,7 +165,7 @@ fn deliver_wake(mut reactor Reactor, epoll_fd int, fd int, reason core.WakeReaso
 	el.post_ptr = data
 	el.post_len = data_len
 	core.set_queue_file_allowed(false) // no file from a wake fn: it writes its bytes
-	step := cs.wake_fn(mut cs.write_buf, fd, false, cs.sub_state, state, mut el)
+	step := call_wake(cs.wake_fn, mut cs.write_buf, fd, false, cs.sub_state, state, mut el)
 	core.set_queue_file_allowed(true)
 	if el.last_watched >= 0 && el.last_watched != cs.awaiting_fd {
 		// A wake fn does not park: tear down a watch it armed.
@@ -309,7 +309,7 @@ fn notify_closed(mut reactor Reactor, epoll_fd int, mut st PlainState, state voi
 			conn_id:  note.conn_id
 		}
 		core.set_queue_file_allowed(false)
-		note.wake_fn(mut reactor.scratch, -1, false, note.sub_state, state, mut el)
+		call_wake(note.wake_fn, mut reactor.scratch, -1, false, note.sub_state, state, mut el)
 		core.set_queue_file_allowed(true)
 		if _ := core.take_queued_takeover() {
 		}

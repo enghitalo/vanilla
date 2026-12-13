@@ -1129,7 +1129,7 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 		// another client's (#271). queue_file refuses instead and the
 		// ConnHandler writes its bytes itself.
 		core.set_queue_file_allowed(false)
-		mut consumed, step := cs.takeover(buf_view(cs.read_buf, 0, cs.read_buf.len), mut
+		mut consumed, step := call_conn_handler(cs.takeover, buf_view(cs.read_buf, 0, cs.read_buf.len), mut
 			cs.write_buf, fd, cs.takeover_state, state, mut event_loop)
 		core.set_queue_file_allowed(true)
 		if step != .suspend && event_loop.last_watched >= 0 {
@@ -1537,7 +1537,7 @@ fn on_watch_ready(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int,
 		// body itself. The worker never narrows the gate otherwise, so it
 		// reopens right after the call.
 		core.set_queue_file_allowed(false)
-		step := cont(mut reactor.scratch, ext_fd, ready_err, entry_udata, state, mut bg_loop)
+		step := call_wake(cont, mut reactor.scratch, ext_fd, ready_err, entry_udata, state, mut bg_loop)
 		core.set_queue_file_allowed(true)
 		// A clientless watch has no connection to take over — drain the
 		// thread-local slot so a misbehaving continuation can't leak one.
@@ -1568,7 +1568,8 @@ fn on_watch_ready(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int,
 	unpark_conn(mut st, mut cs) // this call's own count (above) covers the continuation
 	mut event_loop := conn_loop(mut reactor, epoll_fd, client_fd, cs.conn_id)
 	core.set_queue_file_allowed(false) // no file from a continuation (see above)
-	cont_step := cont(mut cs.write_buf, ext_fd, ready_err, entry_udata, state, mut event_loop)
+	cont_step := call_wake(cont, mut cs.write_buf, ext_fd, ready_err, entry_udata, state, mut
+		event_loop)
 	core.set_queue_file_allowed(true)
 	resume_step(h, mut reactor, epoll_fd, ext_fd, client_fd, cont_step, mut event_loop, limits,
 		active_conns, mut st, mut cs, state)
@@ -1730,8 +1731,8 @@ fn run_tombstone(mut reactor Reactor, epoll_fd int, ext_fd int, slot ParkSlot, r
 	reactor.dead_held = hold >= 0
 	// No file from a continuation (on_watch_ready).
 	core.set_queue_file_allowed(false)
-	dead_step := slot.cont(mut reactor.scratch, ext_fd, ready_err, slot.udata, state,
-		mut dead_loop)
+	dead_step := call_wake(slot.cont, mut reactor.scratch, ext_fd, ready_err, slot.udata,
+		state, mut dead_loop)
 	core.set_queue_file_allowed(true)
 	if hold >= 0 {
 		release_hold(epoll_fd, hold)
@@ -1802,8 +1803,8 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 		unpark_conn(mut st, mut cs)
 		mut event_loop := conn_loop(mut reactor, epoll_fd, client_fd, cs.conn_id)
 		core.set_queue_file_allowed(false) // no file from a continuation (on_watch_ready)
-		pipelined_step := slot.cont(mut cs.write_buf, ext_fd, ready_err, slot.udata, state, mut
-			event_loop)
+		pipelined_step := call_wake(slot.cont, mut cs.write_buf, ext_fd, ready_err, slot.udata,
+			state, mut event_loop)
 		core.set_queue_file_allowed(true)
 		if pipelined_step != .suspend && event_loop.last_watched >= 0
 			&& event_loop.last_watched != ext_fd {
