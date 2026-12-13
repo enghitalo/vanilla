@@ -1238,3 +1238,63 @@ fn test_header_name_word_compare_matches_ascii_ci_eq() {
 	}
 	assert hits > 1000 // the spellings that do match are exercised too
 }
+
+// The length guards of line_value_cl / line_value_te at their boundary: lines
+// of name.len, name.len + 1 (`Content-Length:` / `Transfer-Encoding:` with an
+// empty value, which parse_content_length refuses with 400 only if the framer
+// sees it) and name.len + 2 bytes. Each line is checked in a buffer that ends
+// exactly at the end of the line, and in a view of a longer buffer whose next
+// bytes are the rest of a field line (`:`), so a guard that lets a short line
+// through reads that `:` and reports a value line_header_value does not.
+fn test_header_name_words_at_the_length_guards() {
+	tails := [':', ':5', ': 5', ':chunked', ' :', '\t:', 'x:']
+	for name in ['Content-Length', 'Transfer-Encoding', 'content-length', 'TRANSFER-ENCODING'] {
+		for align in 0 .. 8 {
+			for tail in tails {
+				mut full := []u8{}
+				for _ in 0 .. align {
+					full << `x`
+				}
+				start := full.len
+				full << name.bytes()
+				full << tail.bytes()
+				full << '\r\n'.bytes()
+				for extra in 0 .. 3 {
+					if extra > tail.len {
+						continue
+					}
+					line_len := name.len + extra
+					view := unsafe { full[..start + line_len] } // shares full: the next byte stays
+					exact := view.clone()
+					for buf in [view, exact] {
+						assert buf.len == start + line_len
+						cl := line_value_cl(buf, start, line_len)
+						te := line_value_te(buf, start, line_len)
+						want_cl := line_header_value(buf, start, line_len, 'Content-Length')
+						want_te := line_header_value(buf, start, line_len, 'Transfer-Encoding')
+						assert same_slice(cl, want_cl), '${name}${tail} line_len ${line_len}'
+						assert same_slice(te, want_te), '${name}${tail} line_len ${line_len}'
+					}
+				}
+			}
+			// The cases the guards exist for, spelled out.
+			line := 'x'.repeat(align) + name + ':'
+			exact := line.bytes()
+			is_cl := name.len == 14
+			got := if is_cl {
+				line_value_cl(exact, align, name.len + 1)
+			} else {
+				line_value_te(exact, align, name.len + 1)
+			}
+			// `Name:` with an empty value is a present, empty field...
+			assert same_slice(got, Slice{align + name.len + 1, 0}), line
+			// ...and the bare name, with no colon, is no field at all.
+			bare := unsafe { exact[..align + name.len] } // the next byte is still the `:`
+			assert same_slice(if is_cl {
+				line_value_cl(bare, align, name.len)
+			} else {
+				line_value_te(bare, align, name.len)
+			}, none), line
+		}
+	}
+}
