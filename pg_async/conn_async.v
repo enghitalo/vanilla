@@ -124,9 +124,7 @@ pub fn (mut c PgConn) async_submit(query_text string, params []?[]u8) bool {
 	c.reset_scratch()
 	write_parse(mut c.submit_scratch, '', query_text)
 	write_bind(mut c.submit_scratch, '', '', params)
-	write_describe_portal(mut c.submit_scratch, '')
-	write_execute(mut c.submit_scratch, '', 0)
-	write_sync(mut c.submit_scratch)
+	unsafe { c.submit_scratch.push_many(&unnamed_tail[0], unnamed_tail_len) }
 	if !c.append_send(c.submit_scratch) {
 		return false
 	}
@@ -188,10 +186,9 @@ pub fn (mut c PgConn) async_submit_batch(stmts []Stmt) !bool {
 	for s in stmts {
 		write_parse(mut c.submit_scratch, '', s.sql)
 		write_bind(mut c.submit_scratch, '', '', s.params)
-		write_describe_portal(mut c.submit_scratch, '')
-		write_execute(mut c.submit_scratch, '', 0)
+		unsafe { c.submit_scratch.push_many(&unnamed_tail[0], unnamed_de_len) }
 	}
-	write_sync(mut c.submit_scratch)
+	unsafe { c.submit_scratch.push_many(&unnamed_tail[unnamed_de_len], sync_len) }
 	if !c.append_send(c.submit_scratch) {
 		return false // not reached: the room was checked
 	}

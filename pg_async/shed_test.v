@@ -133,6 +133,68 @@ fn test_frame_len_matches_what_submit_writes() {
 	assert c.send_len == query_frame_len(cases[1].sql, cases[1].params)
 }
 
+// unnamed_tail is byte for byte what the writers append for the unnamed
+// portal, and every submit path queues exactly the frame the writers build.
+fn test_unnamed_tail_is_what_the_writers_append() {
+	mut de := []u8{}
+	write_describe_portal(mut de, '')
+	write_execute(mut de, '', 0)
+	assert de.len == unnamed_de_len
+	mut tail := de.clone()
+	write_sync(mut tail)
+	assert tail.len == unnamed_tail_len
+	assert unnamed_tail.len == unnamed_tail_len
+	for i, b in tail {
+		assert unnamed_tail[i] == b, 'byte ${i}'
+	}
+}
+
+fn test_every_submit_path_queues_the_writers_frame() {
+	stmts := [
+		Stmt{
+			sql: 'select 1'
+		},
+		Stmt{
+			sql:    'select \$1::text, \$2::int4, \$3::text'
+			params: [?[]u8('abc'.bytes()), ?[]u8(none), ?[]u8([]u8{})]
+		},
+	]
+	mut one := []u8{}
+	write_parse(mut one, '', stmts[1].sql)
+	write_bind(mut one, '', '', stmts[1].params)
+	write_describe_portal(mut one, '')
+	write_execute(mut one, '', 0)
+	write_sync(mut one)
+	mut batch := []u8{}
+	for s in stmts {
+		write_parse(mut batch, '', s.sql)
+		write_bind(mut batch, '', '', s.params)
+		write_describe_portal(mut batch, '')
+		write_execute(mut batch, '', 0)
+	}
+	write_sync(mut batch)
+
+	mut c1 := PgConn{}
+	c1.state = .ready
+	assert c1.async_submit(stmts[1].sql, stmts[1].params)
+	assert c1.send_buf[c1.send_off..c1.send_len] == one
+	mut c2 := PgConn{}
+	c2.state = .ready
+	c2.submit(stmts[1].sql, stmts[1].params)!
+	assert c2.send_buf[c2.send_off..c2.send_len] == one
+	mut c3 := PgConn{}
+	c3.state = .ready
+	assert c3.async_submit_batch(stmts)!
+	assert c3.send_buf[c3.send_off..c3.send_len] == batch
+	mut c4 := PgConn{}
+	c4.state = .ready
+	c4.submit_batch(stmts)!
+	assert c4.send_buf[c4.send_off..c4.send_len] == batch
+	// A second query after the first lands right behind it.
+	c4.submit(stmts[1].sql, stmts[1].params)!
+	assert c4.send_buf[c4.send_off + batch.len..c4.send_len] == one
+}
+
 // max_inflight comes from the config: depth 2 on two connections takes 4
 // pipelined queries, then sheds with .pipeline_full — on the pool and on a
 // connection — and the 4 queries still complete.
