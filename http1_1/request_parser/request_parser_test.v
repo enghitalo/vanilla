@@ -1137,3 +1137,104 @@ fn test_frame_wrapper_codes_match_idx() {
 		assert err.code() == 413
 	}
 }
+
+// ci_word recomputes a header-name word the way the consts were made: bytes
+// off..off+8 of `name`, little-endian, letters lowercased (key) or 0x20 at
+// each letter and 0 elsewhere (mask).
+fn ci_word(name string, off int, mask bool) u64 {
+	mut w := u64(0)
+	for i in 0 .. 8 {
+		c := name[off + i]
+		lc := c | 0x20
+		letter := lc >= `a` && lc <= `z`
+		mut b := c
+		if mask {
+			b = if letter { u8(0x20) } else { u8(0) }
+		} else if letter {
+			b = lc
+		}
+		w |= u64(b) << (8 * i)
+	}
+	return w
+}
+
+fn test_header_name_words_are_the_names() {
+	assert cl_key0 == ci_word('Content-Length', 0, false)
+	assert cl_mask0 == ci_word('Content-Length', 0, true)
+	assert cl_key1 == ci_word('Content-Length', 6, false)
+	assert cl_mask1 == ci_word('Content-Length', 6, true)
+	assert te_key0 == ci_word('Transfer-Encoding', 0, false)
+	assert te_mask0 == ci_word('Transfer-Encoding', 0, true)
+	assert te_key1 == ci_word('Transfer-Encoding', 8, false)
+	assert te_mask1 == ci_word('Transfer-Encoding', 8, true)
+	assert te_key2 == ci_word('Transfer-Encoding', 9, false)
+	assert te_mask2 == ci_word('Transfer-Encoding', 9, true)
+	// The words cover the whole name: the last one ends on its last byte.
+	assert 6 + 8 == 'Content-Length'.len
+	assert 9 + 8 == 'Transfer-Encoding'.len
+}
+
+fn same_slice(a ?Slice, b ?Slice) bool {
+	if x := a {
+		if y := b {
+			return x.start == y.start && x.len == y.len
+		}
+		return false
+	}
+	if _ := b {
+		return false
+	}
+	return true
+}
+
+// line_value_cl / line_value_te are line_header_value for their name, on any
+// spelling of the name: case flips, bytes one case bit or one fold away from
+// a letter or `-` (CR, 0x8d, `@`, `[`, `` ` ``, `{`), truncations, whitespace
+// before the colon, and lines at every alignment.
+fn test_header_name_word_compare_matches_ascii_ci_eq() {
+	pool := [u8(`-`), 0x0d, 0x8d, 0xcd, ` `, `\t`, `@`, `[`, 0x60, `{`, `M`, `m`, `:`, `_`, `0`]
+	mut seed := u64(42)
+	mut line := []u8{}
+	mut hits := 0
+	for k in 0 .. 40000 {
+		name := if k & 1 == 0 { 'Content-Length' } else { 'Transfer-Encoding' }
+		mut nm := name.bytes()
+		for i in 0 .. nm.len {
+			seed = seed * 6364136223846793005 + 1442695040888963407
+			r := int((seed >> 33) % 100)
+			if r < 30 {
+				if (nm[i] | 0x20) >= `a` && (nm[i] | 0x20) <= `z` {
+					nm[i] ^= 0x20
+				}
+			} else if r < 33 {
+				nm[i] = pool[int((seed >> 20) % u64(pool.len))]
+			} else if r < 35 {
+				nm[i] ^= 0x20
+			}
+		}
+		seed = seed * 6364136223846793005 + 1442695040888963407
+		if (seed >> 40) % 16 == 0 {
+			nm.trim(int((seed >> 20) % u64(nm.len)))
+		}
+		line.clear()
+		for _ in 0 .. k % 8 {
+			line << `x`
+		}
+		start := line.len
+		line << nm
+		line << [': ', ':', ' : ', '\t: ', ': \t'][k % 5].bytes()
+		line << if k & 1 == 0 { '42'.bytes() } else { 'chunked'.bytes() }
+		line_len := line.len - start
+		line << '\r\n'.bytes()
+		cl := line_value_cl(line, start, line_len)
+		te := line_value_te(line, start, line_len)
+		assert same_slice(cl, line_header_value(line, start, line_len, 'Content-Length')), line.bytestr()
+		assert same_slice(te, line_header_value(line, start, line_len, 'Transfer-Encoding')), line.bytestr()
+		if _ := cl {
+			hits++
+		} else if _ := te {
+			hits++
+		}
+	}
+	assert hits > 1000 // the spellings that do match are exercised too
+}

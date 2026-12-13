@@ -688,7 +688,7 @@ pub fn frame_request_length_lim_idx(buf []u8, max_header int, max_body int) int 
 		pos = line_start + line_lf + 1
 
 		// Cheap checks: both reject at byte 0 for the vast majority of headers.
-		if v := line_header_value(buf, line_start, line_len, 'Content-Length') {
+		if v := line_value_cl(buf, line_start, line_len) {
 			if v.len < 0 {
 				return frame_err_malformed // whitespace before the colon
 			}
@@ -705,7 +705,7 @@ pub fn frame_request_length_lim_idx(buf []u8, max_header int, max_body int) int 
 			if max_body > 0 && content_length > max_body {
 				return frame_err_body
 			}
-		} else if v := line_header_value(buf, line_start, line_len, 'Transfer-Encoding') {
+		} else if v := line_value_te(buf, line_start, line_len) {
 			if v.len < 0 {
 				return frame_err_malformed // whitespace before the colon
 			}
@@ -940,19 +940,26 @@ fn line_header_value(buf []u8, line_start int, line_len int, name string) ?Slice
 	if !ascii_ci_eq(&buf[line_start], name.str, name.len) {
 		return none
 	}
-	if buf[line_start + name.len] != colon_u8 {
+	return line_value_after_name(buf, line_start, line_len, name.len)
+}
+
+// line_value_after_name is line_header_value once the `name_len`-byte name
+// matched: the ':' check and the OWS-trimmed value.
+@[direct_array_access; inline]
+fn line_value_after_name(buf []u8, line_start int, line_len int, name_len int) ?Slice {
+	if buf[line_start + name_len] != colon_u8 {
 		// `Content-Length : 5` / `Transfer-Encoding\t: chunked`: RFC 9112 §5.1
 		// says a server MUST reject whitespace before the colon with 400, since
 		// one hop reads the field and another ignores it. Treating the line as
 		// absent framed the body as the next request (issue #184), so report it
 		// (len -1) for the framer to refuse. Only reached once the name matched.
-		after := buf[line_start + name.len]
+		after := buf[line_start + name_len]
 		if after == empty_space || after == htab_char {
 			return Slice{line_start, -1}
 		}
 		return none
 	}
-	mut v := line_start + name.len + 1
+	mut v := line_start + name_len + 1
 	mut end := line_start + line_len
 	for v < end && (buf[v] == empty_space || buf[v] == htab_char) {
 		v++
@@ -1281,4 +1288,62 @@ fn frame_chunked_total(buf []u8, body_start int, max_header int, max_body int) !
 		pos = next
 	}
 	return -1
+}
+
+// The framer's two header names as little-endian 8-byte words, for a
+// case-insensitive compare a word at a time: (load | mask) == key matches
+// exactly what ascii_ci_eq does. A key is the name with its letters
+// lowercased; its mask has 0x20 on each letter byte and 0 elsewhere, so `-`
+// compares exactly (a CR, 0x0d, can never fold into `-`, 0x2d). Two
+// overlapping words cover `Content-Length` (bytes 0..7 and 6..13), three
+// cover `Transfer-Encoding` (0..7, 8..15, 9..16). request_parser_test
+// recomputes them from the names.
+const cl_key0 = u64(0x2d746e65746e6f63) // 'Content-'
+const cl_mask0 = u64(0x0020202020202020)
+const cl_key1 = u64(0x6874676e656c2d74) // 't-Length'
+const cl_mask1 = u64(0x2020202020200020)
+const te_key0 = u64(0x726566736e617274) // 'Transfer'
+const te_mask0 = u64(0x2020202020202020)
+const te_key1 = u64(0x6e69646f636e652d) // '-Encodin'
+const te_mask1 = u64(0x2020202020202000)
+const te_key2 = u64(0x676e69646f636e65) // 'Encoding'
+const te_mask2 = u64(0x2020202020202020)
+
+// load_u64 reads the 8 bytes at buf[i] as a little-endian u64 (unaligned; the
+// caller bounds i + 8). C.memcpy, not vmemcpy: gcc turns it into one load,
+// while vmemcpy's checks add branches.
+@[direct_array_access; inline]
+fn load_u64(buf []u8, i int) u64 {
+	$if big_endian {
+		$compile_error('request_parser: load_u64 and the header-name words assume a little-endian target')
+	}
+	mut w := u64(0)
+	unsafe { C.memcpy(&w, &buf[i], 8) }
+	return w
+}
+
+// line_value_cl is line_header_value(buf, line_start, line_len, 'Content-Length')
+// with the name compared as two words. The first-byte check keeps the common
+// header that is neither name to one compare, as ascii_ci_eq did.
+@[direct_array_access; inline]
+fn line_value_cl(buf []u8, line_start int, line_len int) ?Slice {
+	if line_len < 15 || buf[line_start] | 0x20 != `c`
+		|| (load_u64(buf, line_start) | cl_mask0) != cl_key0
+		|| (load_u64(buf, line_start + 6) | cl_mask1) != cl_key1 {
+		return none
+	}
+	return line_value_after_name(buf, line_start, line_len, 14)
+}
+
+// line_value_te is line_header_value(buf, line_start, line_len, 'Transfer-Encoding')
+// with the name compared as three words.
+@[direct_array_access; inline]
+fn line_value_te(buf []u8, line_start int, line_len int) ?Slice {
+	if line_len < 18 || buf[line_start] | 0x20 != `t`
+		|| (load_u64(buf, line_start) | te_mask0) != te_key0
+		|| (load_u64(buf, line_start + 8) | te_mask1) != te_key1
+		|| (load_u64(buf, line_start + 9) | te_mask2) != te_key2 {
+		return none
+	}
+	return line_value_after_name(buf, line_start, line_len, 17)
 }
