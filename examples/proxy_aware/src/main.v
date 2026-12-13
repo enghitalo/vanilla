@@ -92,23 +92,46 @@ fn parse_ipv4(s string) ?u32 {
 	return ip << 8 | octet
 }
 
+// parse_cidr parses one 'a.b.c.d/bits' entry strictly: exactly four octets
+// 0..255, one '/', then 1-2 decimal digits in 0..32 and nothing after them.
+// Anything else is an error — a lenient parse read '10.0.0.0/' as 0.0.0.0/0,
+// silently trusting every peer (#393).
+fn parse_cidr(s string) !Cidr {
+	slash := s.index_u8(`/`)
+	if slash < 0 {
+		return error('invalid CIDR `${s}` in trusted_proxies: missing /prefix')
+	}
+	net := parse_ipv4(s[..slash]) or {
+		return error('invalid CIDR `${s}` in trusted_proxies: network must be four octets 0-255')
+	}
+	bits_txt := s[slash + 1..]
+	if bits_txt.len == 0 || bits_txt.len > 2 {
+		return error('invalid CIDR `${s}` in trusted_proxies: prefix must be 0-32')
+	}
+	mut bits := 0
+	for c in bits_txt {
+		if c < `0` || c > `9` {
+			return error('invalid CIDR `${s}` in trusted_proxies: prefix must be 0-32')
+		}
+		bits = bits * 10 + int(c - `0`)
+	}
+	if bits > 32 {
+		return error('invalid CIDR `${s}` in trusted_proxies: prefix must be 0-32')
+	}
+	mask := if bits == 0 { u32(0) } else { u32(0xffffffff) << u32(32 - bits) }
+	return Cidr{
+		net:  net & mask
+		mask: mask
+	}
+}
+
 // parse_cidrs expands 'a.b.c.d/bits' entries. Runs once at init, so the
 // substring allocations here never touch the hot path. Panics on a bad entry:
 // a malformed trust list is a deployment error, not a runtime condition.
 fn parse_cidrs(list []string) []Cidr {
 	mut out := []Cidr{cap: list.len}
 	for c in list {
-		net_txt := c.all_before('/')
-		bits := c.all_after('/').int()
-		if net_txt.len == c.len || bits < 0 || bits > 32 {
-			panic('invalid CIDR in trusted_proxies')
-		}
-		net := parse_ipv4(net_txt) or { panic('invalid network address in trusted_proxies') }
-		mask := if bits == 0 { u32(0) } else { u32(0xffffffff) << u32(32 - bits) }
-		out << Cidr{
-			net:  net & mask
-			mask: mask
-		}
+		out << parse_cidr(c) or { panic(err.msg()) }
 	}
 	return out
 }

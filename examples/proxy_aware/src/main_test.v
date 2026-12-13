@@ -279,3 +279,35 @@ fn test_malformed_request_gets_400_and_close() {
 		assert out == response.tiny_bad_request_response, bad
 	}
 }
+
+// ---- trust list parsing: a typo must stop start-up, never widen trust ------
+
+fn must_cidr(s string) Cidr {
+	return parse_cidr(s) or { panic('parse_cidr rejected valid input ${s}: ${err}') }
+}
+
+fn test_parse_cidr_accepts_well_formed_entries() {
+	c8 := must_cidr('10.0.0.0/8')
+	assert c8.net == u32(0x0a000000) && c8.mask == u32(0xff000000)
+	host := must_cidr('192.168.1.7/32')
+	assert host.net == u32(0xc0a80107) && host.mask == u32(0xffffffff)
+	// /0 is allowed when written out on purpose: it trusts every peer.
+	all := must_cidr('0.0.0.0/0')
+	assert all.net == 0 && all.mask == 0
+	c12 := must_cidr('172.16.0.0/12')
+	assert c12.net == u32(0xac100000) && c12.mask == u32(0xfff00000)
+	// Host bits are masked off: 10.1.2.3/8 is the network 10.0.0.0/8.
+	assert must_cidr('10.1.2.3/8') == c8
+}
+
+fn test_parse_cidr_rejects_malformed_entries() {
+	// #393: '10.0.0.0/' used to parse as 0.0.0.0/0, trusting every peer;
+	// '/8x' as /8 and '/32/7' as /32.
+	for bad in ['10.0.0.0/', '10.0.0.0/8x', '10.0.0.0/32/7', '10.0.0.0', '10.0.0.0/33', '10.0.0.0/99',
+		'10.0.0.0/-1', '10.0.0.0/+8', '10.0.0.0/ 8', '10.0.0.0/8 ', '10.0.0.0/008', '10.0.0.0//8',
+		'10.0.0/8', '10.0.0.0.0/8', '256.0.0.0/8', ' 10.0.0.0/8', '/8', '/', ''] {
+		if c := parse_cidr(bad) {
+			assert false, 'parse_cidr must reject `${bad}`, got net=${c.net} mask=${c.mask}'
+		}
+	}
+}
