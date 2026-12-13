@@ -93,9 +93,11 @@ fn parse_ipv4(s string) ?u32 {
 }
 
 // parse_cidr parses one 'a.b.c.d/bits' entry strictly: exactly four octets
-// 0..255, one '/', then 1-2 decimal digits in 0..32 and nothing after them.
-// Anything else is an error — a lenient parse read '10.0.0.0/' as 0.0.0.0/0,
-// silently trusting every peer (#393).
+// 0..255, one '/', then 1-2 decimal digits in 0..32 with no leading zero and
+// nothing after them, and no address bit set below the prefix. Anything else
+// is an error — a lenient parse read '10.0.0.0/' as 0.0.0.0/0, and masking
+// host bits away turns a dropped digit ('127.0.0.1/3') or '10.0.0.0/0' into a
+// wide range: either way a typo silently trusts far more peers (#393).
 fn parse_cidr(s string) !Cidr {
 	slash := s.index_u8(`/`)
 	if slash < 0 {
@@ -105,8 +107,8 @@ fn parse_cidr(s string) !Cidr {
 		return error('invalid CIDR `${s}` in trusted_proxies: network must be four octets 0-255')
 	}
 	bits_txt := s[slash + 1..]
-	if bits_txt.len == 0 || bits_txt.len > 2 {
-		return error('invalid CIDR `${s}` in trusted_proxies: prefix must be 0-32')
+	if bits_txt.len == 0 || bits_txt.len > 2 || (bits_txt.len == 2 && bits_txt[0] == `0`) {
+		return error('invalid CIDR `${s}` in trusted_proxies: prefix must be 0-32, no leading zero')
 	}
 	mut bits := 0
 	for c in bits_txt {
@@ -119,8 +121,11 @@ fn parse_cidr(s string) !Cidr {
 		return error('invalid CIDR `${s}` in trusted_proxies: prefix must be 0-32')
 	}
 	mask := if bits == 0 { u32(0) } else { u32(0xffffffff) << u32(32 - bits) }
+	if net & ~mask != 0 {
+		return error('invalid CIDR `${s}` in trusted_proxies: address has bits set below the /prefix')
+	}
 	return Cidr{
-		net:  net & mask
+		net:  net
 		mask: mask
 	}
 }

@@ -296,14 +296,16 @@ fn test_parse_cidr_accepts_well_formed_entries() {
 	assert all.net == 0 && all.mask == 0
 	c12 := must_cidr('172.16.0.0/12')
 	assert c12.net == u32(0xac100000) && c12.mask == u32(0xfff00000)
-	// Host bits are masked off: 10.1.2.3/8 is the network 10.0.0.0/8.
-	assert must_cidr('10.1.2.3/8') == c8
 }
 
 fn test_parse_cidr_rejects_malformed_entries() {
 	// #393: '10.0.0.0/' used to parse as 0.0.0.0/0, trusting every peer;
-	// '/8x' as /8 and '/32/7' as /32.
-	for bad in ['10.0.0.0/', '10.0.0.0/8x', '10.0.0.0/32/7', '10.0.0.0', '10.0.0.0/33', '10.0.0.0/99',
+	// '/8x' as /8 and '/32/7' as /32. Address bits below the prefix are an
+	// error, not masked away: '127.0.0.1/3' (a dropped digit) would trust
+	// 96.0.0.0-127.255.255.255 and '10.0.0.0/0' every peer. A leading zero in
+	// the prefix is rejected too.
+	for bad in ['10.0.0.0/', '127.0.0.1/3', '10.0.0.0/0', '10.0.0.0/00', '10.1.2.3/8', '10.0.0.0/08',
+		'192.168.1.7/31', '10.0.0.0/8x', '10.0.0.0/32/7', '10.0.0.0', '10.0.0.0/33', '10.0.0.0/99',
 		'10.0.0.0/-1', '10.0.0.0/+8', '10.0.0.0/ 8', '10.0.0.0/8 ', '10.0.0.0/008', '10.0.0.0//8',
 		'10.0.0/8', '10.0.0.0.0/8', '256.0.0.0/8', ' 10.0.0.0/8', '/8', '/', ''] {
 		if c := parse_cidr(bad) {
