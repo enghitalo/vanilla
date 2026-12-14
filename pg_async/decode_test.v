@@ -258,7 +258,8 @@ fn test_row_accessors_read_the_new_types() {
 	r := row_with([?[]u8(hex('c7e5b8ff8279457ca557cba06320423b')), ?[]u8(hex('0002ffcca45c5431')),
 		?[]u8(hex('0000262a')), ?[]u8(hex('0002 0000 0000 0002 007b 1194')), ?[]u8(hex('40200000')),
 		?[]u8(hex('00000001 00000000 00000017 00000002 00000001 00000004 00000007 00000004 00000009')),
-		?[]u8(hex('00000001 00000000 00000019 00000002 00000001 00000001 61 00000001 62')), ?[]u8(none)])
+		?[]u8(hex('00000001 00000000 00000019 00000002 00000001 00000001 61 00000001 62')),
+		?[]u8(none)])
 	mut text := []u8{}
 	r.uuid_into(0, mut text)!
 	assert text.bytestr() == 'c7e5b8ff-8279-457c-a557-cba06320423b'
@@ -309,7 +310,7 @@ fn test_array_helpers_append_all_or_nothing_and_check_the_element_type() {
 	r := row_with([
 		?[]u8(hex('00000001 00000001 00000017 00000003 00000001 00000004 00000001 ffffffff 00000004 00000003'))
 		?[]u8(hex('00000001 00000000 000002bc 00000002 00000001 00000004 3fc00000 00000004 40200000'))
-		?[]u8(hex(text_array_ab)),
+		?[]u8(hex(text_array_ab))
 	])
 	// int4[] {1, NULL, 3}: an error, and the buffer keeps only what it had.
 	mut ints := [i32(42)]
@@ -464,11 +465,7 @@ fn test_decoding_allocates_nothing() {
 		uuid_into(u, mut out) or { panic(err) }
 		numeric_text_into(num, mut out) or { panic(err) }
 		sink += decode_numeric_i64_scaled(num, 4) or { 0 }
-		mut it := decode_array(arr) or { panic(err) }
-		for {
-			v := it.next() or { break }
-			sink += v.bytes.len
-		}
+		sink += array_bytes(arr)
 		cols := res.columns() or { panic(err) }
 		sink += cols.index('created_at') or { -1 }
 		sink += i64(cols.type_oid(2) or { 0 })
@@ -484,12 +481,7 @@ fn test_decoding_allocates_nothing() {
 		texts.clear()
 		arr_row.text_array_into(1, mut texts) or { panic(err) }
 		sink += ints[1] + texts.len
-		// A caller-side walk, appending with push_many (BEST_PRACTICES §5).
-		mut walk := arr_row.array_iter(1) or { panic(err) }
-		for {
-			v := walk.next() or { break }
-			unsafe { out.push_many(v.bytes.data, v.bytes.len) }
-		}
+		append_elements(arr_row, 1, mut out)
 	}
 	// And every decoder and accessor, over one encoding of each input.
 	for seed in seeds {
@@ -498,6 +490,31 @@ fn test_decoding_allocates_nothing() {
 	after := gc_heap_usage().bytes_since_gc
 	assert sink != 0
 	assert after == before, '${after - before} bytes allocated'
+}
+
+// array_bytes and append_elements walk an ArrayIter in a function of their
+// own. When the function holding a `mut` iterator also unwraps a narrow
+// scalar Result (`!i32`, `!u32`, `!bool`... such as `row.int4(0) or { -1 }`),
+// V copies the iterator to the heap on every call (vlang/v#33658), which
+// test_decoding_allocates_nothing would count.
+fn array_bytes(b []u8) i64 {
+	mut it := decode_array(b) or { return -1 }
+	mut n := i64(0)
+	for {
+		v := it.next() or { break }
+		n += v.bytes.len
+	}
+	return n
+}
+
+// append_elements is a caller-side walk, appending with push_many
+// (BEST_PRACTICES §5).
+fn append_elements(row Row, i int, mut out []u8) {
+	mut walk := row.array_iter(i) or { panic(err) }
+	for {
+		v := walk.next() or { break }
+		unsafe { out.push_many(v.bytes.data, v.bytes.len) }
+	}
 }
 
 // int4[] {7, 9} and text[] {a, b}, as PostgreSQL sends them.
@@ -547,11 +564,7 @@ fn decode_everything(b []u8, mut out []u8, mut ints []i32, mut texts [][]u8) i64
 	sink += decode_numeric_i64_scaled(b, 0) or { 0 }
 	sink += decode_numeric_i64_scaled(b, 2) or { 0 }
 	sink += decode_numeric_i64_scaled(b, 18) or { 0 }
-	mut it := decode_array(b) or { ArrayIter{} }
-	for {
-		v := it.next() or { break }
-		sink += v.bytes.len
-	}
+	sink += array_bytes(b)
 	if cols := columns_from(b) {
 		for i in 0 .. cols.len() {
 			sink += (cols.name(i) or { []u8{} }).len

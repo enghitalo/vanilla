@@ -100,7 +100,7 @@ fn test_async_db_workload() {
 		from pg_async_test_items where price between $1 and $2 limit $3', [
 		?[]u8('10'.bytes())
 		?[]u8('60'.bytes())
-		?[]u8('50'.bytes()),
+		?[]u8('50'.bytes())
 	])!
 	mut it := res.rows()
 	mut n := 0
@@ -138,7 +138,7 @@ fn test_async_db_workload() {
 	// Empty range (the async-db anti-cheat): zero matching rows, clean iteration.
 	empty := c.query(r'select id from pg_async_test_items where price between $1 and $2', [
 		?[]u8('900000'.bytes())
-		?[]u8('999999'.bytes()),
+		?[]u8('999999'.bytes())
 	])!
 	mut eit := empty.rows()
 	if _ := eit.next() {

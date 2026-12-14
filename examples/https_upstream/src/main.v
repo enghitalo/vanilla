@@ -96,7 +96,7 @@ fn view(req []u8, s int, n int) string {
 }
 
 // leading_int reads the decimal digits that start req[s..s + n], in place: 0
-// when there are none, saturating at max_fill (as string.int() does).
+// when there are none, saturating at max_fill (as string.i32() does).
 @[direct_array_access]
 fn leading_int(req []u8, s int, n int) int {
 	mut v := 0
