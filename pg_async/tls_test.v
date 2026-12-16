@@ -87,12 +87,17 @@ fn pump(mut c PgConn, ms int) !Result {
 	return error('query did not complete in ${ms} ms')
 }
 
-// int_of unwraps the column into a local before returning it: with the `or`
-// inside the return, V copies `res` to the heap on every call, which
-// test_tls_queries_do_not_grow_the_heap would count (vlang/v#30856).
+// int_of reads the first row's first column. The `!i32` unwrap lives in
+// int4_of: in the function that holds `res`, V copies `res` to the heap on
+// every call (vlang/v#33658; vlang/v#30856 before it), which
+// test_tls_queries_do_not_grow_the_heap would count.
 fn int_of(res Result) int {
 	mut it := res.rows()
 	row := it.next() or { panic('expected a row') }
+	return int4_of(row)
+}
+
+fn int4_of(row Row) int {
 	v := row.int4(0) or { panic(err) }
 	return int(v)
 }

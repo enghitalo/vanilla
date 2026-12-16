@@ -179,11 +179,7 @@ fn on_db_ready(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 			st.body << `,`
 		}
 		first = false
-		core.append_str(mut st.body, row_id_key)
-		wi(mut st.body, row.int4(0) or { -1 })
-		core.append_str(mut st.body, row_name_key)
-		json_escape_into(mut st.body, row.text(1) or { []u8{} })
-		st.body << `}`
+		write_row(mut st.body, row)
 	}
 	st.body << `]`
 	st.pool.release(idx)
@@ -192,6 +188,18 @@ fn on_db_ready(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 	core.append_str(mut out, resp_json_sep)
 	wb(mut out, st.body)
 	return .done
+}
+
+// write_row appends one row as a JSON object. Its `!i32` unwrap (row.int4)
+// stays out of on_db_ready: a function that holds a `mut` iterator and also
+// unwraps a narrow scalar Result makes V copy the iterator's source (`poll`)
+// to the heap on every call (vlang/v#33658).
+fn write_row(mut body []u8, row pg_async.Row) {
+	core.append_str(mut body, row_id_key)
+	wi(mut body, row.int4(0) or { -1 })
+	core.append_str(mut body, row_name_key)
+	json_escape_into(mut body, row.text(1) or { []u8{} })
+	body << `}`
 }
 
 // wb/wi — the zero-alloc append helpers (docs/BEST_PRACTICES.md §3b).

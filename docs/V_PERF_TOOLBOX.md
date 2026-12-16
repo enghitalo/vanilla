@@ -209,6 +209,18 @@ on V 0.5.2 `5516000` (2026-10-09), after the upstream fixes they led to.
   callback (`call_wake`, `call_handler`, `call_conn_handler`: server/callbacks.v,
   server/backend_epoll/callbacks_linux.c.v). CI runs
   `scripts/check_no_eventloop_heap_copy.sh`.
+- **A narrow scalar Result unwrap moves its function's iterators** to the
+  heap on every call (vlang/v#33658). The unwrap only has to be in the same
+  function: a `!i32`, `!u32`, `!bool` or any other Result narrower than a
+  pointer, such as `row.int4(0) or { -1 }` or `cols.type_oid(i) or { 0 }`.
+  What moves is a local or by-value parameter whose address goes into a method
+  that returns a view: a `mut` iterator before `next()`, a `Result` before
+  `rows()`, a `QueryPoll` before `poll.result.rows()`. V before vlang/v
+  `73c8fb92` keeps them on the stack.
+  - Rule: unwrap narrow scalars in a helper of their own, not in the function
+    that walks the iterator (examples/async_db_pg's `write_row`, pg_async's
+    `int4_of` and `array_bytes` in its tests).
+  - `!int`, `!i64` and `!u64` are as wide as a pointer and don't trigger it.
 - **Forwarding a `mut` parameter in a comptime call works** since
   vlang/v#29404: `app.$method(req, p, mut out)`.
 - **Methods are values** since vlang/v#29551: `App.one` and `T.$method` are

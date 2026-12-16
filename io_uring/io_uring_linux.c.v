@@ -305,7 +305,7 @@ fn setup_ring(entries u32, ring &Ring, flags u32) int {
 	p := Params{
 		flags: flags
 	}
-	fd := unsafe { C.syscall(C.SYS_io_uring_setup, entries, &p) }
+	fd := unsafe { int(C.syscall(C.SYS_io_uring_setup, entries, &p)) }
 	if fd < 0 {
 		return -C.errno
 	}
@@ -429,7 +429,7 @@ pub fn register_ring_fd(ring &Ring) int {
 		offset: u32(0xFFFF_FFFF) // -1: the kernel picks the slot and writes it back
 		data:   u64(r.ring_fd)
 	}
-	ret := unsafe { C.syscall(C.SYS_io_uring_register, r.ring_fd, ioring_register_ring_fds, &up, 1) }
+	ret := unsafe { int(C.syscall(C.SYS_io_uring_register, r.ring_fd, ioring_register_ring_fds, &up, 1)) }
 	if ret < 0 {
 		return -C.errno
 	}
@@ -482,8 +482,8 @@ fn cq_needs_flush(r &Ring) bool {
 // register_ring_fd succeeded. Returns the syscall result, or -errno.
 fn enter(r &Ring, to_submit u32, min_complete u32, flags u32, arg voidptr, argsz u64) int {
 	ret := unsafe {
-		C.syscall(C.SYS_io_uring_enter, r.enter_fd, to_submit, min_complete, flags | r.enter_flags,
-			arg, argsz)
+		int(C.syscall(C.SYS_io_uring_enter, r.enter_fd, to_submit, min_complete, flags | r.enter_flags,
+			arg, argsz))
 	}
 	if ret < 0 {
 		return -C.errno

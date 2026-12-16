@@ -39,7 +39,7 @@ fn test_async_query_pump_against_live_pg() {
 		expect := round + 7
 		assert c.async_submit(r'select $1::int4, $2::text', [
 			?[]u8('${expect}'.bytes())
-			?[]u8('round'.bytes()),
+			?[]u8('round'.bytes())
 		])
 		assert c.is_busy()
 

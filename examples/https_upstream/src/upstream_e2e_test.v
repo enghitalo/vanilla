@@ -290,8 +290,9 @@ fn failure_of(resp string) string {
 	return resp.all_after('X-Upstream-Failure: ').all_before('\r\n')
 }
 
-// The <n> of /fill/<n>/ is read in place, with string.int()'s answers: the
-// leading digits, 0 without any, saturated at max_fill.
+// The <n> of /fill/<n>/ is read in place, with string.i32()'s answers: the
+// leading digits, 0 without any, saturated at max_fill. (string.int() saturates
+// at max_i64 since V's int became 64-bit.)
 fn test_fill_count_is_read_in_place() {
 	for s, want in {
 		'16':                   16
@@ -307,7 +308,7 @@ fn test_fill_count_is_read_in_place() {
 		req := 'POST /fill/${s}/echo HTTP/1.1\r\n'.bytes()
 		start := 'POST /fill/'.len
 		assert leading_int(req, start, s.len) == want, s
-		assert leading_int(req, start, s.len) == s.int(), s
+		assert leading_int(req, start, s.len) == s.i32(), s
 	}
 }
 
