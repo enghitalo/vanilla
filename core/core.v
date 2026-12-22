@@ -254,7 +254,9 @@ pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, conti
 // continuation still runs when the fd is ready, with event_loop.orphaned()
 // true, to consume the reply (see EventLoop.orphaned). Use it only for fds
 // whose lifetime you manage; per-request fds (timerfd, pipe) must use
-// watch_fd() so they are closed on disconnect and do not leak.
+// watch_fd() so they are closed on disconnect and do not leak. A continuation
+// that watches such an fd again (the reply came in part) calls this again: a
+// plain watch_fd() there makes the fd the request's, closed on disconnect.
 pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.timeout_ms = 0
 	event_loop.persistent = true

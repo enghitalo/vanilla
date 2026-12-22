@@ -11,6 +11,7 @@ import kqueue
 fn C.pipe(fds &i32) int
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.fcntl(fd int, cmd int, arg int) int
+fn C.dup2(oldfd int, newfd int) int
 
 // Unit tests for the kqueue worker's per-fd queue of waiters
 // (watch_queue_darwin.c.v), on a real kqueue: who is the head, who queues
@@ -28,6 +29,7 @@ mut:
 	order  []int // the payload of each run, in order
 	rearm  int = -1 // a run with this payload watches its fd again and suspends
 	reason []core.WakeReason
+	held   bool // qt_hold_clients ran
 }
 
 const qt_runs = &QtRuns{}
@@ -73,7 +75,27 @@ fn qt_other(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidp
 	return .done
 }
 
+// qt_hold_clients keeps the made-up client numbers of these tests (100 to
+// 111: connections the worker has no KqConn for) open for the whole file, so
+// no pipe, socket or kqueue a test opens can get one, however many fds the
+// tests leave open or the runner hands down. A watched fd with a client's
+// number would be taken for that client's own socket.
+fn qt_hold_clients() {
+	mut runs := unsafe { qt_runs }
+	if runs.held {
+		return
+	}
+	runs.held = true
+	r, _ := qt_pipe()
+	for n in 100 .. 112 {
+		if !qt_open(n) {
+			assert C.dup2(r, n) == n
+		}
+	}
+}
+
 fn qt_worker() &KqWorker {
+	qt_hold_clients()
 	return &KqWorker{
 		kq:       kqueue.create_kqueue_fd()
 		conns:    []&KqConn{len: kq_table_min, init: unsafe { nil }}
@@ -305,6 +327,89 @@ fn test_timed_out_waiter_is_not_the_heads_run() {
 	assert w.watches[r].udata == voidptr(u64(1)), "the head lost its payload to the waiter's watch"
 	assert qt_queue(w, r) == [kq_watch_orphaned, kq_watch_background]
 	assert w.run_src == -1
+}
+
+// qt_rewatch_then_bad watches its fd again (its reply came in part), then a
+// second fd that is none (a timer that failed to open), and suspends.
+fn qt_rewatch_then_bad(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	event_loop.watch_fd_persistent(ready_fd, .readable, qt_cont, watch_payload)
+	event_loop.watch_fd(-1, .readable, qt_other, unsafe { nil })
+	return .suspend
+}
+
+// A second watch from one call ends the first, also when it is refused for
+// being no fd at all. The head of a pooled fd that watched it again and then
+// had such a watch refused is not waited for any more, but the rest of its
+// reply is still due there: its watch stays in its place as a tombstone, as
+// after a second watch on a fd kqueue rejects. Given to the next waiter, the
+// place would hand it that reply.
+fn test_refused_watch_after_a_rearm_leaves_a_tombstone() {
+	qt_reset()
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	c := qt_conn(mut w, r)
+	mut l := qt_loop(w, c)
+	l.watch_fd_persistent(r, .readable, qt_rewatch_then_bad, voidptr(u64(1)))
+	mut b := qt_loop(w, 101)
+	b.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(2)))
+	x := u8(`x`)
+	assert C.write(wr, &x, 1) == 1
+	mut events := [8]C.kevent{}
+	assert qt_wait(mut w, mut events) == 1
+	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
+	assert w.watches[r].client_fd == kq_watch_orphaned, 'the next waiter took the place of a head whose reply is still due'
+	assert w.watches[r].udata == voidptr(u64(1)) && w.watches[r].armed
+	assert qt_queue(w, r) == [101]
+	assert qt_runs.order.len == 0 // nobody ran on the head's event
+}
+
+// The same for a request-owned fd nobody else waits on: the watch a refused
+// one follows is ended, and its fd closed, as the fd of any watch its request
+// does not park on. Left as it was, the fd stayed open and armed, in a slot
+// naming a connection that is about to close.
+fn test_refused_second_watch_ends_the_first() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	mut l := qt_loop(w, 100)
+	l.watch_fd(r, .readable, qt_cont, unsafe { nil })
+	assert w.watches[r].client_fd == 100
+	l.watch_fd(-1, .readable, qt_cont, unsafe { nil })
+	assert l.last_watched == -1
+	assert w.watches[r].client_fd == kq_watch_free, 'the first watch outlived the refused one'
+	assert !qt_open(r)
+}
+
+// qt_closed_rewatch closes its fd and watches the number again, which kqueue
+// refuses.
+fn qt_closed_rewatch(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut r := unsafe { qt_runs }
+	r.order << int(u64(watch_payload))
+	C.close(ready_fd)
+	event_loop.watch_fd(ready_fd, .readable, qt_closed_rewatch, watch_payload)
+	return .suspend
+}
+
+// A clientless head whose watch on its fd is refused gives its place to the
+// next waiter once: that one runs, and so does the one behind it.
+fn test_background_head_whose_rewatch_is_refused_gives_its_place_once() {
+	qt_reset()
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	mut head := qt_loop(w, -1)
+	head.watch_fd(r, .readable, qt_closed_rewatch, voidptr(u64(0)))
+	for i in 1 .. 3 {
+		mut l := qt_loop(w, -1)
+		l.watch_fd(r, .readable, qt_cont, voidptr(u64(i)))
+	}
+	assert w.watches[r].client_fd == kq_watch_background
+	assert qt_queue(w, r) == [kq_watch_background, kq_watch_background]
+	x := u8(`x`)
+	assert C.write(wr, &x, 1) == 1
+	mut events := [8]C.kevent{}
+	assert qt_wait(mut w, mut events) == 1
+	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
+	assert qt_runs.order == [0, 1, 2], 'a waiter lost its place without running: ${qt_runs.order}'
+	assert w.watches[r].client_fd == kq_watch_free
 }
 
 // Whether a fd is its request's or its caller's is what the last watch of a

@@ -96,6 +96,7 @@ mut:
 	pool_w  i64
 	orphans i64 // /pool continuations that ran orphaned
 	lazy    i64 // runs of the first /queued continuation
+	behind  i64 // replies a /queued continuation answered
 	bg_r    i64 // the fd wp_on_start watches, with no client
 	bg_runs i64 // runs of its continuation
 	bg_last i64 // the byte the last one read
@@ -111,6 +112,7 @@ fn wp_reset() {
 	stdatomic.store_i64(&s.pool_w, -1)
 	stdatomic.store_i64(&s.orphans, 0)
 	stdatomic.store_i64(&s.lazy, 0)
+	stdatomic.store_i64(&s.behind, 0)
 	stdatomic.store_i64(&s.bg_r, -1)
 	stdatomic.store_i64(&s.bg_runs, 0)
 	stdatomic.store_i64(&s.bg_last, 0)
@@ -267,6 +269,7 @@ fn wp_queued_done(mut res []u8, ready_fd int, _ready_fd_error bool, watch_payloa
 	}
 	res << wp_pool_head
 	res << b
+	stdatomic.add_i64(&s.behind, 1)
 	return .done
 }
 
@@ -746,6 +749,17 @@ fn check_queued_head_whose_step_was_refused(backend server.IOBackend) ! {
 	assert wp_until(&s.lazy, 1), '${backend}: the head did not run'
 	b := u8(`B`)
 	assert C.vanilla_write(pool_w, &b, 1) == 1
+	// Who took that reply, before any wait on a connection: vtest's waits
+	// have no deadline, and a head that ran again leaves the request behind
+	// it without an answer for ever.
+	for _ in 0 .. 3000 {
+		if stdatomic.load_i64(&s.lazy) > 1 || stdatomic.load_i64(&s.behind) > 0 {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	assert stdatomic.load_i64(&s.lazy) == 1, "${backend}: the head, whose step was refused, ran again on the next request's reply"
+	assert stdatomic.load_i64(&s.behind) == 1, '${backend}: nobody took the reply of the request behind the head'
 	second := h.wait(o2.group, vtest.frames(1))!
 	mut want := wp_pool_head.clone()
 	want << `B`
