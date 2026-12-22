@@ -567,14 +567,18 @@ fn check_conn_id_in_queued_runs(backend server.IOBackend) ! {
 	}
 	assert ci_until(&s.start_runs, 1, 3000) == 1
 	assert stdatomic.load_i64(&s.start_id) == 0, 'on_worker_start has no connection'
-	mut a := ci_dial(h.port())!
-	defer {
-		a.close()
-	}
-	mut b := ci_dial(h.port())!
-	defer {
-		b.close()
-	}
+	mut a, mut b := ci_queue_two(h.port(), int(fds[1]))!
+	a.close()
+	b.close()
+}
+
+// ci_queue_two parks two clients' requests on the shared pipe, the second
+// behind the first, answers both with one write and checks the id each
+// continuation saw. The clients come back open.
+fn ci_queue_two(port int, pipe_w int) !(CiClient, CiClient) {
+	mut s := unsafe { ci }
+	mut a := ci_dial(port)!
+	mut b := ci_dial(port)!
 	a.send(ci_get('/id'))!
 	b.send(ci_get('/id'))!
 	assert a.reports(1, 3000).len == 1, a.acc.bytestr()
@@ -585,7 +589,7 @@ fn check_conn_id_in_queued_runs(backend server.IOBackend) ! {
 	b.send(ci_get('/queue'))!
 	assert ci_until(&s.parked, 2, 3000) == 2
 	two := [u8(`a`), `b`]!
-	assert C.vanilla_write(int(fds[1]), &two[0], 2) == 2
+	assert C.vanilla_write(pipe_w, &two[0], 2) == 2
 	qa := a.reports(2, 3000)
 	qb := b.reports(2, 3000)
 	got := a.acc.bytestr() + ' / ' + b.acc.bytestr()
@@ -593,13 +597,16 @@ fn check_conn_id_in_queued_runs(backend server.IOBackend) ! {
 	assert qa[0] != 0 && qa[1] == qa[0], 'a queued continuation got another id: ${got}'
 	assert qb[0] != 0 && qb[1] == qb[0], 'a queued continuation got another id: ${got}'
 	assert qa[0] != qb[0], got
+	return a, b
 }
 
 // A client that leaves while parked on a caller-owned fd
 // (watch_fd_persistent) still has its reply taken, by a tombstone's run,
 // which has no connection: 0, even when its old fd number is a live
-// connection's by then.
-fn check_conn_id_in_tombstone_run(backend server.IOBackend) ! {
+// connection's by then. With `after_queue`, on a fd that two other clients'
+// requests queued on and were answered from before, their connections still
+// open: the watch slot the tombstone takes has had a queue.
+fn check_conn_id_in_tombstone_run(backend server.IOBackend, after_queue bool) ! {
 	ci_reset()
 	mut fds := [2]i32{}
 	assert C.pipe(&fds[0]) == 0
@@ -613,6 +620,18 @@ fn check_conn_id_in_tombstone_run(backend server.IOBackend) ! {
 		C.close(int(fds[0]))
 		C.close(int(fds[1]))
 	}
+	mut others := []CiClient{}
+	if after_queue {
+		a, b := ci_queue_two(h.port(), int(fds[1]))!
+		others << a
+		others << b
+	}
+	defer {
+		for mut o in others {
+			o.close()
+		}
+	}
+	open := i64(others.len)
 	// c parks on the pipe and leaves: its watch becomes a tombstone, which
 	// runs when its reply comes. By then d has c's fd number: the run's
 	// client_fd names a live connection that is not its own.
@@ -622,16 +641,16 @@ fn check_conn_id_in_tombstone_run(backend server.IOBackend) ! {
 	c_fd := ci_fields(c.acc.bytestr(), ' fd=')
 	assert cr.len == 1 && c_fd.len == 1, c.acc.bytestr()
 	c.send(ci_get('/orphan'))!
-	assert ci_until(&s.parked, 1, 3000) == 1
+	assert ci_until(&s.parked, open + 1, 3000) == open + 1
 	c.close()
 	srv := h.server_ref()
 	for _ in 0 .. 3000 {
-		if stdatomic.load_i64(&srv.active_conns.n) == 0 {
+		if stdatomic.load_i64(&srv.active_conns.n) <= open {
 			break // c is closed, its watch a tombstone
 		}
 		time.sleep(time.millisecond)
 	}
-	assert stdatomic.load_i64(&srv.active_conns.n) == 0
+	assert stdatomic.load_i64(&srv.active_conns.n) == open
 	mut d := ci_dial(h.port())!
 	defer {
 		d.close()
@@ -735,7 +754,13 @@ fn test_epoll_conn_id_in_queued_runs() ! {
 
 fn test_epoll_conn_id_in_tombstone_run() ! {
 	$if linux {
-		check_conn_id_in_tombstone_run(.epoll)!
+		check_conn_id_in_tombstone_run(.epoll, false)!
+	}
+}
+
+fn test_epoll_conn_id_in_tombstone_run_after_queued_ones() ! {
+	$if linux {
+		check_conn_id_in_tombstone_run(.epoll, true)!
 	}
 }
 
@@ -777,7 +802,14 @@ fn test_kqueue_conn_id_in_queued_runs() ! {
 
 fn test_kqueue_conn_id_in_tombstone_run() ! {
 	$if macos {
-		check_conn_id_in_tombstone_run(unsafe { server.IOBackend(0) })!
+		check_conn_id_in_tombstone_run(unsafe { server.IOBackend(0) }, false)!
+	}
+}
+
+fn test_kqueue_conn_id_in_tombstone_run_after_queued_ones() ! {
+	$if macos {
+		check_conn_id_in_tombstone_run(unsafe { server.IOBackend(0) },
+			true)!
 	}
 }
 
