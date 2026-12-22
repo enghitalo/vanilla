@@ -1071,7 +1071,9 @@ fn ta_with_end(port int, reqs string, bare bool) !string {
 // alone. The epoll worker does not run that one: its userspace session takes
 // a short recv for a drained socket (tls/vanilla_tls.c, vtls_recv), so a FIN
 // already queued behind the last record read on that edge is never met, and
-// the connection stays open until a timeout. That is the session's to fix.
+// the connection stays open. No timeout ends that: a taken-over connection
+// with nothing buffered has neither a read deadline nor an idle one. That
+// is the session's to fix.
 fn check_tls_upgrade_with_end_of_stream(backend server.IOBackend, bare_fin bool) ! {
 	up := 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n'
 	ends := if bare_fin { [false, true] } else { [false] }

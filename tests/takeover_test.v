@@ -11,7 +11,8 @@
 // POST /up tries to from the head of a streamed upload, and GET /hold
 // upgrades to a protocol whose one frame ends at a `!` (tk_hold). GET /upfile
 // upgrades with a body: a file region handed off with core.queue_file
-// (GET /upfilew arms a watch as well, and does not park).
+// (GET /upfilew arms a watch as well, and does not park; GET /upfull leaves
+// the send buffer at its default size, for a region of several MiB).
 //
 // What is checked, as core/takeover_slot.c.v states it:
 //   - the switching response goes out first, and what was sent behind the
@@ -147,7 +148,8 @@ fn tk_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		return .done
 	}
 	watching := tk_prefix(req, 'GET /upfilew ')
-	if tk_prefix(req, 'GET /upfile ') || watching {
+	full := tk_prefix(req, 'GET /upfull ')
+	if tk_prefix(req, 'GET /upfile ') || watching || full {
 		// An upgrade whose response has a body: a region of a file, handed
 		// off where the worker takes one, appended where it does not.
 		if !core.queue_takeover(tk_lines, unsafe { nil }) {
@@ -166,9 +168,11 @@ fn tk_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			event_loop.watch_fd(int(fds[0]), .readable, tk_park_done, unsafe { nil })
 		}
 		core.append_str(mut out, tk_101)
-		// A small send buffer, so a large region waits for the client.
-		small := 4096
-		C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &small, 4)
+		if !full {
+			// A small send buffer, so a large region waits for the client.
+			small := 4096
+			C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &small, 4)
+		}
 		s := unsafe { tk }
 		file_fd := int(stdatomic.load_i64(&s.file_fd))
 		file_len := stdatomic.load_i64(&s.file_len)
@@ -922,28 +926,29 @@ fn check_takeover_deadline_is_per_frame(backend server.IOBackend) ! {
 	assert c.eof(3000), '${backend}: a frame stalled half-way was not reaped'
 }
 
-// tk_file_run asks GET /upfile for `length` bytes of the fixture and sends a
+// tk_file_run asks GET `path` for `length` bytes of the fixture and sends a
 // line behind the upgrade: with `apart`, once the server has had time to
 // start on the file (which then waits for the client, who has read only the
 // 101 so far); otherwise in the same write as the request. The answer must
 // be the 101, the region and the line's echo, in that order and nothing else.
-fn tk_file_run(backend server.IOBackend, port int, length int, apart bool) ! {
+fn tk_file_run(backend server.IOBackend, port int, path string, length int, apart bool) ! {
 	mut s := unsafe { tk }
 	stdatomic.store_i64(&s.file_len, length)
 	mut c := tk_dial(port)!
 	defer {
 		c.close()
 	}
+	req := 'GET ' + path + ' HTTP/1.1\r\nHost: x\r\n\r\n'
 	if apart {
-		c.send('GET /upfile HTTP/1.1\r\nHost: x\r\n\r\n')!
+		c.send(req)!
 		time.sleep(200 * time.millisecond)
 		c.send('one\n')!
 		time.sleep(200 * time.millisecond)
 	} else {
-		c.send('GET /upfile HTTP/1.1\r\nHost: x\r\n\r\none\n')!
+		c.send(req + 'one\n')!
 	}
 	want := tk_101.len + length + 'echo:one\n'.len
-	deadline := time.sys_mono_now() + u64(10) * 1_000_000_000
+	deadline := time.sys_mono_now() + u64(30) * 1_000_000_000
 	mut buf := []u8{len: 64 * 1024}
 	mut quiet := 0
 	for quiet < 100 && time.sys_mono_now() < deadline {
@@ -992,9 +997,9 @@ fn check_takeover_follows_its_file_region(backend server.IOBackend) ! {
 	defer {
 		h.stop()
 	}
-	tk_file_run(backend, h.port(), 64, false)!
-	tk_file_run(backend, h.port(), tk_big_len, false)!
-	tk_file_run(backend, h.port(), tk_big_len, true)!
+	tk_file_run(backend, h.port(), '/upfile', 64, false)!
+	tk_file_run(backend, h.port(), '/upfile', tk_big_len, false)!
+	tk_file_run(backend, h.port(), '/upfile', tk_big_len, true)!
 }
 
 // tk_fixture writes a file of `length` bytes, all `f`, opens it and makes it
@@ -1033,7 +1038,9 @@ fn tk_file_then_close(backend server.IOBackend, port int, path string, length in
 // request: the frame is answered behind the region, which is a response's
 // body and not answers left unread. A region one byte larger is not read
 // in: the response goes out whole, then the connection closes, and it was
-// never taken over.
+// never taken over. Both limits are met before the first flush, so the send
+// buffer keeps its default size here (GET /upfull): 8 MiB through 4 KiB of
+// it took seconds.
 fn check_takeover_file_region_and_the_limits(backend server.IOBackend) ! {
 	tk_reset()
 	max := core.max_pending_write_bytes
@@ -1046,8 +1053,8 @@ fn check_takeover_file_region_and_the_limits(backend server.IOBackend) ! {
 	defer {
 		h.stop()
 	}
-	tk_file_run(backend, h.port(), max, false)!
-	tk_file_then_close(backend, h.port(), '/upfile', max + 1, max + 1)!
+	tk_file_run(backend, h.port(), '/upfull', max, false)!
+	tk_file_then_close(backend, h.port(), '/upfull', max + 1, max + 1)!
 	assert tk_conns_until(mut h, 0, 3000) == 0
 }
 

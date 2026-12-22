@@ -65,6 +65,14 @@ const kq_max_events = 1024
 // closed connection's buffers go to the next one (KqWorker.free_conns).
 const kq_read_buf_cap = 8 * 1024
 const kq_write_buf_cap = 16 * 1024
+// The largest write buffer a closed connection leaves to the pool
+// (close_conn); a larger one is freed, and the state gets one of the first
+// capacity. A write buffer has no ceiling of its own (the read buffer's is
+// Limits.max_request_bytes): it holds whatever a handler appended, and a file
+// region of any size once a request is pipelined behind it, or 8 MiB of one
+// at a takeover (kq_materialise_file). Kept, the next connection on that
+// state would carry it for its life.
+const kq_write_buf_keep = 1024 * 1024
 // A request whose Content-Length takes it above this is streamed: answered
 // from its head while its body is read and dropped (start_body_drain).
 const kq_stream_body_above = 1024 * 1024
@@ -502,12 +510,19 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	}
 	socket.close_socket(fd) // takes its filters out of the kqueue
 	// Reuse instead of free: every field a fresh KqConn would have is reset
-	// here, and the buffers keep their capacity for the next connection.
+	// here, and the buffers keep their capacity for the next connection (the
+	// write buffer up to kq_write_buf_keep).
 	unsafe {
 		cs.read_buf.len = 0
 		cs.write_buf.len = 0
 	}
+	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, if w.tls_cfg == unsafe { nil } {
+		kq_write_buf_cap
+	} else {
+		kq_tls_write_buf_cap
+	})
 	cs.write_off = 0
+	cs.http_end = 0
 	cs.read_deadline = 0
 	cs.write_deadline = 0
 	cs.file_fd = -1
@@ -522,12 +537,21 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	cs.eof = false
 	cs.read_off = false
 	cs.write_armed = false
-	if cs.takeover != unsafe { nil } {
-		w.end_takeover(mut cs)
-	}
+	cs.takeover = unsafe { nil }
+	cs.takeover_state = unsafe { nil }
 	w.conns[fd] = w.dead
 	w.closed << fd
 	w.free_conns << cs
+}
+
+// kq_trim_buf replaces a buffer whose capacity grew past `keep` with an
+// empty one of capacity `fresh`, and frees the old one.
+@[inline]
+fn kq_trim_buf(mut buf []u8, keep int, fresh int) {
+	if buf.cap > keep {
+		unsafe { buf.free() }
+		buf = []u8{len: 0, cap: fresh}
+	}
 }
 
 // is_dead reports whether a table slot holds the mark of a connection closed
@@ -1165,6 +1189,9 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 //     closes at once instead, and the frames before the FIN are dropped
 //     unprocessed: a bare FIN is a peer that is gone, whose last frames nobody
 //     could answer (the epoll worker's rule, read_while_parked);
+//   • either close is close_conn, at once: output the connection still owed
+//     (a response or an answer not yet sent, the rest of a file region) is
+//     cut, not flushed first. The same on the epoll worker;
 //   • a buffer as large as a request may be: the rest waits in the socket
 //     until the park ends (resume).
 @[direct_array_access]

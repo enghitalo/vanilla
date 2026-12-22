@@ -78,7 +78,10 @@ pub fn set_queue_file_allowed(allowed bool) {
 // connection over (core.queue_takeover) may queue a region there of up to
 // max_pending_write_bytes: the kqueue worker reads it into memory, so that
 // the new protocol's bytes follow it. A larger one is sent whole, and the
-// connection then closes without being taken over. The fd must stay open and is never
+// connection then closes without being taken over. That bound is on a
+// region handed off, not on the response: a handler that appends the bytes
+// itself, as it must where queue_file returns false (every HTTPS connection
+// on kqueue), is taken over whatever their size. The fd must stay open and is never
 // closed by the worker (assets keep one fd open for their whole life;
 // sendfile() with an explicit offset never touches the fd's own position, so
 // the same fd is safe to send concurrently from many connections/threads).

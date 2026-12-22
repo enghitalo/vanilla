@@ -25,10 +25,16 @@
 //     connection may stay quiet), and its read deadline covers only a frame
 //     that arrived in part: it ends when a frame is consumed (drain_takeover)
 //     and starts again for a partial one behind it (update_read_deadline);
-//   • a peer's EOF closes it, parked or not: the protocol has its own close,
-//     which its ConnHandler answers with .close. What is already appended
-//     goes out first (takeover_eof): the switching response of an upgrade
-//     request that arrived with its FIN, the answers to the frames before it;
+//   • a peer's EOF closes it: the protocol has its own close, which its
+//     ConnHandler answers with .close. Read by serve, what is already
+//     appended goes out first (takeover_eof): the switching response of an
+//     upgrade request that arrived with its FIN, the answers to the frames
+//     before it. Read while its ConnHandler is parked (on_readable_parked),
+//     the connection closes at once: the park ends, the frames ahead of the
+//     FIN are dropped, and what was still owed is cut, an answer not yet
+//     sent or the rest of the upgrade response's file. That is the rule of
+//     both workers for a connection that is parked (the epoll worker's
+//     read_while_parked);
 //   • a ConnHandler cannot hand anything off: core.queue_file is refused
 //     while it runs, and a takeover it queues is dropped after the call
 //     (both slots are the thread's, and nothing takes them for it);
@@ -43,9 +49,7 @@
 //     bytes is not read in: the response goes out whole, with sendfile(2),
 //     and the connection closes without being taken over;
 //   • it is taken over once: a takeover queued by the continuation of its
-//     ConnHandler's park is dropped (take_takeover);
-//   • closed, its write buffer goes back to the pool only up to
-//     kq_takeover_keep_cap (end_takeover).
+//     ConnHandler's park is dropped (take_takeover).
 
 module server
 
@@ -64,12 +68,6 @@ fn call_conn_handler(h core.ConnHandler, buf []u8, mut out []u8, fd int, takeove
 // of a connection being taken over (kq_takeover_file): the pending-write
 // cap, which is what one connection may hold unsent for its peer.
 const kq_takeover_file_max = i64(core.max_pending_write_bytes)
-
-// kq_takeover_keep_cap is the largest write buffer a taken-over connection
-// leaves to the pool when it closes (end_takeover). Its buffer may have held
-// a file region and the answers to a peer that was not reading, 16 MiB at
-// most; kept, the next connection on that state would carry it for its life.
-const kq_takeover_keep_cap = 1024 * 1024
 
 // take_takeover empties this thread's takeover slot after a handler or a
 // continuation ran, and installs what it queued when the step is .done. The
@@ -113,6 +111,7 @@ fn kq_takeover_file(mut cs KqConn) bool {
 	if cs.file_remaining > kq_takeover_file_max {
 		cs.takeover = unsafe { nil }
 		cs.takeover_state = unsafe { nil }
+		cs.http_end = 0 // not taken over: nothing in the buffer is a protocol's
 		return false
 	}
 	if !kq_materialise_file(mut cs) {
@@ -134,29 +133,6 @@ fn kq_takeover_file(mut cs KqConn) bool {
 fn kq_pending_own(cs &KqConn) int {
 	from := if cs.write_off > cs.http_end { cs.write_off } else { cs.http_end }
 	return cs.write_buf.len - from
-}
-
-// kq_trim_buf replaces a buffer whose capacity grew past `keep` with an
-// empty one of capacity `fresh`, and frees the old one.
-fn kq_trim_buf(mut buf []u8, keep int, fresh int) {
-	if buf.cap > keep {
-		unsafe { buf.free() }
-		buf = []u8{len: 0, cap: fresh}
-	}
-}
-
-// end_takeover is close_conn's part for a taken-over connection: its state
-// goes back to the pool as an HTTP/1.1 one, without a write buffer that grew
-// past kq_takeover_keep_cap.
-fn (mut w KqWorker) end_takeover(mut cs KqConn) {
-	cs.takeover = unsafe { nil }
-	cs.takeover_state = unsafe { nil }
-	cs.http_end = 0
-	kq_trim_buf(mut cs.write_buf, kq_takeover_keep_cap, if w.tls_cfg == unsafe { nil } {
-		kq_write_buf_cap
-	} else {
-		kq_tls_write_buf_cap
-	})
 }
 
 // takeover_eof ends a taken-over connection whose peer sent its EOF: the
