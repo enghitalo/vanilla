@@ -138,7 +138,7 @@ fn stop_accepting(main_kq int) {
 // the acceptor parks. It returns only if waiting on the acceptor's kqueue
 // fails; exit(1), after perror, when a kqueue cannot be created or the
 // listener cannot be registered.
-pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, active_conns &core.Counter, mut threads []thread) {
+pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, active_conns &core.Counter, mailboxes []voidptr, push_watermark int, mut threads []thread) {
 	// create_kqueue_fd and add_fd_to_kqueue report their own failure (perror).
 	main_kq := kqueue.create_kqueue_fd()
 	if main_kq < 0 {
@@ -171,8 +171,11 @@ pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () 
 		// a watch registry, and resumes parked requests when a watched fd fires
 		// (see async_darwin.c.v); a handler that never suspends just appends
 		// and returns .done.
+		// Its push mailbox (mailbox_darwin.c.v); none for a Server that was
+		// not built by new_server.
+		mbox := if i < mailboxes.len { mailboxes[i] } else { unsafe { nil } }
 		threads[i] = spawn process_kqueue_worker(kq, handler, make_state, limits, inflight[i],
-			active_conns)
+			active_conns, mbox, push_watermark)
 	}
 
 	println('listening on http://localhost:${port}/ (kqueue)')
@@ -191,7 +194,8 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 	match srv.io_multiplexing {
 		.kqueue {
 			run_kqueue_backend(srv.socket_fd, srv.handler, srv.make_state, srv.after_server_start,
-				srv.port, srv.limits, srv.inflight, srv.active_conns, mut threads)
+				srv.port, srv.limits, srv.inflight, srv.active_conns, srv.mailboxes, srv.push_watermark, mut
+				threads)
 		}
 	}
 }

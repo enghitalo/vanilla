@@ -22,7 +22,11 @@
 //   • a watched fd (event_loop.watch_fd) is one-shot too, and its events
 //     carry the watch's generation in udata. That tells them from a
 //     connection's (udata nil), and a stale one from the watch that holds
-//     the number now.
+//     the number now;
+//   • server push (push_darwin.c.v) adds two kinds of event, told apart by
+//     their filter: one EVFILT_USER, the wake of the worker's mailbox, and a
+//     one-shot EVFILT_TIMER per subscribed connection that asked for one
+//     (wake_after). A worker nobody subscribed on has neither.
 // close() takes an fd's filters out of the kqueue, but not the events already
 // copied out to the current batch: a connection closed during a batch leaves
 // a mark in its table slot until the batch ends (KqWorker.dead).
@@ -96,6 +100,13 @@ mut:
 	// conn_id is the connection's identity (core.EventLoop.conn_id), drawn
 	// when this state is given to a connection (conn_for).
 	conn_id u64
+	// The subscription (push_darwin.c.v): its wake fn (nil: not subscribed)
+	// and state, and its wake_after timer: armed or not, and the generation
+	// of its last arming or cancel.
+	wake_fn    core.WakeFn = unsafe { nil }
+	sub_state  voidptr
+	wake_gen   u32
+	wake_armed bool
 }
 
 // KqWatch is the watch on one fd (KqWorker.watches[fd]): the request parked on
@@ -145,12 +156,23 @@ mut:
 	// next_conn_id up to end_conn_id, a block of kq_conn_ids.
 	next_conn_id u64
 	end_conn_id  u64
+	// Subscriptions (push_darwin.c.v): the worker's mailbox, whether its ring
+	// is on (posts) and its wake event in the kqueue (mbox_armed), the
+	// pending-write bound of a pushed connection, the .shutdown handshake's
+	// outcome, and the .closed notifications due at the end of this iteration.
+	mbox           &KqMailbox = unsafe { nil }
+	posts          bool
+	mbox_armed     bool
+	push_watermark int
+	shutdown_seen  bool
+	late_shutdown  []KqLateShutdown
+	closed_q       []KqClosedNote
 }
 
 // process_kqueue_worker is the worker loop (one per worker thread). Client
 // fds (registered by the accept loop) and watched fds share this kqueue.
 @[direct_array_access]
-fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, limits Limits, inflight &core.Counter, active_conns &core.Counter) {
+fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, limits Limits, inflight &core.Counter, active_conns &core.Counter, mbox voidptr, push_watermark int) {
 	mut state := voidptr(unsafe { nil })
 	if make_state != unsafe { nil } {
 		state = make_state()
@@ -173,6 +195,10 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		inflight: inflight
 		active:   active_conns
 	}
+	if !w.init_push(mbox, push_watermark) {
+		C.perror(c'kevent mailbox')
+		exit(1)
+	}
 	idle_ms := limits.idle_ms()
 	if idle_ms > 0 {
 		w.idle_ns = u64(idle_ms) * 1_000_000
@@ -190,14 +216,28 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		// intervals late. w.now is the clock read after the last kevent return,
 		// an EINTR included (no extra read); rounding up lands the wake at or
 		// after next_sweep.
-		wait_ms := if !(sweep_on && w.parked > 0) {
+		mut wait_ms := if !(sweep_on && w.parked > 0) {
 			-1
 		} else if w.now >= w.next_sweep {
 			0
 		} else {
 			int((w.next_sweep - w.now + 999_999) / 1_000_000)
 		}
+		// Posts (mailbox_darwin.c.v): announce every wait that may block, then
+		// look at the ring once more: a post published before the announcement
+		// is seen here, one published after it triggers the mailbox's event.
+		mut mbox_announced := false
+		if w.posts && wait_ms != 0 {
+			if w.mbox.announce() {
+				wait_ms = 0
+			} else {
+				mbox_announced = true
+			}
+		}
 		nev := kqueue.wait_kqueue(kq, &events[0], kq_max_events, wait_ms)
+		if mbox_announced {
+			stdatomic.store_u64(&w.mbox.sleeping, 0)
+		}
 		if nev < 0 {
 			if C.errno == C.EINTR {
 				// Refresh the clock before the retry, so the wait above shrinks
@@ -215,10 +255,21 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		if sweep_on {
 			w.now = time.sys_mono_now()
 		}
+		if w.posts {
+			// Posts published so far, delivered between client bursts (one
+			// atomic load when there are none).
+			w.drain_mailbox()
+		}
 		for i in 0 .. nev {
 			fd := int(events[i].ident)
 			failed := events[i].flags & (kqueue.ev_eof | kqueue.ev_error) != 0
 			if events[i].udata != unsafe { nil } {
+				if events[i].filter <= kqueue.evfilt_timer {
+					// A wake_after timer or the mailbox's wake: their idents
+					// are not fds (push_darwin.c.v).
+					w.on_push_event(events[i].filter, events[i].ident, u64(events[i].udata))
+					continue
+				}
 				// A watched fd is ready: resume the request parked on it.
 				w.on_watch_event(fd, u64(events[i].udata), failed)
 				continue
@@ -255,6 +306,11 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 				w.conns[fd] = unsafe { nil }
 			}
 			w.closed.clear()
+		}
+		// Subscriptions that ended this iteration, whatever closed them, get
+		// their .closed now, before the next wait.
+		if w.closed_q.len > 0 {
+			w.notify_closed()
 		}
 	}
 }
@@ -324,6 +380,12 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	}
 	if cs.write_deadline != 0 {
 		w.parked--
+	}
+	if cs.wake_fn != unsafe { nil } {
+		// A subscription ends with the connection: its wake fn gets .closed
+		// once, at the end of this loop iteration (notify_closed), never
+		// inside a close path.
+		w.queue_closed(mut cs)
 	}
 	stdatomic.add_i64(&w.active.n, -1)
 	socket.close_socket(fd) // takes its filters out of the kqueue

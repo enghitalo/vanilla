@@ -25,7 +25,7 @@ per-request allocation.
 |---|---|---|---|
 | Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, TLS |
 | Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state` |
-| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, connection takeover, `make_state`, limits + timeouts |
+| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, connection takeover, server push (subscriptions, mailbox), `make_state`, limits + timeouts |
 | Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.done`/`.close` only (`.suspend` closes), `make_state`, limits + timeouts |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, never a default |
 
@@ -84,8 +84,9 @@ per-request allocation.
   slot; a post never blocks and reports `.full` / `.too_big` / `.ok`); past
   `push_watermark_bytes` (default 1 MiB) pending, a subscriber is closed. A
   subscription does not park the connection and does not hold
-  `shutdown(grace)`. Epoll worker only (plain HTTP and HTTPS): elsewhere
-  `subscribe` returns a nil handle and posts report `.unsupported`. See
+  `shutdown(grace)`. The epoll worker (plain HTTP and HTTPS) and the kqueue
+  worker: elsewhere `subscribe` returns a nil handle and posts report
+  `.unsupported`. See
   `examples/websocket_chat`, `examples/sse` (a stream with no frames to read:
   a drain-only takeover plus a subscription), `examples/async_sse` (a timer
   stream, no mailbox) and `core/conn_handle.v`.

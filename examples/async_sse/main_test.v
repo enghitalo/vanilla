@@ -1,5 +1,6 @@
-// vtest build: linux
-// The stream runs on the epoll worker's subscriptions (Linux only).
+// vtest build: !windows
+// The stream runs on the subscriptions of the epoll worker (Linux) and the
+// kqueue worker (macOS): the platform's default backend.
 module main
 
 import core
@@ -272,9 +273,8 @@ fn stream_ended(acc []u8) bool {
 fn test_sse_stream_ends_and_the_connection_closes() ! {
 	sw := time.new_stopwatch()
 	out := vtest.drive(server.ServerConfig{
-		io_multiplexing: .epoll
-		handler:         handle
-		workers:         1
+		handler: handle
+		workers: 1
 	}, [
 		vtest.Script{
 			rounds:   [
@@ -310,9 +310,8 @@ fn test_shutdown_ends_the_stream_early() ! {
 		return
 	}
 	mut h := vtest.start(server.ServerConfig{
-		io_multiplexing: .epoll
-		handler:         handle
-		workers:         2
+		handler: handle
+		workers: 2
 	})!
 	defer {
 		h.stop()
@@ -340,8 +339,7 @@ fn test_shutdown_ends_the_stream_early() ! {
 
 fn test_other_paths_get_404_and_bad_requests_get_400() ! {
 	out := vtest.drive(server.ServerConfig{
-		io_multiplexing: .epoll
-		handler:         handle
+		handler: handle
 	}, [
 		vtest.Script{
 			rounds: [

@@ -479,7 +479,7 @@ fn check_conn_id_differs_on_a_reused_fd(backend server.IOBackend) ! {
 // a request after all of them. A connection that upgrades keeps its upgrade
 // request's id in its ConnHandler and (push) in its wake fn, .closed
 // included, and it is not the first one's.
-fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park_deadlines bool, push bool) ! {
+fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park_deadlines bool) ! {
 	ci_reset()
 	mut h := vtest.start(ci_config(backend, 1, server.Limits{}, false))!
 	defer {
@@ -530,12 +530,10 @@ fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park
 	u.send('id\n')!
 	mut ups := u.reports(2, 3000)
 	assert ups.len == 2, u.acc.bytestr()
-	if push {
-		u.send('wait\n')!
-		ups = u.reports(3, 3000)
-		assert ups.len == 3, u.acc.bytestr()
-		assert u.acc.bytestr().contains('wake id='), u.acc.bytestr()
-	}
+	u.send('wait\n')!
+	ups = u.reports(3, 3000)
+	assert ups.len == 3, u.acc.bytestr()
+	assert u.acc.bytestr().contains('wake id='), u.acc.bytestr()
 	up := u.acc.bytestr()
 	assert up.contains('up id=') && up.contains('lines id='), up
 	assert ups[0] != 0, up
@@ -544,12 +542,10 @@ fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park
 	}
 	assert ups[0] != ids[0], '${backend}: two connections, one id: ${got} / ${up}'
 	u.close()
-	if push {
-		// Its last call names it too: drop what is kept under the id there.
-		s := unsafe { ci }
-		assert ci_until(&s.closed_runs, 1, 3000) == 1, '${backend}: no .closed'
-		assert u64(stdatomic.load_i64(&s.closed_id)) == ups[0], '${backend}: .closed names the connection that closed'
-	}
+	// Its last call names it too: drop what is kept under the id there.
+	s := unsafe { ci }
+	assert ci_until(&s.closed_runs, 1, 3000) == 1, '${backend}: no .closed'
+	assert u64(stdatomic.load_i64(&s.closed_id)) == ups[0], '${backend}: .closed names the connection that closed'
 }
 
 // Requests parked on one shared fd, as on a pooled database connection
@@ -730,7 +726,7 @@ fn test_epoll_conn_id_differs_on_a_reused_fd() ! {
 
 fn test_epoll_conn_id_is_one_per_keep_alive_connection() ! {
 	$if linux {
-		check_conn_id_is_one_per_keep_alive_connection(.epoll, true, true)!
+		check_conn_id_is_one_per_keep_alive_connection(.epoll, true)!
 	}
 }
 
@@ -755,8 +751,8 @@ fn test_epoll_conn_id_unique_across_servers() ! {
 // --- kqueue (macOS) ----------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
 // this file compiling on every OS (tests/backend_behaviors_test.v does the
-// same). kqueue has no park deadlines and no server push yet: those two parts
-// of the keep-alive check are the epoll worker's.
+// same). kqueue has no park deadlines yet: that part of the keep-alive check
+// is the epoll worker's.
 
 fn test_kqueue_conn_id_differs_on_a_reused_fd() ! {
 	$if macos {
@@ -767,7 +763,7 @@ fn test_kqueue_conn_id_differs_on_a_reused_fd() ! {
 fn test_kqueue_conn_id_is_one_per_keep_alive_connection() ! {
 	$if macos {
 		check_conn_id_is_one_per_keep_alive_connection(unsafe { server.IOBackend(0) },
-			false, false)!
+			false)!
 	}
 }
 

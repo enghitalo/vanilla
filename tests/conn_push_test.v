@@ -1,5 +1,6 @@
-// vtest build: linux
-// Server push (vanilla#230) on the epoll worker: a taken-over
+// vtest build: !windows
+// Server push (vanilla#230) on the epoll worker (Linux) and the kqueue worker
+// (macOS), the same checks on both: a taken-over
 // connection subscribes (event_loop.subscribe) and is woken by posts from any
 // thread (ConnHandle.post_wake / post_bytes through the worker's mailbox), by
 // its wake_after timer, by Server.shutdown(), and, last, by its close.
@@ -16,11 +17,13 @@
 // reuse (a handle never reaches the connection that reuses its number);
 // ordering and atomicity from two producer threads; backpressure (.full, the
 // push watermark, a .close whose flush parks); wake_after liveness with
-// default Limits; .shutdown, with the mailbox on and off; the unsupported
-// paths; and no allocation per post under -gc none. Takeover is inert under
-// tcc (#173): run with gcc.
+// default Limits, a timer re-armed, cancelled, and one whose connection
+// closes; .shutdown, with the mailbox on and off; the unsupported paths; and
+// no allocation per post under -gc none. Takeover is inert under tcc (#173):
+// run with gcc or clang.
 import server
 import core
+import socket
 import sync
 import sync.stdatomic
 import time
@@ -28,7 +31,13 @@ import transport
 import vtest
 
 #include <sys/socket.h>
-#include <malloc.h>
+
+$if linux {
+	#include <malloc.h>
+} $else $if macos {
+	#include <malloc/malloc.h>
+}
+
 #include "@VMODROOT/core/libc_shim.h"
 
 fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
@@ -46,6 +55,15 @@ struct C.mallinfo2 {
 }
 
 fn C.mallinfo2() C.mallinfo2
+
+// macOS: what malloc holds for the process (bytes_used), as mallinfo2 does.
+struct C.mstats {
+	bytes_used u64
+}
+
+fn C.mstats() C.mstats
+
+const cp_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
 
 // cp_tag_bye: a post with this tag makes the wake fn say `bye` and close.
 const cp_tag_bye = u64(0xb7e)
@@ -267,6 +285,15 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 			}
 			sub.wait_ms = ms
 			core.append_str(mut out, if event_loop.wake_after(ms) { 'armed\n' } else { 'unarmed\n' })
+		} else if cp_prefix(line, 'stall ') {
+			// Hold the worker (test only): what becomes ready meanwhile
+			// reaches it in one batch.
+			mut ms := 0
+			for c in line[6..] {
+				ms = ms * 10 + int(c - `0`)
+			}
+			time.sleep(ms * time.millisecond)
+			core.append_str(mut out, 'stalled\n')
 		} else {
 			core.append_str(mut out, 'echo:')
 			unsafe { out.push_many(line.data, line.len) }
@@ -330,9 +357,9 @@ fn cp_park_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 	return .done
 }
 
-fn cp_config(workers int, slots int, watermark int) server.ServerConfig {
+fn cp_config(backend server.IOBackend, workers int, slots int, watermark int) server.ServerConfig {
 	return server.ServerConfig{
-		io_multiplexing:      .epoll
+		io_multiplexing:      backend
 		handler:              cp_handler
 		make_state:           cp_state
 		workers:              workers
@@ -350,6 +377,7 @@ mut:
 
 fn cp_dial(port int, req string) !CpClient {
 	fd := transport.dial_tcp('127.0.0.1', port)!
+	socket.set_nosigpipe(fd) // macOS has no MSG_NOSIGNAL; a no-op elsewhere
 	mut c := CpClient{
 		fd: fd
 	}
@@ -359,7 +387,7 @@ fn cp_dial(port int, req string) !CpClient {
 
 fn (mut c CpClient) send(s string) ! {
 	for _ in 0 .. 2000 {
-		n := C.vanilla_send(c.fd, s.str, u64(s.len), C.MSG_NOSIGNAL)
+		n := C.vanilla_send(c.fd, s.str, u64(s.len), cp_msg_nosignal)
 		if n == s.len {
 			return
 		}
@@ -487,13 +515,13 @@ fn cp_at(sw time.StopWatch, ms i64) {
 // and the pong each come back within 100 ms of being sent, before the post
 // (a parked connection held them until the post woke it, 1.3-1.5 s late),
 // and the post arrives at ~1.0 s.
-fn test_epoll_push_reads_while_subscribed() ! {
+fn check_push_reads_while_subscribed(backend server.IOBackend) ! {
 	$if tinyc {
 		eprintln('[test] takeover is inert under tcc; skipping')
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 64, 0))!
+	mut h := vtest.start(cp_config(backend, 1, 64, 0))!
 	defer {
 		h.stop()
 	}
@@ -530,12 +558,12 @@ fn test_epoll_push_reads_while_subscribed() ! {
 
 // Repro E inverted: a post made by a request on another worker reaches the
 // subscribed connection on its own worker.
-fn test_epoll_push_cross_worker() ! {
+fn check_push_cross_worker(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(2, 64, 0))!
+	mut h := vtest.start(cp_config(backend, 2, 64, 0))!
 	defer {
 		h.stop()
 	}
@@ -571,12 +599,12 @@ fn test_epoll_push_cross_worker() ! {
 // The close notification: the wake fn runs exactly once with .closed when
 // the client goes; a post to the old handle is accepted, then dropped on the
 // owning worker and counted as stale.
-fn test_epoll_push_closed_once_then_stale() ! {
+fn check_push_closed_once_then_stale(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 64, 0))!
+	mut h := vtest.start(cp_config(backend, 1, 64, 0))!
 	defer {
 		h.stop()
 	}
@@ -597,12 +625,12 @@ fn test_epoll_push_closed_once_then_stale() ! {
 
 // Repros D/F: a handle taken before its connection closed never reaches the
 // connections that reuse the fd number: they receive nothing.
-fn test_epoll_push_fd_reuse_is_safe() ! {
+fn check_push_fd_reuse_is_safe(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 64, 0))!
+	mut h := vtest.start(cp_config(backend, 1, 64, 0))!
 	defer {
 		h.stop()
 	}
@@ -659,12 +687,12 @@ fn test_epoll_push_fd_reuse_is_safe() ! {
 
 // 10000 posts from two producer threads to one connection arrive whole, in
 // each producer's order.
-fn test_epoll_push_two_producers_keep_order() ! {
+fn check_push_two_producers_keep_order(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 1024, 8 * 1024 * 1024))!
+	mut h := vtest.start(cp_config(backend, 1, 1024, 8 * 1024 * 1024))!
 	defer {
 		h.stop()
 	}
@@ -728,12 +756,12 @@ fn test_epoll_push_two_producers_keep_order() ! {
 
 // The mailbox never blocks a producer: with the worker busy, a 4-slot mailbox
 // reports .full past 4 posts; the 4 accepted are delivered afterwards.
-fn test_epoll_push_full_mailbox_reports_full() ! {
+fn check_push_full_mailbox_reports_full(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 4, 0))!
+	mut h := vtest.start(cp_config(backend, 1, 4, 0))!
 	defer {
 		h.stop()
 	}
@@ -762,12 +790,12 @@ fn test_epoll_push_full_mailbox_reports_full() ! {
 // A subscriber that stops reading is closed at the push watermark, with
 // default Limits (no write timeout); a healthy one on the same worker keeps
 // receiving; the producer never blocks.
-fn test_epoll_push_watermark_closes_a_slow_subscriber() ! {
+fn check_push_watermark_closes_a_slow_subscriber(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 1024, 64 * 1024))!
+	mut h := vtest.start(cp_config(backend, 1, 1024, 64 * 1024))!
 	defer {
 		h.stop()
 	}
@@ -803,12 +831,12 @@ fn test_epoll_push_watermark_closes_a_slow_subscriber() ! {
 // A wake fn's .close whose last bytes cannot all be sent at once: they still
 // go out, then the connection closes, and no client byte reaches the
 // ConnHandler in between.
-fn test_epoll_push_close_with_a_parked_flush() ! {
+fn check_push_close_with_a_parked_flush(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 1024, 8 * 1024 * 1024))!
+	mut h := vtest.start(cp_config(backend, 1, 1024, 8 * 1024 * 1024))!
 	defer {
 		h.stop()
 	}
@@ -837,12 +865,12 @@ fn test_epoll_push_close_with_a_parked_flush() ! {
 
 // wake_after with default Limits: the timer fires .timeout (and the wake fn
 // re-arms it), and a peer that never answers is reaped at the second one.
-fn test_epoll_push_wake_after_liveness() ! {
+fn check_push_wake_after_liveness(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 0, 0))! // no mailbox: timers and .closed still work
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))! // no mailbox: timers and .closed still work
 	defer {
 		h.stop()
 	}
@@ -866,12 +894,12 @@ fn test_epoll_push_wake_after_liveness() ! {
 
 // Server.shutdown(grace) with the mailbox on: subscribed connections get
 // .shutdown (here: say it and close), and they do not hold the drain.
-fn test_epoll_push_shutdown_says_goodbye() ! {
+fn check_push_shutdown_says_goodbye(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(2, 64, 0))!
+	mut h := vtest.start(cp_config(backend, 2, 64, 0))!
 	defer {
 		h.stop()
 	}
@@ -896,12 +924,12 @@ fn test_epoll_push_shutdown_says_goodbye() ! {
 // The same with the mailbox off: .shutdown does not need posts. The worker's
 // first subscription armed its signal. Before, nothing told the worker, and
 // both connections stayed open after shutdown() returned.
-fn test_epoll_push_shutdown_says_goodbye_without_mailbox() ! {
+fn check_push_shutdown_says_goodbye_without_mailbox(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(2, 0, 0))!
+	mut h := vtest.start(cp_config(backend, 2, 0, 0))!
 	defer {
 		h.stop()
 	}
@@ -926,12 +954,12 @@ fn test_epoll_push_shutdown_says_goodbye_without_mailbox() ! {
 // A connection that subscribes after shutdown() was called, on a worker where
 // nothing had subscribed (so shutdown found nothing to signal there), still
 // gets .shutdown: the worker's late arm wakes itself.
-fn test_epoll_push_subscribe_after_shutdown_gets_shutdown() ! {
+fn check_push_subscribe_after_shutdown_gets_shutdown(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 0, 0))!
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
 	defer {
 		h.stop()
 	}
@@ -954,13 +982,13 @@ fn test_epoll_push_subscribe_after_shutdown_gets_shutdown() ! {
 // .shutdown (an upgrade on a keep-alive connection during the drain) gets
 // .shutdown too, at once, mailbox on or off. Before, it stayed open:
 // nothing told it the server was going.
-fn test_epoll_push_subscribe_after_delivery_gets_shutdown() ! {
+fn check_push_subscribe_after_delivery_gets_shutdown(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	for slots in [0, 64] {
 		cp_reset()
-		mut h := vtest.start(cp_config(1, slots, 0))!
+		mut h := vtest.start(cp_config(backend, 1, slots, 0))!
 		defer {
 			h.stop()
 		}
@@ -989,10 +1017,10 @@ fn test_epoll_push_subscribe_after_delivery_gets_shutdown() ! {
 // subscribed) has no goodbyes to wait for: it returns at once, mailbox on or
 // off. Before, a mailbox held one in-flight count per worker that no worker
 // would ever give back, so it waited out the whole grace.
-fn test_epoll_shutdown_of_a_server_that_never_ran() ! {
+fn check_shutdown_of_a_server_that_never_ran(backend server.IOBackend) ! {
 	for slots in [0, 64] {
 		mut srv := server.new_server(server.ServerConfig{
-			...cp_config(2, slots, 0)
+			...cp_config(backend, 2, slots, 0)
 			port: 0
 		})!
 		sw := time.new_stopwatch()
@@ -1009,7 +1037,7 @@ fn test_epoll_shutdown_of_a_server_that_never_ran() ! {
 // frame-before-FIN policy: read_while_parked), and its subscription gets
 // .closed. Before, only a 1-byte peek looked at a parked connection: it saw
 // the frame, never the FIN.
-fn test_epoll_parked_takeover_sees_fin_behind_a_frame() ! {
+fn check_parked_takeover_sees_fin_behind_a_frame(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
@@ -1017,7 +1045,7 @@ fn test_epoll_parked_takeover_sees_fin_behind_a_frame() ! {
 	defer {
 		cp_close_park()
 	}
-	mut h := vtest.start(cp_config(1, 0, 0))!
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
 	defer {
 		h.stop()
 	}
@@ -1047,7 +1075,7 @@ fn test_epoll_parked_takeover_sees_fin_behind_a_frame() ! {
 
 // While parked the connection keeps taking its client's bytes into its
 // buffer, and its ConnHandler gets them, in order, once the park ends.
-fn test_epoll_parked_takeover_buffers_frames_for_the_resume() ! {
+fn check_parked_takeover_buffers_frames_for_the_resume(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
@@ -1055,7 +1083,7 @@ fn test_epoll_parked_takeover_buffers_frames_for_the_resume() ! {
 	defer {
 		cp_close_park()
 	}
-	mut h := vtest.start(cp_config(1, 0, 0))!
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
 	defer {
 		h.stop()
 	}
@@ -1074,10 +1102,158 @@ fn test_epoll_parked_takeover_buffers_frames_for_the_resume() ! {
 	assert a.until('resumed\necho:one\necho:two\n', 2000), a.acc.bytestr()
 }
 
+// wake_after again before the timer fired replaces it, and wake_after(0)
+// cancels it: one timer per subscription, and only its last arming reports.
+fn check_push_wake_after_rearm_and_cancel(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
+	defer {
+		h.stop()
+	}
+	mut a, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	a.send('wait 150\n')!
+	assert a.until('armed\n', 2000)
+	a.acc.clear()
+	a.send('wait 0\n')!
+	assert a.until('armed\n', 2000), 'wake_after(0) reports false on a subscribed connection'
+	assert !a.until('timeout', 500), 'a cancelled timer fired: ${a.acc.bytestr()}'
+	// A long timer, then a short one in its place: the short one reports, and
+	// the wake fn re-arms it (wait_ms is the last, 100), so the second comes
+	// 100 ms later and reaps the connection, long before the first deadline.
+	a.acc.clear()
+	sw := time.new_stopwatch()
+	a.send('wait 3000\nwait 100\n')!
+	assert a.until('timeout\n', 2000), a.acc.bytestr()
+	first := sw.elapsed().milliseconds()
+	assert first >= 90 && first < 1500, 'the replaced timer fired after ${first} ms'
+	assert a.eof(2000), 'not reaped at the second timeout'
+	total := sw.elapsed().milliseconds()
+	assert a.acc.bytestr().count('timeout\n') == 2
+	assert total >= 190 && total < 2500, 'reaped after ${total} ms: the replaced deadline was kept'
+}
+
+// A timer that expires while its worker is busy, after a frame that re-arms
+// it arrived: the worker finds both at once, the frame first. The frame moves
+// the deadline, so the expiry it then meets is the old arming's and must not
+// run the wake fn.
+fn check_push_rearm_beats_an_expiry_in_the_same_batch(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
+	defer {
+		h.stop()
+	}
+	mut a, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	mut b, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		b.close()
+	}
+	a.send('wait 80\n')!
+	assert a.until('armed\n', 2000)
+	a.acc.clear()
+	b.send('stall 250\n')! // the worker is held past the timer's deadline
+	time.sleep(20 * time.millisecond)
+	a.send('wait 3000\n')! // arrives before the timer expires; served after
+	assert b.until('stalled\n', 2000)
+	assert a.until('armed\n', 2000), a.acc.bytestr()
+	assert !a.until('timeout', 500), 'an expiry read before the timer was re-armed ran the wake fn'
+	c := unsafe { cp }
+	assert stdatomic.load_i64(&c.timeouts) == 0
+}
+
+// A connection that closes with its timer armed takes the timer with it: the
+// subscribed connection that gets its fd number next, and arms a longer timer
+// of its own, gets its own .timeout at its own time, not the closed one's.
+fn check_push_timer_dies_with_its_connection(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
+	defer {
+		h.stop()
+	}
+	c := unsafe { cp }
+	mut reused := false
+	for round in 0 .. 4 {
+		mut a, a_idx, _ := cp_sub(h.port(), '/sub')!
+		a_fd := cp_reg_get(a_idx).fd
+		a.send('wait 150\n')!
+		assert a.until('armed\n', 2000)
+		a.close()
+		assert cp_until(&c.closed, 2 * round + 1, 3000) == 2 * round + 1
+		mut b, b_idx, _ := cp_sub(h.port(), '/sub')!
+		reused = reused || cp_reg_get(b_idx).fd == a_fd
+		sw := time.new_stopwatch()
+		b.send('wait 600\n')!
+		assert b.until('armed\n', 2000)
+		// a's timer was due 150 ms after it was armed: inside this window.
+		assert !b.until('timeout', 400), 'a closed connection timer reached the next one on its fd: ${b.acc.bytestr()}'
+		assert b.until('timeout\n', 2000), b.acc.bytestr()
+		own := sw.elapsed().milliseconds()
+		assert own >= 550, 'the timer of this connection fired after ${own} ms'
+		b.close()
+		assert cp_until(&c.closed, 2 * round + 2, 3000) == 2 * round + 2
+		if reused {
+			break
+		}
+	}
+	assert reused, 'no connection got the fd number of the one before it: nothing was checked'
+}
+
+// A wake fn's .close on a connection that is parked on a watch: the park
+// ends with it. What the wake fn appended goes out, the connection closes,
+// the request-owned watch fd is closed, and its continuation never runs.
+fn check_push_close_while_parked(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	defer {
+		cp_close_park()
+	}
+	mut h := vtest.start(cp_config(backend, 1, 64, 0))!
+	defer {
+		h.stop()
+	}
+	mut a, idx, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	a.send('park\n')!
+	time.sleep(50 * time.millisecond) // parked
+	// A post still reaches a parked connection's wake fn.
+	assert cp_reg_get(idx).post_wake(5) == .ok
+	assert a.until('wake:5\n', 2000), a.acc.bytestr()
+	assert cp_reg_get(idx).post_wake(cp_tag_bye) == .ok
+	assert a.until('bye\n', 2000) && a.eof(2000), 'a .close from a wake fn left a parked connection open: ${a.acc.bytestr()}'
+	c := unsafe { cp }
+	assert cp_until(&c.closed, 1, 2000) == 1
+	assert stdatomic.load_i64(&c.park_runs) == 0, 'the continuation of a closed park ran'
+	one := u8(1)
+	wrote := C.vanilla_write(int(stdatomic.load_i64(&c.park_w)), &one, 1)
+	assert wrote < 0 && C.errno == C.EPIPE, 'the parked watch fd is still open'
+	// The in-flight count the park held is given back: shutdown has nothing to wait for.
+	sw := time.new_stopwatch()
+	h.server_ref().shutdown(3000)
+	assert sw.elapsed().milliseconds() < 1000, 'a closed park still holds the drain'
+}
+
 // The unsupported paths: a plain EventLoop (unit tests) and an HTTP/1.1
 // connection subscribe to nothing; the nil handle and a handle without a
 // mailbox post nothing.
-fn test_epoll_push_unsupported_paths() ! {
+fn check_push_unsupported_paths(backend server.IOBackend) ! {
 	mut el := core.EventLoop{}
 	nh := el.subscribe(cp_wake, unsafe { nil })
 	assert nh.is_nil()
@@ -1086,7 +1262,7 @@ fn test_epoll_push_unsupported_paths() ! {
 	assert !el.wake_after(10)
 	assert el.reason() == .ready && el.post_tag() == 0 && el.post_data().len == 0
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 0, 0))!
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
 	defer {
 		h.stop()
 	}
@@ -1111,24 +1287,23 @@ fn test_epoll_push_unsupported_paths() ! {
 // io_uring has no takeover, hence no subscriptions: the upgrade is refused
 // and nothing breaks.
 fn test_iouring_push_unsupported() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		cp_reset()
+		mut h := vtest.start(cp_config(.io_uring, 1, 64, 0))!
+		defer {
+			h.stop()
+		}
+		mut x := cp_dial(h.port(), 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+		defer {
+			x.close()
+		}
+		assert x.until('501', 2000), x.acc.bytestr()
+		assert h.server_ref().push_stats().posted == 0
 	}
-	cp_reset()
-	mut h := vtest.start(server.ServerConfig{
-		...cp_config(1, 64, 0)
-		io_multiplexing: .io_uring
-	})!
-	defer {
-		h.stop()
-	}
-	mut x := cp_dial(h.port(), 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
-	defer {
-		x.close()
-	}
-	assert x.until('501', 2000), x.acc.bytestr()
-	assert h.server_ref().push_stats().posted == 0
 }
 
 // The poll reactor (-d vanilla_poll) has no takeover either: the upgrade is
@@ -1138,31 +1313,36 @@ fn test_poll_push_unsupported() ! {
 		eprintln('[test] built without -d vanilla_poll; skipping')
 		return
 	}
-	cp_reset()
-	mut h := vtest.start(server.ServerConfig{
-		...cp_config(1, 64, 0)
-		io_multiplexing: .poll
-	})!
-	defer {
-		h.stop()
+	$if linux {
+		cp_reset()
+		mut h := vtest.start(cp_config(.poll, 1, 64, 0))!
+		defer {
+			h.stop()
+		}
+		mut x := cp_dial(h.port(), 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+		defer {
+			x.close()
+		}
+		assert x.until('501', 2000), x.acc.bytestr()
+		assert x.eof(2000)
+		mut y := cp_dial(h.port(), 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		defer {
+			y.close()
+		}
+		assert y.until('\r\n\r\nok', 2000), y.acc.bytestr()
+		assert h.server_ref().push_stats().posted == 0
 	}
-	mut x := cp_dial(h.port(), 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
-	defer {
-		x.close()
-	}
-	assert x.until('501', 2000), x.acc.bytestr()
-	assert x.eof(2000)
-	mut y := cp_dial(h.port(), 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
-	defer {
-		y.close()
-	}
-	assert y.until('\r\n\r\nok', 2000), y.acc.bytestr()
-	assert h.server_ref().push_stats().posted == 0
 }
 
+// cp_heap is the bytes malloc has in use.
 fn cp_heap() i64 {
-	mi := C.mallinfo2()
-	return i64(mi.uordblks) + i64(mi.hblkhd)
+	$if linux {
+		mi := C.mallinfo2()
+		return i64(mi.uordblks) + i64(mi.hblkhd)
+	} $else $if macos {
+		return i64(C.mstats().bytes_used)
+	}
+	return 0
 }
 
 // cp_read_lines reads until `want` more newlines arrived, into a fixed buffer
@@ -1191,8 +1371,8 @@ fn cp_read_lines(fd int, want int) int {
 // No allocation per post under -gc none (nothing is freed there): after a
 // warm-up, 100k post_wake and 100k post_bytes (64 B) delivered and read move
 // the heap by less than a fixed bound. Bytes in use over every arena
-// (mallinfo2), not RSS (see tests/tls_static_test.v).
-fn test_epoll_push_posts_allocate_nothing() ! {
+// (mallinfo2; mstats on macOS), not RSS (see tests/tls_static_test.v).
+fn check_push_posts_allocate_nothing(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
@@ -1203,7 +1383,7 @@ fn test_epoll_push_posts_allocate_nothing() ! {
 		return // ThreadSanitizer's allocator replaces malloc; mallinfo2 does not see it
 	}
 	cp_reset()
-	mut h := vtest.start(cp_config(1, 4096, 8 * 1024 * 1024))!
+	mut h := vtest.start(cp_config(backend, 1, 4096, 8 * 1024 * 1024))!
 	defer {
 		h.stop()
 	}
@@ -1242,4 +1422,275 @@ fn cp_post_and_read(handle core.ConnHandle, data []u8, fd int, n int) int {
 	}
 	read += cp_read_lines(fd, posted - read)
 	return read
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_push_reads_while_subscribed() ! {
+	$if linux {
+		check_push_reads_while_subscribed(.epoll)!
+	}
+}
+
+fn test_epoll_push_cross_worker() ! {
+	$if linux {
+		check_push_cross_worker(.epoll)!
+	}
+}
+
+fn test_epoll_push_closed_once_then_stale() ! {
+	$if linux {
+		check_push_closed_once_then_stale(.epoll)!
+	}
+}
+
+fn test_epoll_push_fd_reuse_is_safe() ! {
+	$if linux {
+		check_push_fd_reuse_is_safe(.epoll)!
+	}
+}
+
+fn test_epoll_push_two_producers_keep_order() ! {
+	$if linux {
+		check_push_two_producers_keep_order(.epoll)!
+	}
+}
+
+fn test_epoll_push_full_mailbox_reports_full() ! {
+	$if linux {
+		check_push_full_mailbox_reports_full(.epoll)!
+	}
+}
+
+fn test_epoll_push_watermark_closes_a_slow_subscriber() ! {
+	$if linux {
+		check_push_watermark_closes_a_slow_subscriber(.epoll)!
+	}
+}
+
+fn test_epoll_push_close_with_a_parked_flush() ! {
+	$if linux {
+		check_push_close_with_a_parked_flush(.epoll)!
+	}
+}
+
+fn test_epoll_push_wake_after_liveness() ! {
+	$if linux {
+		check_push_wake_after_liveness(.epoll)!
+	}
+}
+
+fn test_epoll_push_shutdown_says_goodbye() ! {
+	$if linux {
+		check_push_shutdown_says_goodbye(.epoll)!
+	}
+}
+
+fn test_epoll_push_shutdown_says_goodbye_without_mailbox() ! {
+	$if linux {
+		check_push_shutdown_says_goodbye_without_mailbox(.epoll)!
+	}
+}
+
+fn test_epoll_push_subscribe_after_shutdown_gets_shutdown() ! {
+	$if linux {
+		check_push_subscribe_after_shutdown_gets_shutdown(.epoll)!
+	}
+}
+
+fn test_epoll_push_subscribe_after_delivery_gets_shutdown() ! {
+	$if linux {
+		check_push_subscribe_after_delivery_gets_shutdown(.epoll)!
+	}
+}
+
+fn test_epoll_shutdown_of_a_server_that_never_ran() ! {
+	$if linux {
+		check_shutdown_of_a_server_that_never_ran(.epoll)!
+	}
+}
+
+fn test_epoll_parked_takeover_sees_fin_behind_a_frame() ! {
+	$if linux {
+		check_parked_takeover_sees_fin_behind_a_frame(.epoll)!
+	}
+}
+
+fn test_epoll_parked_takeover_buffers_frames_for_the_resume() ! {
+	$if linux {
+		check_parked_takeover_buffers_frames_for_the_resume(.epoll)!
+	}
+}
+
+fn test_epoll_push_unsupported_paths() ! {
+	$if linux {
+		check_push_unsupported_paths(.epoll)!
+	}
+}
+
+fn test_epoll_push_posts_allocate_nothing() ! {
+	$if linux {
+		check_push_posts_allocate_nothing(.epoll)!
+	}
+}
+
+fn test_epoll_push_wake_after_rearm_and_cancel() ! {
+	$if linux {
+		check_push_wake_after_rearm_and_cancel(.epoll)!
+	}
+}
+
+fn test_epoll_push_rearm_beats_an_expiry_in_the_same_batch() ! {
+	$if linux {
+		check_push_rearm_beats_an_expiry_in_the_same_batch(.epoll)!
+	}
+}
+
+fn test_epoll_push_timer_dies_with_its_connection() ! {
+	$if linux {
+		check_push_timer_dies_with_its_connection(.epoll)!
+	}
+}
+
+fn test_epoll_push_close_while_parked() ! {
+	$if linux {
+		check_push_close_while_parked(.epoll)!
+	}
+}
+
+// --- kqueue (macOS) ----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on every OS (tests/backend_behaviors_test.v does the
+// same).
+
+fn test_kqueue_push_reads_while_subscribed() ! {
+	$if macos {
+		check_push_reads_while_subscribed(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_cross_worker() ! {
+	$if macos {
+		check_push_cross_worker(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_closed_once_then_stale() ! {
+	$if macos {
+		check_push_closed_once_then_stale(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_fd_reuse_is_safe() ! {
+	$if macos {
+		check_push_fd_reuse_is_safe(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_two_producers_keep_order() ! {
+	$if macos {
+		check_push_two_producers_keep_order(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_full_mailbox_reports_full() ! {
+	$if macos {
+		check_push_full_mailbox_reports_full(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_watermark_closes_a_slow_subscriber() ! {
+	$if macos {
+		check_push_watermark_closes_a_slow_subscriber(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_close_with_a_parked_flush() ! {
+	$if macos {
+		check_push_close_with_a_parked_flush(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_wake_after_liveness() ! {
+	$if macos {
+		check_push_wake_after_liveness(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_shutdown_says_goodbye() ! {
+	$if macos {
+		check_push_shutdown_says_goodbye(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_shutdown_says_goodbye_without_mailbox() ! {
+	$if macos {
+		check_push_shutdown_says_goodbye_without_mailbox(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_subscribe_after_shutdown_gets_shutdown() ! {
+	$if macos {
+		check_push_subscribe_after_shutdown_gets_shutdown(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_subscribe_after_delivery_gets_shutdown() ! {
+	$if macos {
+		check_push_subscribe_after_delivery_gets_shutdown(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_shutdown_of_a_server_that_never_ran() ! {
+	$if macos {
+		check_shutdown_of_a_server_that_never_ran(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_parked_takeover_sees_fin_behind_a_frame() ! {
+	$if macos {
+		check_parked_takeover_sees_fin_behind_a_frame(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_parked_takeover_buffers_frames_for_the_resume() ! {
+	$if macos {
+		check_parked_takeover_buffers_frames_for_the_resume(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_unsupported_paths() ! {
+	$if macos {
+		check_push_unsupported_paths(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_posts_allocate_nothing() ! {
+	$if macos {
+		check_push_posts_allocate_nothing(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_wake_after_rearm_and_cancel() ! {
+	$if macos {
+		check_push_wake_after_rearm_and_cancel(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_rearm_beats_an_expiry_in_the_same_batch() ! {
+	$if macos {
+		check_push_rearm_beats_an_expiry_in_the_same_batch(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_timer_dies_with_its_connection() ! {
+	$if macos {
+		check_push_timer_dies_with_its_connection(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_close_while_parked() ! {
+	$if macos {
+		check_push_close_while_parked(unsafe { server.IOBackend(0) })!
+	}
 }

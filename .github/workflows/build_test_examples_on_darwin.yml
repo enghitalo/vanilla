@@ -35,6 +35,7 @@ jobs:
           # async_watch_hangup (on_worker_start) and efficient_date (a hard-coded
           # `io_multiplexing: .epoll`) are Linux-only: they run in the Linux lane.
           - examples/async_pipe/src
+          - examples/async_sse # tcc here: the handler tests and the 501; the push job runs the stream
           - examples/auth/src # its argon2-offload e2e test is Linux-only (vtest build: linux)
           - examples/chunked_streaming/src
           - examples/compression/src
@@ -59,12 +60,13 @@ jobs:
           - examples/simple2/src
           - examples/simple3/src
           - examples/spa_static_assets/src
-          - examples/sse/src # no takeover here: the handler tests and the 501 run; the streams are Linux-only
+          - examples/sse/src # tcc here: the handler tests and the 501; the push job runs the streams
           - examples/static_files/src
           - examples/tiny/src
           - examples/url_form/src
           - examples/veb_like/src
           - examples/video_stream/src # no V4L2 on macOS: /webcam reports unavailable, and the tests never touch the camera
+          - examples/websocket_chat/src # tcc here: the room and the 501; the push job runs the chat
           - examples/websocket_echo/src # tcc here: the 501 fallback and the codec tests; the takeover job runs the rest
     steps:
       - uses: actions/checkout@v4
@@ -163,12 +165,15 @@ jobs:
         run: |
           v test transport/
 
-  # Connection takeover on kqueue (core.queue_takeover): the takeover suite,
-  # connection identity, then WebSocket and h2c end to end. The seam is inert under tcc (#173),
-  # which a plain `v test` uses here, so this job builds with clang.
-  takeover:
+  # Connection takeover (core.queue_takeover), connection identity
+  # (event_loop.conn_id) and server push (event_loop.subscribe, the mailbox,
+  # wake_after) on kqueue: their suites, the kqueue wrappers and the mailbox
+  # ring they rest on, then the examples end to end. The takeover seam is
+  # inert under tcc (#173), which a plain `v test` uses here, so this job
+  # builds with clang.
+  takeover-and-push:
     runs-on: macos-latest
-    name: takeover on kqueue (clang)
+    name: takeover, conn ids and server push on kqueue (clang)
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -185,12 +190,24 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/takeover_test.v
-      # Connection identity (event_loop.conn_id), a taken-over connection's
-      # included.
       - name: Connection ids on kqueue
         shell: bash
         run: |
           v -cc clang test tests/conn_id_test.v
+      - name: kqueue timers and user events, the mailbox ring
+        shell: bash
+        run: |
+          v -cc clang test kqueue/ server/mailbox_darwin_test.v
+      - name: Server push on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/conn_push_test.v
+      # -gc none frees nothing, so an allocation per post would show in the
+      # heap: the suite's last check only runs there.
+      - name: Server push under -gc none (no allocation per post)
+        shell: bash
+        run: |
+          v -cc clang -gc none -run-only 'test_kqueue_push_posts_allocate_nothing' test tests/conn_push_test.v
       - name: WebSocket echo on kqueue
         shell: bash
         run: |
@@ -199,3 +216,15 @@ jobs:
         shell: bash
         run: |
           v -cc clang test examples/http2_cleartext/src
+      - name: WebSocket chat on kqueue
+        shell: bash
+        run: |
+          v -cc clang test examples/websocket_chat/src
+      - name: SSE on kqueue
+        shell: bash
+        run: |
+          v -cc clang test examples/sse/src
+      - name: SSE from a timer on kqueue
+        shell: bash
+        run: |
+          v -cc clang test examples/async_sse

@@ -178,9 +178,8 @@ fn sse_tick(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidp
 
 fn main() {
 	mut srv := server.new_server(server.ServerConfig{
-		port:            8092
-		io_multiplexing: .epoll
-		handler:         handle
+		port:    8092
+		handler: handle
 	})!
 	srv.run()
 }

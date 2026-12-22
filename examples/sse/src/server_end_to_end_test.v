@@ -1,13 +1,15 @@
-// vtest build: linux
+// vtest build: !windows
 module main
 
-// The SSE example end to end on the epoll worker: subscribers on real streams
+// The SSE example end to end on the epoll worker (Linux) and the kqueue
+// worker (macOS): subscribers on real streams
 // across workers, the fan-out, a request pipelined behind GET /events, the
 // heartbeat, a departed subscriber whose fd numbers new connections take
 // (#232: a post to its handle reaches nobody), and shutdown. Takeover is inert
 // under tcc (#173): there GET /events answers 501, and that is what the first
 // test checks. Run with gcc or clang to exercise the rest.
 import core
+import socket
 import time
 import transport
 import vtest
@@ -19,6 +21,8 @@ fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
 fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 fn C.getsockname(fd int, addr voidptr, addrlen &u32) int
 fn C.getpeername(fd int, addr voidptr, addrlen &u32) int
+
+const msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
 
 const subscribe_req = 'GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n'
 
@@ -39,6 +43,7 @@ fn dial(port int, req string) !Client {
 	c := Client{
 		fd: transport.dial_tcp('127.0.0.1', port)!
 	}
+	socket.set_nosigpipe(c.fd) // macOS has no MSG_NOSIGNAL; a no-op elsewhere
 	c.send(req)!
 	return c
 }
@@ -48,7 +53,7 @@ fn (c Client) send(s string) ! {
 		return
 	}
 	for _ in 0 .. 2000 {
-		n := C.vanilla_send(c.fd, s.str, u64(s.len), C.MSG_NOSIGNAL)
+		n := C.vanilla_send(c.fd, s.str, u64(s.len), msg_nosignal)
 		if n == s.len {
 			return
 		}
