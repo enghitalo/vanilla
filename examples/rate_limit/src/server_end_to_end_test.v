@@ -1,14 +1,15 @@
-// vtest build: linux
+// vtest build: !windows
 // End-to-end over a real socket (vtest, see docs/VTEST.md): the key comes from
 // the real `socket.peer_ipv4`, so a client sending a different forged
-// X-Forwarded-For on every request still drains ONE bucket — its own.
+// X-Forwarded-For on every request still drains ONE bucket — its own. Per
+// backend: epoll on Linux, kqueue on macOS.
 module main
 
 import core
 import server
 import vtest
 
-fn test_e2e_real_peer_spoofed_xff_is_limited() ! {
+fn check_real_peer_spoofed_xff_is_limited(backend server.IOBackend) ! {
 	mut limiter := &Limiter{
 		rate:     0.0 // no refill: exhaustion is deterministic under the real clock
 		capacity: 3.0
@@ -20,7 +21,7 @@ fn test_e2e_real_peer_spoofed_xff_is_limited() ! {
 		}
 	}
 	o := vtest.drive(server.ServerConfig{
-		io_multiplexing: .epoll
+		io_multiplexing: backend
 		workers:         1
 		handler:         fn [mut limiter] (req_buffer []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 			return handle(req_buffer, mut out, client_fd, worker_state, mut event_loop, mut
@@ -39,4 +40,18 @@ fn test_e2e_real_peer_spoofed_xff_is_limited() ! {
 	// One bucket, keyed on the socket peer — not one per forged header.
 	assert limiter.buckets.len == 1
 	assert u32(0x7f000001) in limiter.buckets // 127.0.0.1
+}
+
+fn test_epoll_real_peer_spoofed_xff_is_limited() ! {
+	$if linux {
+		check_real_peer_spoofed_xff_is_limited(.epoll)!
+	}
+}
+
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the cast keeps
+// this file compiling on every OS.
+fn test_kqueue_real_peer_spoofed_xff_is_limited() ! {
+	$if macos {
+		check_real_peer_spoofed_xff_is_limited(unsafe { server.IOBackend(0) })!
+	}
 }
