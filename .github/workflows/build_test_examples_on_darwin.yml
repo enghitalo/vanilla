@@ -309,3 +309,56 @@ jobs:
         shell: bash
         run: |
           v -cc clang -d vanilla_tls test examples/https/src
+
+  # File bodies on kqueue: core.queue_file sent with macOS's sendfile(2)
+  # (server/sendfile_darwin.c.v). Built with clang: the hand-off slot is inert
+  # under tcc, V's default C compiler here, so the lanes above never reach
+  # sendfile(2) (queue_file_test.v skips there, the others take the fallback
+  # and append the bytes).
+  kqueue-sendfile:
+    runs-on: macos-latest
+    name: tests/ (kqueue sendfile, clang)
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up V
+        uses: vlang/setup-v@v1.7
+        with:
+          version-file: .v-version
+          clean: false
+      - name: Remove Vlang folder to avoid conflicts
+        shell: bash
+        run: |
+          rm -rf -v ./vlang || true
+      - name: File regions on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/queue_file_test.v
+          v -cc clang test tests/expect_100_file_test.v
+      - name: Behaviour suite on kqueue, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test tests/backend_behaviors_test.v
+      # The epoll worker's suites that run on kqueue (the lane above builds
+      # them with tcc): close_flush's file checks count the hand-offs.
+      - name: Flush before close on kqueue, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test tests/close_flush_test.v
+      - name: Shutdown drain on kqueue, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test tests/shutdown_drain_test.v
+      - name: Listener gone on kqueue, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test tests/listener_gone_test.v
+      - name: Reaping edge cases on kqueue, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test tests/epoll_timeouts_test.v
+      - name: static_assets and its example, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test static_assets/
+          v -cc clang test examples/spa_static_assets/src

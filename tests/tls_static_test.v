@@ -1,7 +1,9 @@
 // vtest build: !windows && vanilla_tls?
 // Static files over HTTPS, on the epoll worker and on the kqueue worker.
-// The kqueue worker (macOS: userspace TLS only, no kernel TLS) refuses
-// core.queue_file on an HTTPS connection, so every handler appends its body
+// The kqueue worker (macOS: userspace TLS only, no kernel TLS) sends a
+// core.queue_file region with sendfile(2) on a plain connection and refuses
+// the hand-off on an HTTPS one (kq_may_sendfile: sendfile would write
+// plaintext into the TLS stream), so every handler appends its body
 // there: its cases expect no hand-off, as under tcc below, and what they
 // check is that those bodies still arrive whole, in order and unmixed
 // through Mbed TLS, parked writes included. They run once, with the default
