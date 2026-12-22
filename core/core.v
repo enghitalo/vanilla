@@ -384,8 +384,15 @@ pub fn (event_loop &EventLoop) orphaned() bool {
 // the fd. Fire-and-forget I/O tied to the worker, e.g. pg_async's
 // CancelRequest. Returns false, arming nothing, where the worker cannot run
 // clientless watches (every backend but the epoll and kqueue workers): the
-// fd is then still the caller's to close.
+// fd is then still the caller's to close. False too for a fd below 0, which
+// is no watch on any backend (see watch_fd).
 pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) bool {
+	if fd < 0 {
+		// No watch (a fd that failed to open). The register would leave
+		// last_watched at -1, which the comparison below takes for an armed
+		// watch when the fd is -1 itself.
+		return false
+	}
 	mut bg := EventLoop{
 		...event_loop
 		client_fd:       -1
