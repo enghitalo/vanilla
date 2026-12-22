@@ -29,8 +29,10 @@ typedef struct sockaddr_un transport_sockaddr_un;
 // transport_tune sets a TCP socket's options (0 leaves one at the OS
 // default): TCP_NODELAY, keepalive (idle seconds, probe interval, probe count)
 // and TCP_USER_TIMEOUT (Linux: how long sent data may stay unacknowledged
-// before the kernel drops the connection). Best effort: an option the
-// platform lacks is skipped.
+// before the kernel drops the connection, the connect's SYN included). macOS
+// has that bound as two options, in whole seconds: TCP_CONNECTIONTIMEOUT for
+// the connect and TCP_RXT_CONNDROPTIME for data sent afterwards. Best effort:
+// an option the platform lacks is skipped.
 static inline void transport_tune(int fd, int nodelay, int ka_idle, int ka_intvl, int ka_cnt, int user_timeout_ms) {
 	int one = 1;
 	if (nodelay) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -52,6 +54,12 @@ static inline void transport_tune(int fd, int nodelay, int ka_idle, int ka_intvl
 	if (user_timeout_ms > 0) {
 		unsigned int t = (unsigned int)user_timeout_ms;
 		setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &t, sizeof(t));
+	}
+#elif defined(TCP_CONNECTIONTIMEOUT) && defined(TCP_RXT_CONNDROPTIME)
+	if (user_timeout_ms > 0) {
+		int s = (user_timeout_ms + 999) / 1000;
+		setsockopt(fd, IPPROTO_TCP, TCP_CONNECTIONTIMEOUT, &s, sizeof(s));
+		setsockopt(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &s, sizeof(s));
 	}
 #else
 	(void)user_timeout_ms;

@@ -45,9 +45,10 @@ fn C.pg_async_peer_addr(fd int, out voidptr, family &i32) u32
 // has its protocol version.
 const cancel_request_code = u32(80877102)
 
-// cancel_user_timeout_ms bounds a CancelRequest connection (TCP_USER_TIMEOUT,
-// which on Linux covers the connect too): a server that does not take the
-// request in this long is given up on.
+// cancel_user_timeout_ms bounds a CancelRequest connection, the connect
+// included (transport.TcpOpts.user_timeout_ms: TCP_USER_TIMEOUT on Linux,
+// TCP_CONNECTIONTIMEOUT and TCP_RXT_CONNDROPTIME on macOS): a server that
+// does not take the request in this long is given up on.
 const cancel_user_timeout_ms = 10_000
 
 // CancelPhase is where a connection's CancelRequest is.
