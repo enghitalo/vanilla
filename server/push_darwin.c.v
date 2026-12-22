@@ -283,8 +283,10 @@ fn (mut w KqWorker) deliver_wake(fd int, mut cs KqConn, reason core.WakeReason, 
 // stays as a tombstone, as any closed connection's does), and the bytes it
 // appended go, with a buffer they grew past kq_write_buf_keep. Its fd number
 // is not touched: it is closed, and may be another connection's already. A
-// subscribe or wake_after after the close was refused (the dead mark). Out of
-// line: only an app that closes a watched fd gets here.
+// subscribe, a wake_after or a watch on that number after the close was
+// refused (the dead mark: kq_subscribe_conn, kq_wake_after_conn,
+// kqueue_async_register). Out of line: only an app that closes a watched fd
+// gets here.
 @[noinline]
 fn (mut w KqWorker) wake_closed_conn(fd int, mut cs KqConn, armed int) {
 	if armed >= 0 {

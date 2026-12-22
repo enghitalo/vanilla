@@ -22,7 +22,8 @@ fn C.vanilla_write(fd int, buf voidptr, count u64) int
 //   - it closes the fd the connection is parked on, another file gets the
 //     number, and it watches that number: the worker finds the file gone and
 //     closes whoever was parked on it (retire_stale), the running connection
-//     included. deliver_wake must then leave the connection alone;
+//     included. deliver_wake must then leave the connection alone, and a
+//     watch on the connection's own number, later in that call, arms nothing;
 //   - it watches the fd the connection is parked on and then a second fd:
 //     the second watch ends the first, and deliver_wake ends the second. The
 //     connection is parked with nothing to resume it, and must end.
@@ -35,6 +36,8 @@ mut:
 	trap_w    int = -1 // a pipe's write end, put under the connection's number once it is closed
 	step      core.Step
 	big       bool // append more than a pooled write buffer may keep
+	own       int  // after the close, watch the connection's own number: 1 for writability, 2 for readability
+	own_took  int = -1 // last_watched after that watch
 	runs      int  // continuations that ran
 	hook_took bool // a subscribe or a wake_after was accepted after the close
 }
@@ -54,13 +57,22 @@ fn pw_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 // pw_after_close is what a wake fn does once its watch call has closed its
 // connection: the number goes to another file, as if the accept thread had
 // just got it (a pipe, so a byte written to the number or a second close of
-// it is seen), it tries to subscribe again and to arm a timer, and it appends
-// a byte, or with `big` more than a pooled write buffer may keep.
+// it is seen), it tries to subscribe again and to arm a timer, with `own` it
+// watches that number as if it were still its connection's socket, and it
+// appends a byte, or with `big` more than a pooled write buffer may keep.
 fn pw_after_close(mut out []u8, client_fd int, mut event_loop core.EventLoop) {
 	mut s := unsafe { pw }
 	C.dup2(s.trap_w, client_fd)
 	h := event_loop.subscribe(pw_gives_up_head, unsafe { nil })
 	s.hook_took = h.epoch != 0 || event_loop.wake_after(50)
+	if s.own != 0 {
+		event_loop.watch_fd(client_fd, if s.own == 1 {
+			core.WatchInterest.writable
+		} else {
+			core.WatchInterest.readable
+		}, pw_cont, unsafe { nil })
+		s.own_took = event_loop.last_watched
+	}
 	core.append_str(mut out, 'x')
 	if s.big {
 		unsafe { out.grow_len(kq_write_buf_keep + 1) }
@@ -188,6 +200,15 @@ fn pw_closed_once(w &KqWorker, fd int, cs &KqConn, trap_r int, what string) {
 	assert !cs.close_after_flush && cs.awaiting_fd < 0 && cs.takeover == unsafe { nil }, what
 	assert cs.wake_fn == unsafe { nil } && !cs.wake_armed, '${what}: the pooled state is subscribed'
 	assert !(unsafe { pw }.hook_took), '${what}: a closed connection subscribed or armed a timer'
+	// A watch on its own number, made after the close: nothing was armed.
+	assert unsafe { pw }.own_took == -1, "${what}: a watch on a closed connection's own number was taken (last_watched ${unsafe { pw }.own_took})"
+	assert !w.dead.write_armed && !w.dead.read_off && !w.dead.eof && w.dead.awaiting_fd < 0, '${what}: the dead mark was written to'
+	assert fd >= w.watches.len || w.watches[fd].client_fd == kq_watch_free, "${what}: a watch slot names the closed connection's number"
+	mut events := [8]C.kevent{}
+	n := kqueue.wait_kqueue(w.kq, unsafe { &events[0] }, 8, 50)
+	for i in 0 .. n {
+		assert int(events[i].ident) != fd, "${what}: the kqueue reports the closed connection's number (filter ${events[i].filter})"
+	}
 	assert pw_open(fd), '${what}: the number was closed again, under its new file'
 	mut b := [4]u8{}
 	assert C.vanilla_read(trap_r, &b[0], 4) < 0, '${what}: bytes were written to the number after the close'
@@ -195,11 +216,12 @@ fn pw_closed_once(w &KqWorker, fd int, cs &KqConn, trap_r int, what string) {
 
 // pw_head_run: connection A is the head on a pipe it owns, and its wake fn
 // gives up on that pipe (pw_gives_up_head).
-fn pw_head_run(step core.Step, big bool) {
-	what := 'head, ${step}, big ${big}'
+fn pw_head_run(step core.Step, big bool, own int) {
+	what := 'head, ${step}, big ${big}, own ${own}'
 	mut w := pw_worker()
 	mut s := pw_reset(step)
 	s.big = big
+	s.own = own
 	fd, peer, mut cs := pw_conn(mut w, pw_gives_up_head)
 	p_r, p_w := pw_pipe()
 	o_r, o_w := pw_pipe()
@@ -225,9 +247,11 @@ fn pw_head_run(step core.Step, big bool) {
 }
 
 fn test_a_wake_fn_whose_watch_closed_its_connection_as_head() {
-	pw_head_run(.done, false)
-	pw_head_run(.close, false)
-	pw_head_run(.done, true)
+	pw_head_run(.done, false, 0)
+	pw_head_run(.close, false, 0)
+	pw_head_run(.done, true, 0)
+	pw_head_run(.done, false, 1)
+	pw_head_run(.close, false, 2)
 }
 
 // pw_queued_run: B is the head on a pooled fd and A is queued behind it. A's
@@ -237,10 +261,11 @@ fn test_a_wake_fn_whose_watch_closed_its_connection_as_head() {
 // the wake fn made on the new file was made for a connection that no longer
 // exists: on a caller-owned fd it stays as a tombstone, as the watch of any
 // connection that closes while it waits there, and the fd stays open.
-fn pw_queued_run(step core.Step) {
-	what := 'queued, ${step}'
+fn pw_queued_run(step core.Step, own int) {
+	what := 'queued, ${step}, own ${own}'
 	mut w := pw_worker()
 	mut s := pw_reset(step)
+	s.own = own
 	b_fd, b_peer, mut b := pw_conn(mut w, pw_gives_up_queued)
 	a_fd, a_peer, mut a := pw_conn(mut w, pw_gives_up_queued)
 	p_r, p_w := pw_pipe()
@@ -270,8 +295,10 @@ fn pw_queued_run(step core.Step) {
 }
 
 fn test_a_wake_fn_whose_watch_closed_its_connection_from_the_queue() {
-	pw_queued_run(.done)
-	pw_queued_run(.close)
+	pw_queued_run(.done, 0)
+	pw_queued_run(.close, 0)
+	pw_queued_run(.close, 1)
+	pw_queued_run(.done, 2)
 }
 
 // A wake fn that watches the fd its connection is parked on, and then another

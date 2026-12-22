@@ -1270,7 +1270,9 @@ fn (mut w KqWorker) discard_while_closing(fd int, mut cs KqConn) {
 // it (watch_queue_darwin.c.v). last_watched stays -1 when nothing was armed:
 //   • a fd kqueue refuses (a fd below 0 is no watch at all: last_watched
 //     keeps the call's earlier watch, which stays as it was);
-//   • a tombstone's run watching a number that is a connection's.
+//   • a tombstone's run watching a number that is a connection's;
+//   • the caller's own number once its connection is closed (a wake fn whose
+//     earlier watch closed it, deliver_wake).
 // A watch on the client's own socket uses the connection's own filters. A
 // watch with no client (ev.client_fd -1: on_worker_start,
 // watch_fd_background, a clientless continuation) is a background watch,
@@ -1315,6 +1317,12 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 	writable := interest == .writable
 	if ext_fd == client_fd {
 		mut cs := w.conns[client_fd]
+		if w.is_dead(cs) {
+			// A wake fn whose earlier watch closed its own connection
+			// (retire_stale): the number is no socket of this call any more,
+			// and may be another connection's already. Nothing is armed.
+			return
+		}
 		if writable {
 			if !cs.write_armed {
 				if kqueue.change_fd_in_kqueue(w.kq, ext_fd, kqueue.evfilt_write, kqueue.ev_add | kqueue.ev_oneshot,
