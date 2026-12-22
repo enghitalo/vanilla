@@ -21,8 +21,8 @@ is untouched.
 v -prod run examples/http2_cleartext/src
 ```
 
-It listens on `:3000` (fixed in [main.v](src/main.v)) and needs Linux: only
-the epoll worker can take a connection over. Elsewhere, and in a build
+It listens on `:3000` (fixed in [main.v](src/main.v)) and needs Linux or
+macOS: the epoll and kqueue workers can take a connection over. Elsewhere, and in a build
 compiled with tcc (the usual compiler without `-prod`), the preface gets
 `501 Not Implemented`. The client needs HTTP/2 support (`curl -V` lists
 `HTTP2`).
@@ -58,8 +58,8 @@ content-length: 4
 ping
 ```
 
-The async route parks the stream on a timerfd and resumes it when the timer
-fires:
+The async route parks the stream on a timer fd (a timerfd on Linux, a kqueue
+holding one timer on macOS) and resumes it when the timer fires:
 
 ```sh
 curl -i --http2-prior-knowledge -w 'time_total=%{time_total}\n' http://localhost:3000/slow
@@ -116,7 +116,7 @@ GOAWAY frame with `PROTOCOL_ERROR`, then the connection closes.
   are cleared and reused for every request on the connection. The HTTP/2
   decoding itself still allocates (header strings), a cost paid only on HTTP/2
   connections.
-- **Async over both protocols.** `slow_route` arms a 30 ms timerfd with
+- **Async over both protocols.** `slow_route` arms a 30 ms timer fd with
   `event_loop.watch_fd` and returns `.suspend`
   ([BEST_PRACTICES §5](../../docs/BEST_PRACTICES.md#5-side-effects-go-through-the-async-runtime--pools-off-the-hot-path)).
   Over HTTP/1.1 the engine parks the request. Over HTTP/2 the bridge passes a
@@ -148,8 +148,8 @@ worker can take over, and the whole bridge driven as a bare `ConnHandler`
 stream that parks and resumes, a second parker refused with `RST_STREAM`, a
 partial frame), and checks that parking and resuming a stream allocate
 nothing (`bridge_park` and `bridge_wake` driven directly, 20k times).
-[server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real epoll
-server through `vtest`: the preface, requests and a PING on one connection,
+[server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real
+server (epoll on Linux, kqueue on macOS) through `vtest`: the preface, requests and a PING on one connection,
 HTTP/1.1 on another connection to the same port, and `/slow` over both
 protocols, with `/` on another stream not waiting behind the parked one.
 

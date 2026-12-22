@@ -16,8 +16,8 @@ module core
 // encrypted a chunk at a time.
 //
 // A worker closes the hand-off with set_queue_file_allowed() around a call
-// whose region it would never take: a watch continuation and, on epoll, a
-// wake fn or a ConnHandler.
+// whose region it would never take: a watch continuation, a wake fn or a
+// ConnHandler.
 
 #include "@VMODROOT/core/sendfile_slot.h"
 #include "@VMODROOT/core/libc_shim.h"
@@ -46,10 +46,9 @@ pub fn enable_sendfile() {
 
 // set_queue_file_allowed gates queue_file for the call about to run, on a
 // worker that called enable_sendfile: false around a call whose queued region
-// the worker never takes (the epoll worker's watch continuations, wake fns
-// and ConnHandlers; the kqueue worker's watch continuations), then true
-// again. A no-op on a worker that never enabled
-// sendfile, and under tcc.
+// the worker never takes (watch continuations, wake fns and ConnHandlers,
+// on the epoll worker and on the kqueue one), then true again. A no-op on a
+// worker that never enabled sendfile, and under tcc.
 @[inline]
 pub fn set_queue_file_allowed(allowed bool) {
 	C.vanilla_sf_set_allowed(allowed)
@@ -75,7 +74,14 @@ pub fn set_queue_file_allowed(allowed bool) {
 // runs, so it writes its bytes itself. The kqueue worker (macOS) follows the
 // same rules on a plain-HTTP connection with macOS's sendfile(2), which
 // copies the file's pages into the socket buffer inside the kernel, and
-// refuses the hand-off on an HTTPS one. The fd must stay open and is never
+// refuses the hand-off on an HTTPS one. A response that also hands its
+// connection over (core.queue_takeover) may queue a region there of up to
+// max_pending_write_bytes: the kqueue worker reads it into memory, so that
+// the new protocol's bytes follow it. A larger one is sent whole, and the
+// connection then closes without being taken over. That bound is on a
+// region handed off, not on the response: a handler that appends the bytes
+// itself, as it must where queue_file returns false (every HTTPS connection
+// on kqueue), is taken over whatever their size. The fd must stay open and is never
 // closed by the worker (assets keep one fd open for their whole life;
 // sendfile() with an explicit offset never touches the fd's own position, so
 // the same fd is safe to send concurrently from many connections/threads).

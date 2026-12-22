@@ -3227,15 +3227,32 @@ fn test_poll_stalled_expect_upload_408() ! {
 
 // --- kqueue (macOS) -----------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
-// this file compiling on every OS. Not here:
-//   - takeover_not_idle_reaped, takeover_quiet_after_partial_frame: no
-//     connection takeover on kqueue;
+// this file compiling on every OS. The two takeover checks run with clang
+// (takeover is inert under tcc, #173). Not here:
 //   - tombstone_timer_step_no_leak, tombstone_hold_released_once: they are
 //     about the dead client's number, which a tombstone's run is given on
 //     epoll (event_loop.client_fd) and not on kqueue (-1 there), and they
 //     count timerfds in /proc and compare files with kcmp(2);
 //   - tombstone_refused_step_pops, step 4: /dev/null is an fd epoll refuses
 //     (EPERM); kqueue watches it.
+
+fn test_kqueue_takeover_not_idle_reaped() ! {
+	$if macos && !tinyc {
+		kq := unsafe { server.IOBackend(0) }
+		check_takeover_not_idle_reaped(kq, server.Limits{
+			read_timeout_ms: 300
+		})!
+		check_takeover_not_idle_reaped(kq, server.Limits{
+			idle_timeout_ms: 300
+		})!
+	}
+}
+
+fn test_kqueue_takeover_quiet_after_partial_frame() ! {
+	$if macos && !tinyc {
+		check_takeover_quiet_after_partial_frame(unsafe { server.IOBackend(0) })!
+	}
+}
 
 fn test_kqueue_reaped_under_gc_signals() ! {
 	$if macos {

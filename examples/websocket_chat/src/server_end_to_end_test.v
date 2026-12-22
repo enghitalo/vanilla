@@ -1,11 +1,12 @@
 module main
 
-// The chat end to end on the epoll worker (vanilla#230), with raw
-// WebSocket clients: two members on different workers talk both ways; the
+// The chat end to end on the epoll worker (Linux) and the kqueue worker
+// (macOS), vanilla#230, with raw WebSocket clients: two members on different workers talk both ways; the
 // keepalive pings through wake_after and closes a peer that never answers
 // (1001); a member that leaves is gone from the room (.closed), and a message
 // sent after that reaches only those still there. Takeover is inert under
 // tcc (#173): these run with gcc / clang.
+import socket
 import time
 import transport
 import vtest
@@ -16,6 +17,8 @@ import vtest
 fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 
 fn C.vanilla_recv(fd int, buf voidptr, len u64, flags int) int
+
+const ws_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
 
 // WsClient is a raw WebSocket client: it masks what it sends and parses the
 // server's (unmasked) frames out of what it reads.
@@ -32,6 +35,7 @@ struct WsFrame {
 
 fn ws_connect(port int, name string) !WsClient {
 	fd := transport.dial_tcp('127.0.0.1', port)!
+	socket.set_nosigpipe(fd) // macOS has no MSG_NOSIGNAL; a no-op elsewhere
 	mut c := WsClient{
 		fd: fd
 	}
@@ -54,7 +58,7 @@ fn ws_connect(port int, name string) !WsClient {
 fn (mut c WsClient) send_raw(b []u8) ! {
 	mut off := 0
 	for _ in 0 .. 3000 {
-		n := C.vanilla_send(c.fd, &b[off], u64(b.len - off), C.MSG_NOSIGNAL)
+		n := C.vanilla_send(c.fd, &b[off], u64(b.len - off), ws_msg_nosignal)
 		if n > 0 {
 			off += n
 			if off == b.len {

@@ -8,7 +8,7 @@ import websocket
 // validation, the 501 fallback when no takeover-capable worker runs) and
 // `ws_echo_conn` (the post-upgrade ConnHandler — echo, ping/pong, close,
 // partial-frame and protocol-violation behaviour). The full upgrade hand-off
-// through a real epoll worker is covered in server_end_to_end_test.v.
+// through a real worker is covered in server_end_to_end_test.v.
 
 fn serve(req string) string {
 	mut out := []u8{}
@@ -32,7 +32,7 @@ fn test_upgrade_needs_wellformed_handshake() {
 
 fn test_upgrade_without_capable_worker_is_501() {
 	// This test binary never calls core.enable_takeover(), so queue_takeover
-	// reports false — exactly the situation on a non-epoll backend. The
+	// reports false — exactly the situation on a backend without takeover. The
 	// handler must answer an explicit 501, never a dead 101.
 	got :=
 		serve('GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n')

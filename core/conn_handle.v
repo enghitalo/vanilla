@@ -36,15 +36,16 @@ module core
 // both, a watch continuation and a wake fn can be one function, and the
 // signature every existing continuation has stays as it is.
 //
-// The epoll worker implements subscriptions (.closed, .shutdown and
-// wake_after always; posts only with ServerConfig.push_mailbox_slots > 0).
-// Everywhere else subscribe returns a nil handle and posts report
-// .unsupported.
+// The epoll worker and the kqueue worker implement subscriptions (.closed,
+// .shutdown and wake_after always; posts only with
+// ServerConfig.push_mailbox_slots > 0). Everywhere else subscribe returns a
+// nil handle and posts report .unsupported.
 
 // ConnHandle addresses one connection from any thread. It is a value (32
 // bytes): copy it into your registries freely. The owning worker checks the
 // generation on every delivery: `epoch` is that worker's close stamp for the
-// fd when the handle was taken, and every close of the fd changes it. A
+// fd when the handle was taken, and every close of the fd changes it (on the
+// kqueue worker it is the connection's id, which no later connection has). A
 // handle taken before a close therefore never reaches the connection that
 // later reuses the fd number: the post is dropped, and counted, on the owner.
 pub struct ConnHandle {
@@ -52,7 +53,7 @@ pub:
 	post  PostFn = unsafe { nil } // backend-installed; nil = no mailbox (posts report .unsupported)
 	mbox  voidptr // the owning worker's mailbox, opaque to core
 	fd    int = -1 // -1 = the nil handle: the backend cannot subscribe
-	epoch u64 // the owning worker's close stamp for fd when the handle was taken
+	epoch u64 // the owning worker's close stamp for fd when the handle was taken (kqueue: the connection's id)
 }
 
 // PostFn is the backend's enqueue: never blocks, safe from any thread.

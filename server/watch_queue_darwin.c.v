@@ -156,7 +156,9 @@ fn (mut w KqWorker) orphan_queued(ext_fd int, client_fd int) {
 fn (w &KqWorker) event_pending(ext_fd int, gen u64) bool {
 	for i in 0 .. w.batch_len {
 		ev := unsafe { &w.batch[i] }
-		if int(ev.ident) == ext_fd && u64(ev.udata) == gen {
+		// A wake_after timer's or the mailbox's event (push_darwin.c.v) is no
+		// watch's: its ident is not an fd.
+		if int(ev.ident) == ext_fd && u64(ev.udata) == gen && ev.filter > kqueue.evfilt_timer {
 			return true
 		}
 	}

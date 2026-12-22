@@ -1,11 +1,12 @@
 module main
 
-// End-to-end proof of http2-over-the-seam through a real epoll worker, on
-// vtest: the client preface flips the connection, SETTINGS are exchanged,
-// and requests round-trip through the SAME handler that serves the h1
-// connection in the same run. Raw bytes in scripts, until-predicates over
-// raw bytes out (http2 responses are frame-framed, so `want` counting never
-// applies). Linux-only invocation: the takeover seam is epoll-first.
+// End-to-end proof of http2-over-the-seam through a real worker (epoll on
+// Linux, kqueue on macOS: the platform's default backend), on vtest: the
+// client preface flips the connection, SETTINGS are exchanged, and requests
+// round-trip through the SAME handler that serves the h1 connection in the
+// same run. Raw bytes in scripts, until-predicates over raw bytes out (http2
+// responses are frame-framed, so `want` counting never applies). Not on
+// Windows: the IOCP worker takes no connection over.
 import http2
 import server
 import vtest
@@ -72,7 +73,7 @@ fn e2e_post_echo(stream_id u32, payload string) []u8 {
 }
 
 // e2e_async_opening: preface + SETTINGS + GET /slow (stream 1, parks on a
-// timerfd) + GET / (stream 3, answers immediately) — all in ONE write.
+// timer fd) + GET / (stream 3, answers immediately) — all in ONE write.
 fn e2e_async_opening() []u8 {
 	mut b := []u8{}
 	b << http2.preface
@@ -119,10 +120,9 @@ fn test_http2_cleartext_end_to_end() {
 		eprintln('[test] takeover is inert under tcc; skipping')
 		return
 	}
-	$if linux {
+	$if linux || macos {
 		out := vtest.drive(server.ServerConfig{
-			io_multiplexing: .epoll
-			handler:         handle
+			handler: handle
 		}, [
 			// Conn 0 — the full choreography on one connection: opening burst
 			// (preface + SETTINGS + GET pipelined), a second request, then a
@@ -155,7 +155,7 @@ fn test_http2_cleartext_end_to_end() {
 				]
 			},
 			// Conn 2 — ASYNC over http2 (the .suspend-over-the-seam follow-up
-			// of issue #136): /slow parks stream 1 on a timerfd while / on
+			// of issue #136): /slow parks stream 1 on a timer fd while / on
 			// stream 3 answers immediately; the parked stream completes when
 			// the timer fires and resumes the connection.
 			vtest.Script{

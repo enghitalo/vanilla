@@ -151,3 +151,77 @@ pub fn wait_kqueue(kq int, events &C.kevent, nevents int, timeout int) int {
 	}
 	return C.kevent(kq, C.NULL, 0, events, nevents, tsp)
 }
+
+// Timers and user events: filters whose ident is the caller's own number, not
+// an fd. They are in a kqueue until deleted (or, one-shot, until reported):
+// no close(2) takes them out.
+
+// evfilt_timer is EVFILT_TIMER: a timer; data is its period.
+pub const evfilt_timer = i16(-7)
+// evfilt_user is EVFILT_USER: an event that reports when a thread triggers
+// it (note_trigger).
+pub const evfilt_user = i16(-10)
+// ev_clear is EV_CLEAR: the event's state is reset once it has been reported.
+pub const ev_clear = u16(0x0020)
+// note_trigger is NOTE_TRIGGER, in the fflags of an evfilt_user change: the
+// event reports.
+pub const note_trigger = u32(0x01000000)
+// note_critical is NOTE_CRITICAL, in the fflags of an evfilt_timer change:
+// the timer is not held back to be coalesced with others.
+pub const note_critical = u32(0x00000020)
+
+// add_user_event adds the user event `ident` to kq: it reports, once per
+// burst of triggers (ev_clear), after trigger_user_event. Returns 0, or -1
+// with errno set.
+pub fn add_user_event(kq int, ident u64, udata voidptr) int {
+	mut kev := C.kevent{
+		ident:  ident
+		filter: evfilt_user
+		flags:  ev_add | ev_clear
+		udata:  udata
+	}
+	return C.kevent(kq, &kev, 1, C.NULL, 0, C.NULL)
+}
+
+// trigger_user_event makes kq's user event `ident` report, from any thread:
+// whoever waits on kq wakes. The event then carries this call's `udata`, not
+// the one it was added with, so pass the same. Returns 0, or -1 with errno
+// set.
+pub fn trigger_user_event(kq int, ident u64, udata voidptr) int {
+	mut kev := C.kevent{
+		ident:  ident
+		filter: evfilt_user
+		fflags: note_trigger
+		udata:  udata
+	}
+	return C.kevent(kq, &kev, 1, C.NULL, 0, C.NULL)
+}
+
+// arm_timer arms the one-shot timer `ident` in kq: it reports once, `ms`
+// milliseconds from now, with `udata`, and is gone. Arming one that is still
+// pending replaces its deadline and its udata. Returns 0, or -1 with errno
+// set.
+pub fn arm_timer(kq int, ident u64, ms int, udata voidptr) int {
+	mut kev := C.kevent{
+		ident:  ident
+		filter: evfilt_timer
+		flags:  ev_add | ev_oneshot
+		fflags: note_critical
+		data:   i64(ms)
+		udata:  udata
+	}
+	return C.kevent(kq, &kev, 1, C.NULL, 0, C.NULL)
+}
+
+// delete_timer removes the timer `ident` from kq. Returns 0, or -1 with
+// errno set: ENOENT for one that already reported (a one-shot timer is gone
+// then). An event of it that was already copied out by wait_kqueue is still
+// delivered.
+pub fn delete_timer(kq int, ident u64) int {
+	mut kev := C.kevent{
+		ident:  ident
+		filter: evfilt_timer
+		flags:  ev_delete
+	}
+	return C.kevent(kq, &kev, 1, C.NULL, 0, C.NULL)
+}

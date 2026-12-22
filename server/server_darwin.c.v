@@ -141,7 +141,7 @@ fn stop_accepting(main_kq int) {
 // fails; exit(1), after perror, when a kqueue cannot be created or the
 // listener cannot be registered. With tls_config (nil for plain HTTP) the
 // workers serve HTTPS.
-pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, active_conns &core.Counter, tls_config &tls.Config, mut threads []thread) {
+pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, active_conns &core.Counter, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, mut threads []thread) {
 	// create_kqueue_fd and add_fd_to_kqueue report their own failure (perror).
 	main_kq := kqueue.create_kqueue_fd()
 	if main_kq < 0 {
@@ -174,8 +174,11 @@ pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () 
 		// a watch registry, and resumes parked requests when a watched fd fires
 		// (see async_darwin.c.v); a handler that never suspends just appends
 		// and returns .done.
+		// Its push mailbox (mailbox_darwin.c.v); none for a Server that was
+		// not built by new_server.
+		mbox := if i < mailboxes.len { mailboxes[i] } else { unsafe { nil } }
 		threads[i] = spawn process_kqueue_worker(kq, handler, make_state, on_worker_start,
-			limits, inflight[i], active_conns, tls_config)
+			limits, inflight[i], active_conns, tls_config, mbox, push_watermark)
 	}
 
 	if tls_config != unsafe { nil } && n_workers > 1 && !tls.parallel_crypto() {
@@ -201,7 +204,7 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 		.kqueue {
 			run_kqueue_backend(srv.socket_fd, srv.handler, srv.make_state, srv.on_worker_start,
 				srv.after_server_start, srv.port, srv.limits, srv.inflight, srv.active_conns,
-				srv.tls_config, mut threads)
+				srv.tls_config, srv.mailboxes, srv.push_watermark, mut threads)
 		}
 	}
 }

@@ -39,8 +39,9 @@
 // sendfile_darwin.c.v): its handlers append the body, which goes out through
 // conn_send with the rest of the response. The epoll worker's userspace-TLS
 // path takes the region instead and sends it a chunk at a time. Whatever
-// else writes to a client socket (a takeover's own I/O) must go through
-// conn_send too.
+// else writes to a client socket must go through conn_send too. A taken-over
+// connection and a pushed write do: they use the connection's read and flush
+// (takeover_darwin.c.v, push_darwin.c.v).
 
 module server
 

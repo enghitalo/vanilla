@@ -12,7 +12,11 @@
 //     the file instead, which then keeps sendfile(2) (file_first);
 //   • a watch continuation cannot queue a file: nothing takes the slot after
 //     one, so the gate is closed around it (core.set_queue_file_allowed).
-//     Every call that is not a core.Handler call needs the same.
+//     Every call that is not a core.Handler call has the same: a ConnHandler
+//     (takeover_darwin.c.v), a wake fn (push_darwin.c.v);
+//   • a connection taken over by the request that queued the region has it
+//     read into the write buffer at once (kq_takeover_file), so the
+//     ConnHandler's bytes follow the file's.
 //
 // macOS's sendfile(2) is not Linux's:
 //   int sendfile(int fd, int s, off_t offset, off_t *len, struct sf_hdtr *hdtr, int flags)

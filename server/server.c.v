@@ -73,8 +73,8 @@ pub mut:
 	// acceptor stops once its listener reports the shutdown (EPOLLHUP) or accept()
 	// says the listener is gone (socket.listener_gone).
 	draining &core.Counter = &core.Counter{}
-	// Server push (vanilla#230): one mailbox per epoll worker (empty on the
-	// other backends), opaque here and never freed (ConnHandles may outlive
+	// Server push (vanilla#230): one mailbox per epoll or kqueue worker (empty
+	// on the other backends), opaque here and never freed (ConnHandles may outlive
 	// the server). Its ring exists when ServerConfig.push_mailbox_slots > 0;
 	// shutdown() signals .shutdown through it either way.
 	mailboxes []voidptr
@@ -99,6 +99,9 @@ pub fn (s &Server) push_stats() PushStats {
 	$if linux {
 		return push_stats_linux(s.mailboxes)
 	}
+	$if darwin {
+		return push_stats_darwin(s.mailboxes)
+	}
 	return PushStats{}
 }
 
@@ -118,7 +121,7 @@ pub fn (s &Server) push_stats() PushStats {
 // request parked for good (a stream that waits on a watch) holds the drain
 // for the whole grace. A parked client that disconnects stops counting at
 // once on epoll and kqueue; io_uring notices only when its request resumes.
-// A subscribed connection (epoll, core.EventLoop.subscribe: an SSE stream, a
+// A subscribed connection (epoll and kqueue, core.EventLoop.subscribe: an SSE stream, a
 // WebSocket) is not parked: its wake fn gets .shutdown, and the drain waits
 // for that delivery, not for the connection.
 //
@@ -144,7 +147,7 @@ pub fn (s Server) shutdown(grace_ms int) {
 	stdatomic.store_i64(&s.draining.n, 1)
 	// Subscribed connections (vanilla#230) get .shutdown, to say goodbye; the
 	// drain below waits for those deliveries, not for the connections.
-	$if linux {
+	$if linux || darwin {
 		signal_push_shutdown(s.mailboxes, s.inflight)
 	}
 	// UDS + io_uring wake poke (issue #122 §5): shutdown(2) on an AF_UNIX
@@ -251,13 +254,13 @@ pub:
 	// to log readiness, register in service discovery, write a PID/ready file,
 	// notify a supervisor, or signal a channel in tests. See core.AfterStartFn.
 	after_server_start core.AfterStartFn = unsafe { nil }
-	// push_mailbox_slots > 0 gives every epoll worker a mailbox of that many
+	// push_mailbox_slots > 0 gives every epoll or kqueue worker a mailbox of that many
 	// slots (rounded up to a power of two; ~280 B each: 4096 slots are ~1.1 MiB
 	// per worker), through which any thread can post to a subscribed
 	// connection (core.ConnHandle.post_wake / post_bytes, vanilla#230). 0 (the
 	// default) = off: posts report .unsupported; subscriptions, wake_after,
-	// .shutdown and .closed still work. The epoll backend only, with or
-	// without TLS.
+	// .shutdown and .closed still work. The epoll and kqueue backends, with
+	// or without TLS.
 	push_mailbox_slots int
 	// push_watermark_bytes bounds what a subscribed connection may have
 	// waiting to be sent after its wake fn ran: past it the connection is
@@ -430,15 +433,19 @@ pub fn new_server(config ServerConfig) !Server {
 		}
 	}
 
-	// Server push mailboxes (vanilla#230): one per epoll worker, built once the
-	// listeners are open, here so shutdown() can reach them; never freed. With
-	// push_mailbox_slots = 0 one has no ring and no eventfd until its worker's
-	// first subscription, only what shutdown() needs to deliver .shutdown.
+	// Server push mailboxes (vanilla#230): one per epoll or kqueue worker,
+	// built once the listeners are open, here so shutdown() can reach them;
+	// never freed. With push_mailbox_slots = 0 one has no ring and no wake
+	// (eventfd; EVFILT_USER on kqueue) until its worker's first subscription,
+	// only what shutdown() needs to deliver .shutdown.
 	mut mailboxes := []voidptr{}
 	$if linux {
 		if io_multiplexing == .epoll {
 			mailboxes = new_push_mailboxes(n_workers, config.push_mailbox_slots)
 		}
+	}
+	$if darwin {
+		mailboxes = new_push_mailboxes(n_workers, config.push_mailbox_slots)
 	}
 
 	// sendfile(2) has no MSG_NOSIGNAL: a write to a peer that reset the

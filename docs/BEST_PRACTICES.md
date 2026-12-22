@@ -621,7 +621,7 @@ is a first-class guarantee — keep it that way.
   the value: a slot whose id is not the current one is an earlier
   connection's, so overwrite it (a map keyed by the id would only grow). An
   id of 0 means unknown (no client, a tombstone's run, or a backend other
-  than the epoll worker): don't cache then
+  than the epoll and kqueue workers): don't cache then
   ([vanilla#350](https://github.com/enghitalo/vanilla/issues/350)).
 
 **Don't**

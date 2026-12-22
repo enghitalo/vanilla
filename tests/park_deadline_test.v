@@ -20,7 +20,7 @@
 //     with a pipelined queue, where the slot that times out is not the head;
 //   * a continuation that re-arms on timeout keeps waiting, with a new deadline;
 //   * a taken-over connection parked with a deadline resumes its protocol
-//     (epoll: kqueue has no connection takeover);
+//     (gcc or clang: takeover is inert under tcc);
 //   * watch_fd_background arms a clientless watch from a handler;
 //   * io_uring: the deadline is not enforced and nothing breaks.
 // The shutdown drain bounded by a park deadline is in shutdown_drain_test.v.
@@ -728,6 +728,12 @@ fn test_kqueue_rearm_on_timeout_keeps_waiting() ! {
 fn test_kqueue_pipelined_slot_times_out_behind_the_head() ! {
 	$if macos {
 		check_pipelined_slot_times_out_behind_the_head(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_takeover_park_deadline() ! {
+	$if macos {
+		check_takeover_park_deadline(unsafe { server.IOBackend(0) })!
 	}
 }
 

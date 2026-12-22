@@ -25,6 +25,9 @@
 //     once is held until the file is out (no read deadline meanwhile), and
 //     an Expect: 100-continue head held so, or read while parked, gets its
 //     100 once it is its turn;
+//   * an upgrade request that arrives with the end of the client's stream
+//     (a close_notify; on kqueue a bare FIN too) still gets its switching
+//     response, and the response pipelined before it;
 //   * event_loop.conn_id (vanilla#350): one id per connection, in its
 //     requests and their continuations, and another for the next one.
 // Each case runs over userspace Mbed TLS (set_ktls(false)) and, when the
@@ -32,9 +35,9 @@
 //
 // kqueue runs the cases its worker has the features for (test_kqueue_*):
 // .suspend, park deadlines, several requests on one fd, a parked request's
-// client, on_worker_start, a .close, streamed uploads and Expect:
-// 100-continue. Takeover and push, file
-// regions (core.queue_file) and conn_id are the epoll worker's only, so their
+// client, on_worker_start, takeover and push, conn_id, a .close, streamed
+// uploads and Expect: 100-continue. File regions (core.queue_file) are the
+// epoll worker's only (the kqueue worker refuses one on HTTPS), so their
 // cases are test_epoll_* alone.
 //
 //   v -cc gcc -d vanilla_tls test tests/tls_async_test.v
@@ -531,8 +534,7 @@ fn ta_ktls_runs() []bool {
 }
 
 // ta_start serves ta_handler over HTTPS on `workers` workers of `backend`,
-// each with its on_worker_start watch. The epoll worker also gets a push
-// mailbox, which new_server refuses elsewhere.
+// each with its on_worker_start watch and a push mailbox.
 fn ta_start(backend server.IOBackend, ktls bool, workers int, limits server.Limits) !&vtest.Harness {
 	// The openssl client writes without MSG_NOSIGNAL: a write to a connection
 	// the server already closed must fail that call, not end the test binary.
@@ -559,13 +561,14 @@ fn ta_start(backend server.IOBackend, ktls bool, workers int, limits server.Limi
 		})
 	} $else {
 		return vtest.start(server.ServerConfig{
-			io_multiplexing: backend
-			workers:         workers
-			tls_config:      cfg
-			handler:         ta_handler
-			make_state:      ta_state
-			on_worker_start: ta_on_worker_start
-			limits:          limits
+			io_multiplexing:    backend
+			workers:            workers
+			tls_config:         cfg
+			handler:            ta_handler
+			make_state:         ta_state
+			on_worker_start:    ta_on_worker_start
+			push_mailbox_slots: 64
+			limits:             limits
 		})
 	}
 }
@@ -1009,6 +1012,92 @@ fn check_tls_takeover_and_push(backend server.IOBackend) ! {
 	}
 }
 
+// A taken-over, subscribed client that leaves (a close_notify, then the FIN)
+// is noticed at once: over TLS the end of the stream is the session's, which
+// the socket reports as data. Its subscription gets .closed once and its
+// connection is released, without waiting for a timeout (none is set).
+fn check_tls_taken_over_client_close_is_noticed(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_dial(h.port())!
+		c.write_string('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+		greet := ta_read_n(mut c, ta_101.len + 'sub\n'.len)
+		assert greet == ta_101 + 'sub\n', 'ktls=${ktls}: got ${greet}'
+		before := ta_active(mut h)
+		c.shutdown() or {}
+		mut s := unsafe { ta }
+		mut after := before
+		for _ in 0 .. 400 {
+			after = ta_active(mut h)
+			if after == 0 && stdatomic.load_i64(&s.closed) > 0 {
+				break
+			}
+			time.sleep(5 * time.millisecond)
+		}
+		time.sleep(20 * time.millisecond) // a second .closed would have run by now
+		closed := stdatomic.load_i64(&s.closed)
+		h.stop()
+		assert before == 1, 'ktls=${ktls}: ${before} connections open while subscribed'
+		assert after == 0, 'ktls=${ktls}: the taken-over connection outlived its client'
+		assert closed == 1, 'ktls=${ktls}: .closed ran ${closed} times'
+	}
+}
+
+// ta_with_end sends `reqs` and then the end of the stream (a close_notify,
+// or with `bare` a FIN and no close_notify) while the one worker naps in
+// another client's request, so it reads both in one pass. Returns what came
+// back before the server closed.
+fn ta_with_end(port int, reqs string, bare bool) !string {
+	mut busy := ta_dial(port)!
+	busy.write_string('GET /nap HTTP/1.1\r\nHost: x\r\n\r\n')!
+	time.sleep(100 * time.millisecond) // the worker is inside /nap
+	mut c := ta_dial(port)!
+	c.write_string(reqs)!
+	if !bare {
+		C.SSL_shutdown(voidptr(c.ssl)) // sends the close_notify; the read half stays
+	}
+	C.shutdown(c.handle, C.SHUT_WR)
+	got := ta_read_until_close(mut c)
+	napped := ta_read_n(mut busy, ta_ok.len)
+	busy.shutdown() or {}
+	assert napped == ta_ok
+	return got
+}
+
+// An upgrade request read together with the end of its client's stream gets
+// its switching response before the close, and so does a request pipelined
+// ahead of it: what is already appended goes out (RFC 9112 section 9.6).
+// The stream ends with a close_notify and, with `bare_fin`, also with a FIN
+// alone. The epoll worker does not run that one: its userspace session takes
+// a short recv for a drained socket (tls/vanilla_tls.c, vtls_recv), so a FIN
+// already queued behind the last record read on that edge is never met, and
+// the connection stays open. No timeout ends that: a taken-over connection
+// with nothing buffered has neither a read deadline nor an idle one. That
+// is the session's to fix.
+fn check_tls_upgrade_with_end_of_stream(backend server.IOBackend, bare_fin bool) ! {
+	up := 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n'
+	ends := if bare_fin { [false, true] } else { [false] }
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		for bare in ends {
+			alone := ta_with_end(h.port(), up, bare)!
+			assert alone == ta_101 + 'sub\n', 'ktls=${ktls} bare=${bare}: an upgrade with the end of its stream: ${alone}'
+			behind := ta_with_end(h.port(), 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' + up, bare)!
+			assert behind == ta_ok + ta_101 + 'sub\n', 'ktls=${ktls} bare=${bare}: a GET, an upgrade and the end: ${behind}'
+		}
+		mut left := i64(-1)
+		for _ in 0 .. 400 {
+			left = ta_active(mut h)
+			if left == 0 {
+				break
+			}
+			time.sleep(5 * time.millisecond)
+		}
+		h.stop()
+		assert left == 0, 'ktls=${ktls}: ${left} connections left open'
+	}
+}
+
 // A .close whose response is far larger than one write of the socket (4 KiB
 // send buffer, a reader that waits before it reads) sends all of it, then
 // closes. The old TLS worker made one best-effort write and dropped the rest
@@ -1095,7 +1184,7 @@ fn check_tls_conn_id_names_the_connection(backend server.IOBackend) ! {
 			ids, fds, got := ta_ids(mut c, 3)
 			c.shutdown() or {}
 			assert ids.len == 3 && fds.len == 2, 'ktls=${ktls} round ${round}: ${got}'
-			assert ids[0] != 0, 'ktls=${ktls}: the epoll worker knows its TLS connections: ${got}'
+			assert ids[0] != 0, 'ktls=${ktls}: the worker knows its TLS connections: ${got}'
 			assert ids[1] == ids[0] && ids[2] == ids[0], 'ktls=${ktls}: one connection, two ids: ${got}'
 			if round == 0 {
 				first, first_fd = ids[0], fds[0]
@@ -1164,6 +1253,30 @@ fn test_kqueue_tls_parked_then_pipelined_then_fin() ! {
 fn test_kqueue_tls_expect_100_after_park() ! {
 	$if macos {
 		check_tls_expect_100_after_park(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_takeover_and_push() ! {
+	$if macos {
+		check_tls_takeover_and_push(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_taken_over_client_close_is_noticed() ! {
+	$if macos {
+		check_tls_taken_over_client_close_is_noticed(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_upgrade_with_end_of_stream() ! {
+	$if macos {
+		check_tls_upgrade_with_end_of_stream(unsafe { server.IOBackend(0) }, true)!
+	}
+}
+
+fn test_kqueue_tls_conn_id_names_the_connection() ! {
+	$if macos {
+		check_tls_conn_id_names_the_connection(unsafe { server.IOBackend(0) })!
 	}
 }
 
@@ -1244,6 +1357,18 @@ fn test_epoll_tls_on_worker_start_timer_ticks() ! {
 fn test_epoll_tls_takeover_and_push() ! {
 	$if linux {
 		check_tls_takeover_and_push(.epoll)!
+	}
+}
+
+fn test_epoll_tls_taken_over_client_close_is_noticed() ! {
+	$if linux {
+		check_tls_taken_over_client_close_is_noticed(.epoll)!
+	}
+}
+
+fn test_epoll_tls_upgrade_with_end_of_stream() ! {
+	$if linux {
+		check_tls_upgrade_with_end_of_stream(.epoll, false)!
 	}
 }
 

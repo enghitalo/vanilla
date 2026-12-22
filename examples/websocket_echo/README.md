@@ -16,9 +16,9 @@ bytes, no I/O. Both handlers stay pure, so both are unit-tested with raw bytes.
 v -prod run examples/websocket_echo/src
 ```
 
-It listens on `:3000` (fixed in [main.v](src/main.v)) and needs Linux: only
-the epoll worker can take a connection over. On other backends, and in a
-build compiled with tcc (V's default C compiler for non-`-prod` builds on
+It listens on `:3000` (fixed in [main.v](src/main.v)) and needs Linux or
+macOS: the epoll and kqueue workers can take a connection over. On other
+backends, and in a build compiled with tcc (V's default C compiler for non-`-prod` builds on
 many systems), `/ws` answers `501 Not Implemented` instead of a 101 that
 nothing would serve.
 
@@ -95,7 +95,7 @@ server then closes the connection.
   `Upgrade: websocket` value and a `Sec-WebSocket-Key` (each a `Slice`
   compared in place by `slice_eq`). It calls
   `core.queue_takeover(ws_echo_conn, unsafe { nil })` before writing the 101:
-  if it returns false (not the epoll worker, or a tcc build) it sends
+  if it returns false (not the epoll or kqueue worker, or a tcc build) it sends
   `cannot_upgrade_response` (501) and closes. The demo does not check
   `Sec-WebSocket-Version`, and the `Upgrade` comparison is case-sensitive.
 - **The 101 without formatting.** `switching_prefix` and `head_end` are
@@ -132,8 +132,8 @@ when no worker can take over, and `ws_echo_conn` with raw frames: the RFC
 "Hello" echo, two frames plus a partial tail in one burst, ping/pong, the
 close handshake, an unmasked frame (1002), a partial frame and a fragmented
 message (1003).
-[server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real epoll
-server through `vtest`: handshake, echo, ping, close and EOF; a frame
+[server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real
+server (epoll on Linux, kqueue on macOS) through `vtest`: handshake, echo, ping, close and EOF; a frame
 pipelined in the same write as the upgrade request; and an unmasked frame
 ending the connection.
 

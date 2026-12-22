@@ -25,7 +25,8 @@ module main
 // the h1 hot path is untouched either way.
 //
 // Async routes work over BOTH protocols (the issue #136 follow-up: .suspend
-// is legal for ConnHandlers): GET /slow parks on a timerfd. Served over h1
+// is legal for ConnHandlers): GET /slow parks on a timer fd (a timerfd on
+// Linux, a kqueue holding one timer on macOS). Served over h1
 // the ENGINE parks the request. Served over http2 the bridge hands the app a
 // CAPTURE event loop — the watch the app arms is recorded, re-armed on the
 // real loop with a bridge continuation, and the app's resumed h1 response is
@@ -346,7 +347,7 @@ fn bridge_park(mut bridge BridgeState, stream_id u32, capture WatchCapture, mut 
 		return false
 	}
 	if bridge.parked {
-		// Release the app's request-owned fd (e.g. a timerfd). This branch is
+		// Release the app's request-owned fd (e.g. a timer fd). This branch is
 		// unreachable where async routes degrade to sync answers, but it must
 		// still compile everywhere.
 		$if !windows {
@@ -448,13 +449,17 @@ fn frame_h1_response(mut bridge BridgeState, stream_id u32, h1_res []u8, mut out
 	return true
 }
 
-// slow_route parks the request on a one-shot 30 ms timerfd — the async_timer
-// idiom. Served over h1 the ENGINE parks the request; served over http2 the
-// BRIDGE captures the watch and parks the stream. Same handler, both
-// protocols. On platforms without timerfd the route degrades to a sync 501.
+// slow_route parks the request on a one-shot 30 ms timer fd — the async_timer
+// idiom: a timerfd on Linux (slow_linux.c.v), a kqueue holding one timer on
+// macOS (slow_darwin.c.v). Served over h1 the ENGINE parks the request; served
+// over http2 the BRIDGE captures the watch and parks the stream. Same handler,
+// both protocols. Elsewhere the route degrades to a sync 501.
 fn slow_route(mut res []u8, mut event_loop core.EventLoop) core.Step {
 	$if linux {
 		return slow_route_linux(mut res, mut event_loop)
+	}
+	$if macos {
+		return slow_route_darwin(mut res, mut event_loop)
 	}
 	core.append_str(mut res, slow_unavailable_response)
 	return .done
@@ -523,8 +528,9 @@ fn is_connection_specific(name string) bool {
 }
 
 fn main() {
-	// The takeover seam is epoll-first (issue #136): elsewhere queue_takeover
-	// reports false and the preface answers 501 instead of a dead SETTINGS.
+	// The epoll (Linux) and kqueue (macOS) workers take connections over
+	// (issue #136): elsewhere queue_takeover reports false and the preface
+	// answers 501 instead of a dead SETTINGS.
 	mut backend := unsafe { server.IOBackend(0) }
 	$if linux {
 		backend = server.IOBackend.epoll

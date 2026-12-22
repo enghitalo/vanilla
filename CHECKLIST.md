@@ -463,7 +463,7 @@ concatenates, interpolates or allocates per request. The
 - **Done:** the `vtest/` scripted client ([docs/VTEST.md](docs/VTEST.md),
   PR #113), the `tests/` e2e suites (TLS, UDS, shutdown drain, pg_async), and
   every example's tests in CI: `build_test_examples_on_linux.yml` runs all 50
-  examples, `build_test_examples_on_darwin.yml` the 40 that run on macOS.
+  examples, `build_test_examples_on_darwin.yml` the 41 that run on macOS.
   `async_watch_hangup`, `efficient_date`, `io_uring_demo` and `tiny` have
   tests ([#129](https://github.com/enghitalo/vanilla/issues/129)), and the
   `graceful_shutdown` and `request_limits` tests assert real behaviour on

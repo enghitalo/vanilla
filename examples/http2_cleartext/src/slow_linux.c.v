@@ -2,8 +2,8 @@ module main
 
 // The Linux half of GET /slow: a one-shot 30 ms timerfd armed through
 // event_loop.watch_fd — the async_timer idiom. Lives in an OS-suffix file so
-// the example still builds where timerfd does not exist (slow_route's $else
-// answers 501 there).
+// the example still builds where timerfd does not exist: slow_darwin.c.v is
+// the macOS half, and elsewhere slow_route answers 501.
 import core
 
 #include <sys/timerfd.h>
