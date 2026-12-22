@@ -57,6 +57,11 @@ const qf_tail_len = 64
 const qf_past_have = 1000
 // How much of GET /whole a client reads before it stops reading or leaves.
 const qf_read_first = 256 * 1024
+// /x<n> (the first n bytes of the fixture) goes out through a send buffer of
+// this size. Lengths within qf_fill_span of it are all five digits long, so
+// their heads have one length.
+const qf_fill_sndbuf = 32 * 1024
+const qf_fill_span = 96
 
 const qf_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'.bytes()
 const qf_head = 'HTTP/1.1 200 OK\r\nContent-Length: '.bytes()
@@ -118,6 +123,16 @@ fn qf_wi(mut out []u8, n i64) {
 	}
 }
 
+// qf_num is the decimal number at req[from].
+@[direct_array_access]
+fn qf_num(req []u8, from int) i64 {
+	mut n := i64(0)
+	for i := from; i < req.len && req[i] >= `0` && req[i] <= `9`; i++ {
+		n = n * 10 + i64(req[i] - `0`)
+	}
+	return n
+}
+
 // qf_route is the region a request's target names: its offset and length in
 // the fixture, and whether its response closes. ok is false for any other
 // target.
@@ -135,6 +150,7 @@ fn qf_route(req []u8) (i64, i64, bool, bool) {
 		`l` { 0, i64(qf_file_len), false, true }
 		`p` { i64(qf_file_len - qf_past_have), i64(2 * qf_past_have), false, true }
 		`b` { 0, i64(qf_tail_len), false, true }
+		`x` { 0, qf_num(req, 6), false, true }
 		else { 0, 0, false, false }
 	}
 }
@@ -148,7 +164,8 @@ fn qf_route(req []u8) (i64, i64, bool, bool) {
 // stops below the mark: while the region waits for the socket there is room
 // left for a small send(2), such as a 408 written straight to it. /past
 // promises twice the bytes its region has, and /bad hands off the client
-// socket itself, which no sendfile(2) reads from.
+// socket itself, which no sendfile(2) reads from. /x<n> is the first n bytes
+// behind a send buffer of qf_fill_sndbuf bytes.
 fn qf_handler(small_sndbuf bool, accepted &core.Counter) core.Handler {
 	file_fd := qf_fx.fd
 	return fn [file_fd, small_sndbuf, accepted] (req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
@@ -159,6 +176,10 @@ fn qf_handler(small_sndbuf bool, accepted &core.Counter) core.Handler {
 		}
 		if small_sndbuf {
 			sz := i32(4096)
+			C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &sz, u32(sizeof(i32)))
+		}
+		if req[5] == `x` {
+			sz := i32(qf_fill_sndbuf)
 			C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &sz, u32(sizeof(i32)))
 		}
 		$if macos {
@@ -868,12 +889,89 @@ fn check_oversized_request_behind_region(backend server.IOBackend) ! {
 	assert out.active_after == 0
 }
 
+// check_region_that_fills_the_socket: a region that is exactly the room the
+// socket has is out, and the connection is back at a request boundary with
+// no write deadline. macOS's sendfile(2) sends every byte of such a region
+// and still answers EAGAIN; taken for a full socket, that arms a write
+// deadline for a response that is already out, and write_timeout_ms then
+// closes an idle keep-alive connection. The room the first sendfile(2) of a
+// connection meets is its send buffer (pinned by /x) less the response head
+// when that is not acknowledged yet, so one connection per length around both
+// asks for /x<length>, reads its answer whole, stays idle for five write
+// timeouts (200 ms each) and must then get a second answer.
+fn check_region_that_fills_the_socket(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(false, accepted)
+		workers:         1
+		limits:          server.Limits{
+			write_timeout_ms: 200
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	first := qf_fill_sndbuf - qf_fill_span
+	count := qf_fill_span + 8
+	mut fds := []int{cap: count}
+	defer {
+		for fd in fds {
+			transport.close_fd(fd)
+		}
+	}
+	mut reqs := [][]u8{cap: count}
+	for i in 0 .. count {
+		req := 'GET /x${first + i} HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+		fd := qf_dial(h.port())!
+		fds << fd
+		reqs << req
+		if C.vanilla_send(fd, req.data, u64(req.len), 0) != req.len {
+			return error('${backend}: could not send GET /x${first + i}')
+		}
+	}
+	for i, fd in fds {
+		want := qf_want(reqs[i])
+		qf_same('${backend}: /x${first + i}', qf_read_exact(fd, want.len), want)!
+	}
+	time.sleep(1000 * time.millisecond)
+	mut closed := []int{}
+	for i, fd in fds {
+		C.vanilla_send(fd, qf_get_ok.data, u64(qf_get_ok.len), 0)
+		if qf_read_exact(fd, qf_ok.len) != qf_ok {
+			closed << first + i
+		}
+	}
+	if closed.len > 0 {
+		return error('${backend}: no second answer on the connections whose first region had ${closed} bytes: closed while idle, their response whole')
+	}
+	qf_handoffs(backend, accepted, count)!
+}
+
 fn qf_skip() bool {
 	$if tinyc {
 		eprintln('[test] core.queue_file is inert under tcc; skipping (run with -cc clang or -cc gcc)')
 		return true
 	}
 	return false
+}
+
+fn test_kqueue_region_that_fills_the_socket() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_region_that_fills_the_socket(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_epoll_region_that_fills_the_socket() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_region_that_fills_the_socket(.epoll)!
+	}
 }
 
 fn test_kqueue_large_file_keeps_connection() ! {
