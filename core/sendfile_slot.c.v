@@ -8,7 +8,9 @@ module core
 // epoll worker on Linux, the kqueue worker on macOS) calls enable_sendfile();
 // everywhere else queue_file() returns false and the caller writes the bytes
 // itself, so this is a no-op on the other backends and OSes. The kqueue
-// worker serves plain HTTP only. The epoll worker takes a region on every
+// worker takes a region on a plain-HTTP connection only: macOS has no kernel
+// TLS, so on an HTTPS connection queue_file() returns false and the handler
+// writes the bytes. The epoll worker takes a region on every
 // connection: a plain or kernel-TLS one gets it with sendfile(2), a
 // userspace-TLS one (where sendfile would write plaintext) as bytes, read and
 // encrypted a chunk at a time.
@@ -71,8 +73,9 @@ pub fn set_queue_file_allowed(allowed bool) {
 // worker's 400 follows whatever the handler appended. Watch continuations, wake fns and ConnHandlers
 // (core.ConnHandler) cannot queue a file: queue_file returns false while one
 // runs, so it writes its bytes itself. The kqueue worker (macOS) follows the
-// same rules with macOS's sendfile(2), which copies the file's pages into the
-// socket buffer inside the kernel. The fd must stay open and is never
+// same rules on a plain-HTTP connection with macOS's sendfile(2), which
+// copies the file's pages into the socket buffer inside the kernel, and
+// refuses the hand-off on an HTTPS one. The fd must stay open and is never
 // closed by the worker (assets keep one fd open for their whole life;
 // sendfile() with an explicit offset never touches the fd's own position, so
 // the same fd is safe to send concurrently from many connections/threads).

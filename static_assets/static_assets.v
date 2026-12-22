@@ -318,9 +318,12 @@ pub fn new(config Config) !AssetServer {
 // telling GET from HEAD. All parsing is byte-level and allocation-free, and the
 // security-critical path-traversal check lives here, in one place shared by
 // respond() and respond_into().
-// The matched-asset return is a possibly-nil &Asset (V won't take `none` for an
-// optional reference in a multi-return); callers test it with isnil().
-@[direct_array_access]
+// The matched-asset return is a possibly-nil &Asset, which callers test with
+// isnil(). That is why route is @[unsafe]: V requires it of a function that
+// returns a nil reference (vlang/v fa8e62d7), and it changes nothing in the
+// emitted C. `?&Asset` is not an alternative: for an optional reference in a
+// multi-return V emits C that does not compile.
+@[direct_array_access; unsafe]
 fn (s &AssetServer) route(req &request_parser.HttpRequest) ([]u8, &Asset, bool) {
 	buf := req.buffer
 	// Method check by direct byte compare — no string allocation.
@@ -434,7 +437,7 @@ pub fn (s &AssetServer) respond(req_buffer []u8) ![]u8 {
 // respond_view sets `resp` to the response for a decoded request: a view of a
 // snapshot's bytes, or a constant. It copies and allocates nothing.
 fn (s &AssetServer) respond_view(req &request_parser.HttpRequest, mut resp []u8) {
-	canned, asset, head := s.route(req)
+	canned, asset, head := unsafe { s.route(req) }
 	if isnil(asset) {
 		unsafe {
 			resp = canned // a view of a constant, as respond returned it
@@ -467,7 +470,7 @@ pub fn (s &AssetServer) respond_into(req_buffer []u8, mut out []u8) ! {
 // what a vanilla handler should call (the worker pairs a handed-off body with
 // the current connection, so no socket fd is needed here).
 pub fn (s &AssetServer) respond_req_into(req &request_parser.HttpRequest, mut out []u8) {
-	canned, asset, head := s.route(req)
+	canned, asset, head := unsafe { s.route(req) }
 	if isnil(asset) {
 		out << canned
 		return

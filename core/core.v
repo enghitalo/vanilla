@@ -43,7 +43,8 @@ fn worker_count() int {
 //              (event_loop.watch_fd); the connection stays parked until that
 //              fd is ready or the park's deadline passes (park_timeout_ms,
 //              watch_fd_deadline; multi-step chains re-suspend). Supported on Linux
-//              epoll (plain HTTP and HTTPS) + io_uring and macOS kqueue; the
+//              epoll (plain HTTP and HTTPS) + io_uring and macOS kqueue
+//              (plain HTTP and HTTPS); the
 //              poll backend (-d vanilla_poll) and the Windows/IOCP worker
 //              have no watch reactor, so there a .suspend DROPS the
 //              connection (see reject_register).

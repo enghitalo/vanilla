@@ -45,13 +45,14 @@ fn C.vanilla_sendfile_darwin(file_fd int, sock_fd int, offset i64, len &i64, hdt
 const kq_sendfile_chunk = 1024 * 1024
 
 // kq_may_sendfile reports whether sendfile(2) may write to this connection's
-// socket. It writes the file's bytes as they are, so a connection whose bytes
-// must not reach the socket unchanged (TLS) answers false, and its handlers'
-// core.queue_file is then refused (file_gate): they write the body
-// themselves. The one place that decides it.
+// socket. It writes the file's bytes as they are, so only a plain-HTTP
+// connection answers true: on an HTTPS one (tls_darwin.c.v) they would land
+// in the TLS stream as plaintext. Its handlers' core.queue_file is refused
+// instead (file_gate), and they write the body themselves, through
+// conn_send like every other byte. The one place that decides it.
 @[inline]
-fn kq_may_sendfile(_ &KqConn) bool {
-	return true
+fn kq_may_sendfile(cs &KqConn) bool {
+	return cs.tls == kq_tls_plain
 }
 
 // file_gate closes the core.queue_file hand-off for the handler calls of a
