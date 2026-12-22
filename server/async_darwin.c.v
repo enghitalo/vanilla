@@ -27,7 +27,7 @@
 // copied out to the current batch: a connection closed during a batch leaves
 // a mark in its table slot until the batch ends (KqWorker.dead).
 //
-// Not here (see server/README.md): TLS, core.queue_file, connection takeover,
+// Not here (see server/README.md): TLS, connection takeover,
 // park deadlines, clientless watches, and more than one request parked on one
 // fd at a time.
 
@@ -79,6 +79,9 @@ mut:
 	write_off         int
 	read_deadline     u64 // monotonic ns; >0 while waiting on a request: from accept for the first, from its first byte for a later one, or an idle deadline (see idle)
 	write_deadline    u64 // monotonic ns; >0 while a batch is pending
+	file_off          i64 // the file region still to send after write_buf (core.queue_file, sendfile_darwin.c.v): where it starts,
+	file_remaining    i64 // how many bytes of it are left (0: none),
+	file_fd           int = -1 // and the file, which is the handler's: never closed here
 	body_drain        i64 // >0 while a streamed large body is being discarded
 	drain_off         int // while body_drain > 0: where the streamed request's own held output (its reply, after its interim 100 if that is still unsent) starts in write_buf
 	awaiting_fd       int = -1 // the fd this connection's request is parked on (-1: not parked)
@@ -88,6 +91,7 @@ mut:
 	eof               bool // the peer's EOF was read, and the connection stays open for what is still owed
 	read_off          bool // EVFILT_READ is disabled: after the peer's EOF (it would report that EOF on every wait), or with a full buffer behind a parked request
 	write_armed       bool // a one-shot EVFILT_WRITE is registered for this connection
+	held              bool // an interim 100 Continue waits for the file region to be out (file_first)
 }
 
 // KqWatch is the watch on one fd (KqWorker.watches[fd]): the request parked on
@@ -162,6 +166,9 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 	if idle_ms > 0 {
 		w.idle_ns = u64(idle_ms) * 1_000_000
 	}
+	// This worker sends file bodies with sendfile(2): handlers may hand one
+	// off with core.queue_file (sendfile_darwin.c.v).
+	core.enable_sendfile()
 	// sweep_ms > 0 iff any timeout (read, write, idle) is on. With none set
 	// there are no clock reads, no sweep, and kevent() blocks without a timeout.
 	sweep_ms := limits.sweep_interval_ms()
@@ -320,6 +327,10 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	cs.write_off = 0
 	cs.read_deadline = 0
 	cs.write_deadline = 0
+	cs.file_fd = -1
+	cs.file_off = 0
+	cs.file_remaining = 0
+	cs.held = false
 	cs.body_drain = 0
 	cs.drain_off = 0
 	cs.close_after_flush = false
@@ -559,7 +570,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				cs.eof = true
 				break
 			}
-			if cs.body_drain == 0 && cs.write_buf.len > cs.write_off {
+			if cs.body_drain == 0 && (cs.write_buf.len > cs.write_off || cs.file_remaining > 0) {
 				w.begin_close(mut cs)
 				cs.eof = true
 				break
@@ -578,6 +589,12 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 		} else if !cs.sent_100 {
 			head_len := request_parser.frame_head_len(cs.read_buf)
 			if head_len > 0 && request_parser.head_expects_100_continue(cs.read_buf, head_len) {
+				// A file region still owed to an earlier response goes out
+				// first: the 100 must not land inside its body. Held, the 100
+				// comes once the file is out (on_writable).
+				if cs.file_remaining > 0 && !w.file_first(fd, mut cs) {
+					return
+				}
 				cs.write_buf << response.status_100_continue_response
 				cs.sent_100 = true
 			}
@@ -609,7 +626,11 @@ fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 		cs.sent_100 = false
 	}
 	if cs.read_buf.len > w.req_cap {
-		cs.write_buf << response.status_413_response
+		// The 413 follows a file region still owed to an earlier response;
+		// after a short read of it, only what is there goes out.
+		if cs.file_remaining <= 0 || kq_materialise_file(mut cs) {
+			cs.write_buf << response.status_413_response
+		}
 		w.begin_close(mut cs)
 		return false
 	}
@@ -633,11 +654,21 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		register:  kqueue_async_register
 	}
 	mut alive := true
+	file_gate(cs)
 	for pos < cs.read_buf.len {
 		total := request_parser.frame_request_length_lim_idx(kq_buf_view(cs.read_buf,
 			pos, cs.read_buf.len - pos), w.limits.max_header_bytes, w.limits.max_body_bytes)
 		if total == -1 {
 			break // incomplete — wait for more bytes
+		}
+		// A file region an earlier request queued goes out, as bytes, ahead of
+		// anything appended from here on: this request's response, or the
+		// error that ends the batch. After a short read, what is there goes
+		// out, then the close.
+		if cs.file_remaining > 0 && !kq_materialise_file(mut cs) {
+			alive = false
+			pos = cs.read_buf.len
+			break
 		}
 		if total < -1 {
 			match -total {
@@ -655,6 +686,9 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		step := call_handler(w.handler, req, mut cs.write_buf, fd, w.state, mut event_loop)
 		pos += total
 		armed := event_loop.last_watched
+		// A region handed off with core.queue_file follows what the handler
+		// appended; a request that suspends has not answered yet.
+		kq_take_file(mut cs, step != .suspend)
 		if step == .suspend {
 			if armed >= 0 {
 				w.park(mut cs, armed) // the leftover stays buffered for the resume
@@ -677,6 +711,7 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 			break
 		}
 	}
+	file_gate_end(cs)
 	if pos > 0 {
 		leftover := cs.read_buf.len - pos
 		if leftover > 0 {
@@ -700,6 +735,12 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 		return 0
 	}
 	content_length := total - head_len
+	// A file region an earlier response still owes goes out, as bytes, ahead
+	// of anything appended below (as in drain_requests), which also keeps
+	// drain_off the start of this request's own output.
+	if cs.file_remaining > 0 && !kq_materialise_file(mut cs) {
+		return 2
+	}
 	if w.limits.max_body_bytes > 0 && content_length > w.limits.max_body_bytes {
 		cs.write_buf << response.status_413_response
 		return 2
@@ -722,7 +763,12 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 		&& unsafe { vmemcmp(&u8(cs.write_buf.data) + cs.write_off, cont.data, cont.len) } == 0 {
 		cs.drain_off = cs.write_off
 	}
+	file_gate(cs)
 	step := call_handler(w.handler, head, mut cs.write_buf, fd, w.state, mut event_loop)
+	file_gate_end(cs)
+	// The held reply's body, handed off with core.queue_file: it goes out
+	// after the reply, once the body has drained. A rejected head's is dropped.
+	kq_take_file(mut cs, step == .done)
 	if event_loop.last_watched >= 0 {
 		w.drop_watch(event_loop.last_watched, fd)
 	}
@@ -775,6 +821,13 @@ fn (mut w KqWorker) flush(fd int, mut cs KqConn) int {
 		}
 		return -1
 	}
+	if cs.file_remaining > 0 {
+		// What the handler appended is out: the file it queued follows.
+		sent := w.send_file(fd, mut cs)
+		if sent <= 0 {
+			return sent
+		}
+	}
 	cs.write_buf.clear()
 	cs.write_off = 0
 	if cs.write_deadline != 0 {
@@ -794,7 +847,7 @@ fn (mut w KqWorker) end_burst(fd int, mut cs KqConn) bool {
 	w.update_read_deadline(mut cs)
 	mut drained := true
 	// Held while a streamed body is still draining.
-	if cs.body_drain == 0 && cs.write_buf.len > cs.write_off {
+	if cs.body_drain == 0 && (cs.write_buf.len > cs.write_off || cs.file_remaining > 0) {
 		sent := w.flush(fd, mut cs)
 		if sent < 0 {
 			w.close_conn(fd, mut cs)
@@ -830,7 +883,7 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 		// Drain-then-respond gate: never emit a held head-response mid-body.
 		return
 	}
-	if cs.write_off < cs.write_buf.len {
+	if cs.write_off < cs.write_buf.len || cs.file_remaining > 0 {
 		sent := w.flush(fd, mut cs)
 		if sent < 0 {
 			w.close_conn(fd, mut cs)
@@ -838,6 +891,16 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 		}
 		if sent == 0 {
 			return // still waiting for room
+		}
+	}
+	if cs.held {
+		// The file that held the connection is out (file_first): serve what
+		// waited behind it, the 100 Continue it owes, as if the client had
+		// spoken. No event reports bytes already read.
+		cs.held = false
+		if !cs.close_after_flush {
+			w.serve(fd, mut cs, failed)
+			return
 		}
 	}
 	if cs.awaiting_fd >= 0 {
@@ -922,7 +985,7 @@ fn (mut w KqWorker) discard_while_closing(fd int, mut cs KqConn) {
 		if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
 			return
 		}
-		if n == 0 && cs.write_off < cs.write_buf.len {
+		if n == 0 && (cs.write_off < cs.write_buf.len || cs.file_remaining > 0) {
 			cs.eof = true
 			w.read_filter(fd, mut cs, false)
 			return
@@ -1114,8 +1177,14 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 		reactor:   unsafe { voidptr(w) }
 		register:  kqueue_async_register
 	}
+	// No file from a continuation: nothing takes the core.queue_file slot
+	// after one, so a region it queued would follow the next handler's
+	// response, another client's. The gate is closed around the call:
+	// queue_file refuses, and the continuation writes its body itself.
+	core.set_queue_file_allowed(false)
 	step := call_wake(watch.cont, mut cs.write_buf, ext_fd, ready_err, watch.udata, w.state, mut
 		event_loop)
+	core.set_queue_file_allowed(true)
 	armed := event_loop.last_watched
 	if step == .suspend && armed >= 0 {
 		w.park(mut cs, armed)
@@ -1169,7 +1238,9 @@ fn (mut w KqWorker) run_orphan(ext_fd int, ready_err bool) {
 		reason:   .orphaned
 	}
 	w.orphan = true
+	core.set_queue_file_allowed(false) // no file from a continuation (resume)
 	call_wake(watch.cont, mut w.scratch, ext_fd, ready_err, watch.udata, w.state, mut event_loop)
+	core.set_queue_file_allowed(true)
 	w.orphan = false
 	if w.orphan_fd >= 0 {
 		C.close(w.orphan_fd)
@@ -1202,7 +1273,7 @@ fn (mut w KqWorker) sweep_timeouts() {
 			at_boundary := if cs.body_drain > 0 {
 				cs.write_off == cs.drain_off
 			} else {
-				cs.write_off == cs.write_buf.len
+				cs.write_off == cs.write_buf.len && cs.file_remaining == 0
 			}
 			if (cs.read_buf.len > 0 || cs.body_drain > 0) && at_boundary {
 				response.send_status_408_response(fd)

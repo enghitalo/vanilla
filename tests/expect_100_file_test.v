@@ -1,18 +1,20 @@
-// vtest build: linux
+// vtest build: !windows
 // An interim 100 Continue must not land inside a core.queue_file body still
 // owed to an earlier response (vanilla#275 gap 1). The plain epoll worker
 // sends the pending region first, with sendfile(2), and holds the 100 until
 // the region is out (send_file_first), as it already did over TLS
-// (tests/tls_async_test.v). Two shapes:
+// (tests/tls_async_test.v); the kqueue worker does the same (file_first).
+// The checks are backend-agnostic (check_*(backend), invoked per backend).
+// Two shapes:
 //   * one write carries GET /file and the head of a POST with
 //     `Expect: 100-continue` whose body is not sent: the worker answers the
 //     GET, stops at the incomplete POST, and owes it a 100;
 //   * the GET's 512 KiB region goes through a 4 KiB SO_SNDBUF, so it is
-//     still mid-send (parked on EPOLLOUT) when the POST head arrives on a
-//     later edge.
+//     still mid-send (waiting for the socket) when the POST head arrives
+//     in a later write.
 // Either way the client must read the GET response whole (head, then the
 // file), then the 100, then, once it sends the body, the POST's answer.
-// queue_file is inert under tcc: run with gcc, as CI does.
+// queue_file is inert under tcc: run with gcc or clang, as CI does.
 import os
 import server
 import core
@@ -99,7 +101,7 @@ fn ec_check(what string, c vtest.ConnResult, want []u8, accepted &core.Counter) 
 }
 
 // One write: GET /file, then the POST head.
-fn test_epoll_expect_100_behind_file_region_same_write() ! {
+fn check_expect_100_behind_file_region_same_write(backend server.IOBackend) ! {
 	mut f := ec_file('burst', ec_small_len)!
 	defer {
 		f.close()
@@ -111,7 +113,7 @@ fn test_epoll_expect_100_behind_file_region_same_write() ! {
 	want := ec_want(ec_small_head, ec_small_len)
 	interim_end := want.len - ec_post_resp.len
 	out := vtest.drive(server.ServerConfig{
-		io_multiplexing: .epoll
+		io_multiplexing: backend
 		handler:         ec_handler(f.fd, ec_small_len, ec_small_head, false, accepted)
 		workers:         1
 	}, [
@@ -136,9 +138,9 @@ fn test_epoll_expect_100_behind_file_region_same_write() ! {
 	assert out.active_after == 0
 }
 
-// The GET's 512 KiB region is still mid-send (parked on EPOLLOUT) when the
-// POST head arrives on a later edge.
-fn test_epoll_expect_100_while_file_region_parked() ! {
+// The GET's 512 KiB region is still mid-send (waiting for the socket) when
+// the POST head arrives in a later write.
+fn check_expect_100_while_file_region_parked(backend server.IOBackend) ! {
 	mut f := ec_file('parked', ec_big_len)!
 	defer {
 		f.close()
@@ -147,7 +149,7 @@ fn test_epoll_expect_100_while_file_region_parked() ! {
 	want := ec_want(ec_big_head, ec_big_len)
 	interim_end := want.len - ec_post_resp.len
 	out := vtest.drive(server.ServerConfig{
-		io_multiplexing: .epoll
+		io_multiplexing: backend
 		handler:         ec_handler(f.fd, ec_big_len, ec_big_head, true, accepted)
 		workers:         1
 	}, [
@@ -174,4 +176,28 @@ fn test_epoll_expect_100_while_file_region_parked() ! {
 	])!
 	ec_check('Expect head while the region is parked', out.conns[0], want, accepted)!
 	assert out.active_after == 0
+}
+
+fn test_epoll_expect_100_behind_file_region_same_write() ! {
+	$if linux {
+		check_expect_100_behind_file_region_same_write(.epoll)!
+	}
+}
+
+fn test_epoll_expect_100_while_file_region_parked() ! {
+	$if linux {
+		check_expect_100_while_file_region_parked(.epoll)!
+	}
+}
+
+fn test_kqueue_expect_100_behind_file_region_same_write() ! {
+	$if macos {
+		check_expect_100_behind_file_region_same_write(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_expect_100_while_file_region_parked() ! {
+	$if macos {
+		check_expect_100_while_file_region_parked(unsafe { server.IOBackend(0) })!
+	}
 }

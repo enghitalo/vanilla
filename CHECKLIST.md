@@ -71,10 +71,15 @@ concatenates, interpolates or allocates per request. The
   `write_off` in `server/async_darwin.c.v`) and resumes them on a one-shot
   `EVFILT_WRITE`, as epoll (`park_write` / `flush_batch`) and poll do. They
   are bounded by `write_timeout_ms` and `core.max_pending_write_bytes`, and a
-  `.close` sends all of them before the connection goes.
+  `.close` sends all of them before the connection goes. A file body handed
+  off with `core.queue_file` follows them with macOS's `sendfile(2)`
+  (`server/sendfile_darwin.c.v`), resumed on the same `EVFILT_WRITE` and
+  under the same deadline, so it never enters `write_buf`.
 - **Testing:** the `test_kqueue_*` functions of
   `tests/backend_behaviors_test.v` (`check_large_upload_drain`,
-  `check_idle_after_parked_write`) and `tests/watch_park_test.v`, run by
+  `check_idle_after_parked_write`) and `tests/watch_park_test.v`;
+  `tests/queue_file_test.v` and `tests/expect_100_file_test.v` for file
+  bodies (built with clang: the hand-off is inert under tcc). All run by
   `build_test_examples_on_darwin.yml`.
 
 ---

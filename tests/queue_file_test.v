@@ -1,0 +1,872 @@
+// vtest build: !windows
+// core.queue_file end to end on the workers that send a queued file region
+// with sendfile(2): epoll (Linux) and kqueue (macOS). The slot's hygiene
+// (which steps keep a region, which calls may queue one) is in
+// tests/backend_behaviors_test.v, and the interim 100 Continue behind a
+// region in tests/expect_100_file_test.v. Here, what happens to the bytes:
+//   * a 24 MiB file goes out and the connection lives on: its body never
+//     enters the write buffer, whose pending cap (core.max_pending_write_bytes,
+//     8 MiB) would close the connection after it;
+//   * a region that starts and ends off any page or chunk boundary (a Range),
+//     through a socket that takes it a few KiB at a time: every send that
+//     stops midway resumes where it stopped;
+//   * a request pipelined behind a region, in the same write, on a later one
+//     while the region is still going out, and behind another region: the
+//     answers arrive whole and in order;
+//   * .close after a region, and a client that half-closes while one is
+//     going out: all of it arrives, then an orderly close;
+//   * a client that stops reading mid-file is closed by write_timeout_ms, one
+//     that leaves mid-file frees its max_connections slot, and a read timeout
+//     never puts a 408 inside a body still going out.
+//
+// The checks are backend-agnostic (check_*(backend), invoked per backend).
+// queue_file is inert under tcc (core/sendfile_slot.h): the handler then
+// writes the bytes itself and nothing here would be tested, so every test
+// skips there. Run with a real compiler, as CI does:
+//
+//   v -cc clang test tests/queue_file_test.v   # macOS
+//   v -cc gcc test tests/queue_file_test.v     # Linux
+import os
+import time
+import server
+import core
+import http1_1.response
+import socket
+import strconv
+import sync.stdatomic
+import testkit
+import transport
+import vtest
+
+#include <sys/socket.h>
+#include "@VMODROOT/core/libc_shim.h"
+
+fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
+fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
+fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
+
+// The file behind every route: three times the write buffer's pending cap.
+const qf_file_len = 24 * 1024 * 1024
+// GET /mid: a region off every boundary (page, sendfile chunk), longer than
+// one sendfile chunk (1 MiB).
+const qf_mid_off = 3 * 1024 * 1024 + 12345
+const qf_mid_len = 2 * 1024 * 1024 + 77
+// GET /tail: the file's last bytes, small enough for any socket buffer.
+const qf_tail_len = 64
+// How much of GET /whole a client reads before it stops reading or leaves.
+const qf_read_first = 256 * 1024
+
+const qf_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'.bytes()
+const qf_head = 'HTTP/1.1 200 OK\r\nContent-Length: '.bytes()
+const qf_keep = '\r\nConnection: keep-alive\r\n\r\n'.bytes()
+const qf_close = '\r\nConnection: close\r\n\r\n'.bytes()
+const qf_get_ok = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const qf_get_whole = 'GET /whole HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const qf_get_mid = 'GET /mid HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const qf_get_tail = 'GET /tail HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const qf_get_close = 'GET /close HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+// The start of a request that never completes.
+const qf_partial = 'GET / HTTP/1.1\r\nHo'.bytes()
+
+// QfFile is the fixture file, opened once for the whole binary, and its
+// bytes, to compare against.
+struct QfFile {
+	fd   int
+	data []u8
+}
+
+// Made once: 24 MiB written and kept in memory per check would be most of
+// this file's run time.
+const qf_fx = qf_make_file()
+
+// qf_make_file writes the fixture: qf_file_len bytes that depend on their
+// position, so a region sent from a wrong offset, or twice, shows. The file
+// is unlinked right away: the fd keeps it alive, and nothing is left behind.
+@[direct_array_access]
+fn qf_make_file() &QfFile {
+	mut data := []u8{len: qf_file_len}
+	for i in 0 .. qf_file_len {
+		data[i] = u8(i * 7 + (i >> 9) * 13 + (i >> 17))
+	}
+	path := os.join_path(os.temp_dir(), 'vanilla_queue_file_${os.getpid()}.bin')
+	os.write_file_array(path, data) or { panic(err) }
+	fd := C.open(&char(path.str), C.O_RDONLY)
+	os.rm(path) or {}
+	if fd < 0 {
+		panic('queue_file_test: cannot open ${path}')
+	}
+	return &QfFile{
+		fd:   fd
+		data: data
+	}
+}
+
+fn qf_wi(mut out []u8, n i64) {
+	mut scratch := [24]u8{}
+	mut view := unsafe { (&scratch[0]).vbytes(scratch.len) }
+	written := strconv.write_dec(n, mut view)
+	if written > 0 {
+		unsafe { out.push_many(&scratch[0], written) }
+	}
+}
+
+// qf_route is the region a request's target names: its offset and length in
+// the fixture, and whether its response closes. ok is false for any other
+// target.
+@[direct_array_access]
+fn qf_route(req []u8) (i64, i64, bool, bool) {
+	// 'GET /x': the target's second byte tells the routes apart.
+	if req.len < 6 || req[4] != `/` {
+		return 0, 0, false, false
+	}
+	return match req[5] {
+		`w` { 0, i64(qf_file_len), false, true }
+		`m` { i64(qf_mid_off), i64(qf_mid_len), false, true }
+		`t` { i64(qf_file_len - qf_tail_len), i64(qf_tail_len), false, true }
+		`c` { i64(qf_mid_off), i64(qf_mid_len), true, true }
+		else { 0, 0, false, false }
+	}
+}
+
+// qf_handler answers /whole, /mid, /tail and /close with a head and their
+// region handed off with core.queue_file (counted in `accepted`; where the
+// hand-off is refused the handler reads the bytes into `res`), and anything
+// else with qf_ok. small_sndbuf pins the client socket's send buffer to
+// 4 KiB first, so a region goes out a few KiB at a time.
+fn qf_handler(small_sndbuf bool, accepted &core.Counter) core.Handler {
+	file_fd := qf_fx.fd
+	return fn [file_fd, small_sndbuf, accepted] (req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+		off, length, closes, ok := qf_route(req)
+		if !ok {
+			res << qf_ok
+			return .done
+		}
+		if small_sndbuf {
+			sz := i32(4096)
+			C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &sz, u32(sizeof(i32)))
+		}
+		res << qf_head
+		qf_wi(mut res, length)
+		res << if closes { qf_close } else { qf_keep }
+		if core.queue_file(file_fd, off, length) {
+			stdatomic.add_i64(&accepted.n, 1)
+		} else {
+			core.append_file_region(mut res, file_fd, off, length)
+		}
+		return if closes { core.Step.close } else { core.Step.done }
+	}
+}
+
+// qf_want is the response qf_handler gives `req`, byte for byte.
+fn qf_want(req []u8) []u8 {
+	off, length, closes, ok := qf_route(req)
+	if !ok {
+		return qf_ok.clone()
+	}
+	mut want := []u8{cap: 128 + int(length)}
+	want << qf_head
+	qf_wi(mut want, length)
+	want << if closes { qf_close } else { qf_keep }
+	unsafe { want.push_many(&u8(qf_fx.data.data) + int(off), int(length)) }
+	return want
+}
+
+// qf_same returns an error unless got is exactly want, naming the first byte
+// that differs (the arrays are too large to print).
+@[direct_array_access]
+fn qf_same(what string, got []u8, want []u8) ! {
+	if got == want {
+		return
+	}
+	n := if got.len < want.len { got.len } else { want.len }
+	mut at := n
+	for i in 0 .. n {
+		if got[i] != want[i] {
+			at = i
+			break
+		}
+	}
+	return error('${what}: got ${got.len} bytes, want ${want.len}; they differ from byte ${at}')
+}
+
+// qf_handoffs returns an error unless the worker accepted exactly `want`
+// hand-offs: otherwise the handler wrote the bytes itself and the check
+// around it tested nothing.
+fn qf_handoffs(backend server.IOBackend, accepted &core.Counter, want i64) ! {
+	got := stdatomic.load_i64(&accepted.n)
+	if got != want {
+		return error('${backend}: ${got} core.queue_file hand-offs accepted, want ${want}')
+	}
+}
+
+// qf_len_reached is a round's `until`: n bytes have arrived.
+fn qf_len_reached(n int) fn (acc []u8) bool {
+	return fn [n] (acc []u8) bool {
+		return acc.len >= n
+	}
+}
+
+// check_large_file_keeps_connection: GET /whole, then GET / on the same
+// connection. The 24 MiB body is three times the write buffer's pending cap:
+// copied through the buffer it would end the connection after the first
+// response (the worker's rule for a peer that does not read), so the second
+// answer proves the body went out as a file. Byte-exact, which also covers
+// every resume of a send that the socket stopped midway.
+fn check_large_file_keeps_connection(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	mut want := qf_want(qf_get_whole)
+	want << qf_ok
+	out := vtest.drive(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(false, accepted)
+		workers:         1
+	}, [
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  qf_get_whole
+					until: qf_len_reached(want.len - qf_ok.len)
+				},
+				vtest.Round{
+					send:  qf_get_ok
+					until: qf_len_reached(want.len)
+				},
+			]
+		},
+	])!
+	c := out.conns[0]
+	if c.connect_err != '' {
+		return error(c.connect_err)
+	}
+	if c.unmet {
+		return error('${backend}: the connection ended after ${c.raw.len} of ${want.len} bytes')
+	}
+	qf_same('${backend}: GET /whole, then GET /', c.raw, want)!
+	qf_handoffs(backend, accepted, 1)!
+	assert out.active_after == 0
+	assert out.inflight_after == 0
+}
+
+// check_region_through_small_socket: GET /mid through a 4 KiB send buffer,
+// then GET / once it is all there. The region starts and ends off every
+// boundary and is longer than one sendfile chunk, and the socket takes it a
+// few KiB at a time: each send that stops midway must resume at the byte
+// where it stopped.
+fn check_region_through_small_socket(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	mut want := qf_want(qf_get_mid)
+	want << qf_ok
+	out := vtest.drive(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(true, accepted)
+		workers:         1
+	}, [
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  qf_get_mid
+					until: qf_len_reached(want.len - qf_ok.len)
+				},
+				vtest.Round{
+					send:  qf_get_ok
+					until: qf_len_reached(want.len)
+				},
+			]
+		},
+	])!
+	c := out.conns[0]
+	if c.connect_err != '' {
+		return error(c.connect_err)
+	}
+	if c.unmet {
+		return error('${backend}: the connection ended after ${c.raw.len} of ${want.len} bytes')
+	}
+	qf_same('${backend}: GET /mid through a 4 KiB send buffer', c.raw, want)!
+	qf_handoffs(backend, accepted, 1)!
+	assert out.active_after == 0
+}
+
+// check_pipelined_behind_region: the answers to requests pipelined around a
+// region arrive whole and in order, on one connection per shape:
+//   1. GET /tail and GET / in one write: the region is still to be sent when
+//      the second request is answered;
+//   2. GET /mid through a 4 KiB send buffer, and GET / once its head has
+//      arrived: the region is mid-send, waiting for the socket, when the
+//      second request comes;
+//   3. GET /tail, GET /mid and GET / in one write: a region behind a region.
+fn check_pipelined_behind_region(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(true, accepted)
+		workers:         1
+	})!
+	defer {
+		h.stop()
+	}
+	mut want_same := qf_want(qf_get_tail)
+	want_same << qf_ok
+	mut burst := qf_get_tail.clone()
+	burst << qf_get_ok
+	same := h.fire([
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  burst
+					until: qf_len_reached(want_same.len)
+				},
+			]
+		},
+	])!
+	s := same.conns[0]
+	if s.connect_err != '' {
+		return error(s.connect_err)
+	}
+	qf_same('${backend}: GET /tail and GET / in one write', s.raw, want_same)!
+	qf_handoffs(backend, accepted, 1)!
+
+	mut want_later := qf_want(qf_get_mid)
+	want_later << qf_ok
+	later := h.fire([
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  qf_get_mid
+					until: vtest.headers_seen
+				},
+				vtest.Round{
+					send:  qf_get_ok
+					until: qf_len_reached(want_later.len)
+				},
+			]
+		},
+	])!
+	l := later.conns[0]
+	if l.connect_err != '' {
+		return error(l.connect_err)
+	}
+	if l.unmet {
+		return error('${backend}: GET / behind a region mid-send: the connection ended after ${l.raw.len} of ${want_later.len} bytes')
+	}
+	qf_same('${backend}: GET / behind a region mid-send', l.raw, want_later)!
+	qf_handoffs(backend, accepted, 2)!
+
+	mut want_two := qf_want(qf_get_tail)
+	want_two << qf_want(qf_get_mid)
+	want_two << qf_ok
+	mut three := qf_get_tail.clone()
+	three << qf_get_mid
+	three << qf_get_ok
+	two := h.fire([
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  three
+					until: qf_len_reached(want_two.len)
+				},
+			]
+		},
+	])!
+	t := two.conns[0]
+	if t.connect_err != '' {
+		return error(t.connect_err)
+	}
+	if t.unmet {
+		return error('${backend}: a region behind a region: the connection ended after ${t.raw.len} of ${want_two.len} bytes')
+	}
+	qf_same('${backend}: GET /tail, GET /mid and GET / in one write', t.raw, want_two)!
+	qf_handoffs(backend, accepted, 4)!
+}
+
+// check_close_after_region: a .close step whose body is a region that the
+// socket takes a few KiB at a time. All of it arrives, then an orderly close,
+// not a reset. Two shapes: the client just reads, and the client half-closes
+// once the head has arrived (the worker reads its EOF while the region is
+// still going out, and must finish it).
+fn check_close_after_region(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	want := qf_want(qf_get_close)
+	out := vtest.drive(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(true, accepted)
+		workers:         1
+	}, [
+		vtest.Script{
+			rounds:   [
+				vtest.Round{
+					send:  qf_get_close
+					until: qf_len_reached(want.len)
+				},
+			]
+			then_eof: true
+		},
+		vtest.Script{
+			rounds:   [
+				vtest.Round{
+					send:  qf_get_close
+					until: vtest.headers_seen
+				},
+				vtest.Round{
+					until: qf_len_reached(want.len)
+				},
+			]
+			shut_wr:  true
+			then_eof: true
+		},
+	])!
+	for i, c in out.conns {
+		what := if i == 0 {
+			'a .close after a region'
+		} else {
+			'a .close after a region, the client half-closed'
+		}
+		if c.connect_err != '' {
+			return error(c.connect_err)
+		}
+		qf_same('${backend}: ${what}', c.raw, want)!
+		if !c.eof || c.reset {
+			return error('${backend}: ${what}: eof=${c.eof} reset=${c.reset}, want an orderly close')
+		}
+	}
+	qf_handoffs(backend, accepted, 2)!
+	assert out.active_after == 0
+}
+
+// check_half_close_mid_region: the client sends GET /mid, reads the head,
+// then half-closes. The worker reads that EOF with nothing left in its write
+// buffer and the region still going out: the response is still owed (RFC
+// 9112 §9.6). All of it arrives, then the close.
+fn check_half_close_mid_region(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	want := qf_want(qf_get_mid)
+	out := vtest.drive(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(true, accepted)
+		workers:         1
+	}, [
+		vtest.Script{
+			rounds:   [
+				vtest.Round{
+					send:  qf_get_mid
+					until: vtest.headers_seen
+				},
+				vtest.Round{
+					until: qf_len_reached(want.len)
+				},
+			]
+			shut_wr:  true
+			then_eof: true
+		},
+	])!
+	c := out.conns[0]
+	if c.connect_err != '' {
+		return error(c.connect_err)
+	}
+	qf_same('${backend}: half-close while a region goes out', c.raw, want)!
+	if !c.eof {
+		return error('${backend}: half-close while a region goes out: the server must close after the response')
+	}
+	qf_handoffs(backend, accepted, 1)!
+	assert out.active_after == 0
+}
+
+// qf_dial_whole opens a blocking connection, sends GET /whole followed by
+// `extra`, and reads exactly qf_read_first bytes of the answer. Returns the fd.
+fn qf_dial_whole(port int, extra []u8) !int {
+	fd := transport.dial_tcp('127.0.0.1', port)!
+	// The connect may still be in flight, and macOS refuses a send until it
+	// completes (ENOTCONN).
+	if !testkit.fd_wait_writable(fd, 5000) {
+		transport.close_fd(fd)
+		return error('connect to ${port} did not complete')
+	}
+	socket.set_blocking(fd, true)
+	socket.set_nosigpipe(fd)
+	mut req := qf_get_whole.clone()
+	req << extra
+	if C.vanilla_send(fd, req.data, u64(req.len), 0) != req.len {
+		transport.close_fd(fd)
+		return error('could not send GET /whole')
+	}
+	mut buf := []u8{len: 64 * 1024}
+	mut got := 0
+	for got < qf_read_first {
+		left := qf_read_first - got
+		n := C.vanilla_recv(fd, buf.data, u64(if left < buf.len { left } else { buf.len }),
+			0)
+		if n <= 0 {
+			transport.close_fd(fd)
+			return error('the server ended GET /whole after ${got} bytes')
+		}
+		got += n
+	}
+	return fd
+}
+
+// qf_read_rest reads fd to its end and returns everything it received.
+fn qf_read_rest(fd int) []u8 {
+	mut acc := []u8{cap: 1024 * 1024}
+	mut buf := []u8{len: 64 * 1024}
+	for {
+		n := C.vanilla_recv(fd, buf.data, u64(buf.len), 0)
+		if n <= 0 {
+			break
+		}
+		unsafe { acc.push_many(buf.data, n) }
+	}
+	return acc
+}
+
+// qf_served_within reports whether a new connection gets two qf_ok within
+// `ms`. The servers below take one connection at a time
+// (Limits.max_connections: 1) and close any other unanswered, so it turns
+// true exactly when the worker has released the connection before it.
+fn qf_served_within(mut h vtest.Harness, ms int) !bool {
+	two := vtest.Script{
+		rounds: [
+			vtest.Round{
+				send: qf_get_ok
+			},
+			vtest.Round{
+				send: qf_get_ok
+			},
+		]
+	}
+	sw := time.new_stopwatch()
+	for sw.elapsed().milliseconds() < ms {
+		out := h.fire([two])!
+		c := out.conns[0]
+		if c.connect_err == '' && !c.unmet && c.frames.len == 2 {
+			return true
+		}
+		time.sleep(10 * time.millisecond)
+	}
+	return false
+}
+
+// check_write_timeout_mid_region: a client asks for /whole, reads 256 KiB and
+// stops reading. The send stops when the socket is full, and write_timeout_ms
+// (300 ms) must then close the connection: that frees the server's only slot
+// (max_connections: 1), which a second client gets within the bound. The
+// stalled client then reads what was already on its way: less than the file.
+fn check_write_timeout_mid_region(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(false, accepted)
+		workers:         1
+		limits:          server.Limits{
+			max_connections:  1
+			write_timeout_ms: 300
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	fd := qf_dial_whole(h.port(), []u8{})!
+	defer {
+		transport.close_fd(fd)
+	}
+	if !qf_served_within(mut h, 15000)! {
+		return error('${backend}: write_timeout_ms did not close a connection whose file stopped going out')
+	}
+	rest := qf_read_rest(fd)
+	whole := qf_want(qf_get_whole).len
+	if qf_read_first + rest.len >= whole {
+		return error('${backend}: the stalled client still received the whole ${whole} bytes')
+	}
+	qf_handoffs(backend, accepted, 1)!
+}
+
+// check_client_leaves_mid_region: a client asks for /whole, reads 256 KiB and
+// closes. No timeout is set: the worker must notice on its own, from the
+// send that fails or the EOF it reads, and release the connection. That
+// frees the server's only slot, which a second client gets within the bound.
+// Three times, each on a server of its own: the second client keeps the slot
+// it was given.
+fn check_client_leaves_mid_region(backend server.IOBackend) ! {
+	for round in 0 .. 3 {
+		qf_leave_mid_region(backend, round)!
+	}
+}
+
+fn qf_leave_mid_region(backend server.IOBackend, round int) ! {
+	accepted := &core.Counter{}
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(false, accepted)
+		workers:         1
+		limits:          server.Limits{
+			max_connections: 1
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	fd := qf_dial_whole(h.port(), []u8{})!
+	transport.close_fd(fd)
+	if !qf_served_within(mut h, 15000)! {
+		return error('${backend}: a client that left mid-file kept its slot (round ${round})')
+	}
+	qf_handoffs(backend, accepted, 1)!
+}
+
+// check_read_timeout_behind_region: GET /whole and the start of a request
+// that never completes, from a client that reads 256 KiB and stops. The
+// partial request's read deadline (300 ms) passes while the file is still
+// going out. The worker closes the connection, and must not write its 408
+// first: it would land inside the body. The slot is freed, and what the
+// client then reads is a prefix of the response, with nothing after it.
+fn check_read_timeout_behind_region(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(false, accepted)
+		workers:         1
+		limits:          server.Limits{
+			max_connections: 1
+			read_timeout_ms: 300
+			idle_timeout_ms: -1
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	fd := qf_dial_whole(h.port(), qf_partial)!
+	defer {
+		transport.close_fd(fd)
+	}
+	if !qf_served_within(mut h, 15000)! {
+		return error('${backend}: read_timeout_ms did not close a connection with a partial request behind a file')
+	}
+	rest := qf_read_rest(fd)
+	want := qf_want(qf_get_whole)
+	got := qf_read_first + rest.len
+	if got >= want.len {
+		return error('${backend}: the stalled client still received the whole ${want.len} bytes')
+	}
+	// The first qf_read_first bytes were read and dropped by qf_dial_whole:
+	// compare what followed them.
+	tail_want := unsafe { (&want[qf_read_first]).vbytes(rest.len) }
+	qf_same('${backend}: the bytes before the close', rest, tail_want)!
+}
+
+// --- kqueue (macOS) ----------------------------------------------------------
+
+// check_oversized_request_behind_region: GET /mid through a 4 KiB send
+// buffer and, once its head has arrived, the start of a request that
+// outgrows Limits.max_request_bytes without ever completing. The 413 that
+// ends the connection follows the region's last byte: appended while the
+// region is still pending, it would go out ahead of the file's bytes, inside
+// that body.
+fn check_oversized_request_behind_region(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	mut want := qf_want(qf_get_mid)
+	want << response.status_413_response
+	mut big := 'GET / HTTP/1.1\r\nX-Pad: '.bytes()
+	big << []u8{len: 96 * 1024, init: `a`}
+	out := vtest.drive(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(true, accepted)
+		workers:         1
+		limits:          server.Limits{
+			max_request_bytes: 32 * 1024
+		}
+	}, [
+		vtest.Script{
+			rounds:   [
+				vtest.Round{
+					send:  qf_get_mid
+					until: vtest.headers_seen
+				},
+				vtest.Round{
+					send:  big
+					until: qf_len_reached(want.len)
+				},
+			]
+			then_eof: true
+		},
+	])!
+	c := out.conns[0]
+	if c.connect_err != '' {
+		return error(c.connect_err)
+	}
+	qf_same('${backend}: a 413 behind a region mid-send', c.raw, want)!
+	if !c.eof || c.reset {
+		return error('${backend}: a 413 behind a region: eof=${c.eof} reset=${c.reset}, want an orderly close')
+	}
+	qf_handoffs(backend, accepted, 1)!
+	assert out.active_after == 0
+}
+
+fn qf_skip() bool {
+	$if tinyc {
+		eprintln('[test] core.queue_file is inert under tcc; skipping (run with -cc clang or -cc gcc)')
+		return true
+	}
+	return false
+}
+
+fn test_kqueue_large_file_keeps_connection() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_large_file_keeps_connection(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_region_through_small_socket() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_region_through_small_socket(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_pipelined_behind_region() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_pipelined_behind_region(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_close_after_region() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_close_after_region(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_half_close_mid_region() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_half_close_mid_region(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_write_timeout_mid_region() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_write_timeout_mid_region(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_client_leaves_mid_region() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_client_leaves_mid_region(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_read_timeout_behind_region() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_read_timeout_behind_region(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_oversized_request_behind_region() ! {
+	$if macos {
+		if qf_skip() {
+			return
+		}
+		check_oversized_request_behind_region(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_large_file_keeps_connection() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_large_file_keeps_connection(.epoll)!
+	}
+}
+
+fn test_epoll_region_through_small_socket() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_region_through_small_socket(.epoll)!
+	}
+}
+
+fn test_epoll_pipelined_behind_region() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_pipelined_behind_region(.epoll)!
+	}
+}
+
+fn test_epoll_close_after_region() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_close_after_region(.epoll)!
+	}
+}
+
+fn test_epoll_half_close_mid_region() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_half_close_mid_region(.epoll)!
+	}
+}
+
+fn test_epoll_write_timeout_mid_region() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_write_timeout_mid_region(.epoll)!
+	}
+}
+
+fn test_epoll_client_leaves_mid_region() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_client_leaves_mid_region(.epoll)!
+	}
+}
+
+fn test_epoll_read_timeout_behind_region() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_read_timeout_behind_region(.epoll)!
+	}
+}
+
+fn test_epoll_oversized_request_behind_region() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_oversized_request_behind_region(.epoll)!
+	}
+}

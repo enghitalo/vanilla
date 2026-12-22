@@ -28,6 +28,7 @@ import core
 import http1_1.request_parser
 import http1_1.response
 import socket
+import testkit
 import transport
 import vtest
 
@@ -1318,7 +1319,16 @@ fn bb_huge_handler(file_fd int, length i64, accepted &core.Counter) core.Handler
 // connection first.
 fn bb_reset_mid_body(port int) ! {
 	fd := transport.dial_tcp('127.0.0.1', port)!
+	// The connect may still be in flight, and macOS refuses a send until it
+	// completes (ENOTCONN). testkit's poll is POSIX only, as this check is.
+	$if !windows {
+		if !testkit.fd_wait_writable(fd, 5000) {
+			transport.close_fd(fd)
+			return error('connect to ${port} did not complete')
+		}
+	}
 	socket.set_blocking(fd, true)
+	socket.set_nosigpipe(fd) // no-op outside darwin, which has no MSG_NOSIGNAL
 	if C.vanilla_send(fd, bb_huge_req.data, u64(bb_huge_req.len), 0) != bb_huge_req.len {
 		transport.close_fd(fd)
 		return error('could not send GET /huge')
@@ -2070,5 +2080,46 @@ fn test_kqueue_half_close_after_request() ! {
 fn test_kqueue_expect_100_continue() ! {
 	$if macos {
 		check_expect_100_continue(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// The kqueue worker consumes core.queue_file too (sendfile(2),
+// server/sendfile_darwin.c.v). Its takeover check comes with takeover.
+fn test_kqueue_queue_file_cleared_after_close() ! {
+	$if macos {
+		check_queue_file_cleared_after_close(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_queue_file_streamed_head() ! {
+	$if macos {
+		check_queue_file_streamed_head(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_queue_file_before_streamed_head() ! {
+	$if macos {
+		check_queue_file_before_streamed_head(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_queue_file_refused_in_continuation() ! {
+	$if macos {
+		check_queue_file_refused_in_continuation(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// Under tcc queue_file is refused and nothing on the worker side is
+// exercised (see test_epoll_queue_file_short_read): only real compilers run
+// these two.
+fn test_kqueue_queue_file_short_read() ! {
+	$if macos && !tinyc {
+		check_queue_file_short_read(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_queue_file_peer_reset() ! {
+	$if macos && !tinyc {
+		check_queue_file_peer_reset(unsafe { server.IOBackend(0) })!
 	}
 }

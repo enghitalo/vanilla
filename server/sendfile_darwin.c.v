@@ -1,0 +1,183 @@
+// core.queue_file on the macOS (kqueue) worker: a handler appends its headers
+// and hands the body off as a region of a file, and the worker sends it with
+// sendfile(2) once the headers are out, instead of copying it through the
+// write buffer. The counterpart of the file path in
+// backend_epoll/conn_state_linux.c.v, with the same rules:
+//   • the region is taken after every core.Handler call, whatever its step
+//     (the slot is the thread's, not the connection's): kept on .done and
+//     .close, dropped on .suspend and for a streamed head the worker rejects;
+//   • nothing is appended while a region is pending. What must follow it (the
+//     next pipelined response, an error response) has it read into the write
+//     buffer first (kq_materialise_file); an interim 100 Continue waits for
+//     the file instead, which then keeps sendfile(2) (file_first);
+//   • a watch continuation cannot queue a file: nothing takes the slot after
+//     one, so the gate is closed around it (core.set_queue_file_allowed).
+//     Every call that is not a core.Handler call needs the same.
+//
+// macOS's sendfile(2) is not Linux's:
+//   int sendfile(int fd, int s, off_t offset, off_t *len, struct sf_hdtr *hdtr, int flags)
+//   • the file comes first, then the socket, and the offset is passed by
+//     value: the worker advances its own;
+//   • it returns 0 or -1, and reports what it sent through *len, also when it
+//     fails: a socket that fills midway gives -1 and EAGAIN with the part
+//     that went out in *len;
+//   • it raises no SIGPIPE (and the socket has SO_NOSIGPIPE);
+//   • it copies the file's pages into the socket's buffers in the kernel: no
+//     copy to userspace and back, but not zero-copy as on Linux.
+// The headers go out with send(2) first, not through hdtr: the kernel writes
+// hdtr's headers with a writev whose short count it does not check, so on a
+// non-blocking socket the file could follow half a header block.
+
+module server
+
+import kqueue
+import core
+
+#include <sys/types.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include "@VMODROOT/core/libc_shim.h"
+
+fn C.vanilla_sendfile_darwin(file_fd int, sock_fd int, offset i64, len &i64, hdtr voidptr, flags int) int
+
+// The most one sendfile(2) call is asked to send (the epoll worker's
+// sm_sendfile_chunk): it bounds the time a worker spends inside one call.
+const kq_sendfile_chunk = 1024 * 1024
+
+// kq_may_sendfile reports whether sendfile(2) may write to this connection's
+// socket. It writes the file's bytes as they are, so a connection whose bytes
+// must not reach the socket unchanged (TLS) answers false, and its handlers'
+// core.queue_file is then refused (file_gate): they write the body
+// themselves. The one place that decides it.
+@[inline]
+fn kq_may_sendfile(_ &KqConn) bool {
+	return true
+}
+
+// file_gate closes the core.queue_file hand-off for the handler calls of a
+// connection that sendfile(2) must not write to, and file_gate_end opens it
+// again after them (the gate is the thread's, and open by default). Nothing
+// on a connection that may sendfile.
+@[inline]
+fn file_gate(cs &KqConn) {
+	if !kq_may_sendfile(cs) {
+		core.set_queue_file_allowed(false)
+	}
+}
+
+@[inline]
+fn file_gate_end(cs &KqConn) {
+	if !kq_may_sendfile(cs) {
+		core.set_queue_file_allowed(true)
+	}
+}
+
+// kq_take_file empties the thread's core.queue_file slot after a handler
+// call and, with `keep`, makes the region the connection's: flush sends it
+// after the bytes the handler appended. Always called, whatever the step: a
+// region left in the slot would be taken after the next handler call on this
+// worker, and sent to that client.
+@[inline]
+fn kq_take_file(mut cs KqConn, keep bool) {
+	if qf := core.take_queued_file() {
+		if keep && qf.len > 0 {
+			cs.file_fd = qf.file_fd
+			cs.file_off = qf.off
+			cs.file_remaining = qf.len
+		}
+	}
+}
+
+// kq_materialise_file reads the connection's pending file region into
+// write_buf (core.append_file_region) and clears it, for when its bytes must
+// go out ahead of something about to be appended. Returns false on a short
+// read (the file shrank after queue_file, or the read failed): the
+// Content-Length already in write_buf then promises bytes that do not exist,
+// and anything appended next would be read as the rest of that body, so the
+// caller sends what is there and closes.
+@[inline]
+fn kq_materialise_file(mut cs KqConn) bool {
+	want := cs.file_remaining
+	got := core.append_file_region(mut cs.write_buf, cs.file_fd, cs.file_off, want)
+	cs.file_fd = -1
+	cs.file_remaining = 0
+	cs.held = false
+	return got == want
+}
+
+// send_file sends the connection's pending file region with sendfile(2),
+// once write_buf is out (flush calls it). Returns:
+//   1  the whole region is out
+//   0  the socket is full: a one-shot EVFILT_WRITE resumes it (on_writable),
+//      under the write deadline, armed once
+//  -1  a hard error, or the file ends before the region does (the
+//      Content-Length sent can no longer be met): the caller must close
+@[direct_array_access]
+fn (mut w KqWorker) send_file(fd int, mut cs KqConn) int {
+	for cs.file_remaining > 0 {
+		want := if cs.file_remaining > kq_sendfile_chunk {
+			i64(kq_sendfile_chunk)
+		} else {
+			cs.file_remaining
+		}
+		mut sent := want // in: how much to send; out: how much went out
+		rc := C.vanilla_sendfile_darwin(cs.file_fd, fd, cs.file_off, &sent, unsafe { nil },
+			0)
+		cs.file_off += sent
+		cs.file_remaining -= sent
+		if rc == 0 {
+			if sent < want {
+				return -1 // end of file
+			}
+			continue
+		}
+		if C.errno == C.EINTR {
+			continue
+		}
+		if C.errno != C.EAGAIN && C.errno != C.EWOULDBLOCK {
+			return -1
+		}
+		if !cs.write_armed {
+			if kqueue.change_fd_in_kqueue(w.kq, fd, kqueue.evfilt_write, kqueue.ev_add | kqueue.ev_oneshot,
+				unsafe { nil }) < 0 {
+				return -1
+			}
+			cs.write_armed = true
+		}
+		if w.limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
+			cs.write_deadline = w.now + u64(w.limits.write_timeout_ms) * 1_000_000
+			w.parked++
+		}
+		return 0
+	}
+	cs.file_fd = -1 // borrowed: never closed here
+	return 1
+}
+
+// file_first sends the file region an earlier response still owes, and what
+// is buffered ahead of it, before an interim 100 Continue is appended: the
+// 100 must not land inside that body, and the region keeps sendfile(2),
+// where kq_materialise_file would read all of it into write_buf. Returns
+// true when all of it is out. False when the connection was closed (an
+// error), or when the socket could not take it all: the connection is then
+// held (KqConn.held) and on_writable serves it again once the file is out.
+// The request that waits for its 100 has no read deadline meanwhile (its
+// client waits too; the file runs on write_timeout_ms).
+@[noinline]
+fn (mut w KqWorker) file_first(fd int, mut cs KqConn) bool {
+	sent := w.flush(fd, mut cs)
+	if sent < 0 {
+		w.close_conn(fd, mut cs)
+		return false
+	}
+	if sent == 0 {
+		cs.held = true
+		if cs.read_deadline != 0 {
+			cs.read_deadline = 0
+			w.parked--
+		}
+		return false
+	}
+	cs.held = false
+	return true
+}
