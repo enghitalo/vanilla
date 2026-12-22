@@ -134,12 +134,12 @@ fn stop_accepting(main_kq int) {
 
 // run_kqueue_backend is the macOS backend behind Server.run (call that
 // instead): the calling thread accepts and hands each connection round-robin
-// to one kqueue per worker thread (threads.len); with tls_config, HTTPS. It
-// prints the listening line
+// to one kqueue per worker thread (threads.len). It prints the listening line
 // and calls after_server_start, then blocks for good: after Server.shutdown
 // the acceptor parks. It returns only if waiting on the acceptor's kqueue
 // fails; exit(1), after perror, when a kqueue cannot be created or the
-// listener cannot be registered.
+// listener cannot be registered. With tls_config (nil for plain HTTP) the
+// workers serve HTTPS.
 pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, active_conns &core.Counter, tls_config &tls.Config, mut threads []thread) {
 	// create_kqueue_fd and add_fd_to_kqueue report their own failure (perror).
 	main_kq := kqueue.create_kqueue_fd()
