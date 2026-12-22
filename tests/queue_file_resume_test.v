@@ -13,7 +13,11 @@
 //   * the continuations of several requests parked on one fd, each resumed in
 //     its turn: every client gets its own file body;
 //   * a clientless watch's continuation (on_worker_start): the answer to the
-//     request served after it has nothing behind it.
+//     request served after it has nothing behind it;
+//   * and what a resume must still send: a request pipelined behind the
+//     parked one is served by the same resume, its handler may queue a
+//     region, and that region (4 MiB, more than the socket takes at once)
+//     goes out after the continuation's answer.
 //
 // queue_file is inert under tcc (core/sendfile_slot.h): every caller writes
 // the bytes then, and the checks pass without testing the gate. Run with a
@@ -43,6 +47,10 @@ fn C.fcntl(fd int, cmd int, arg int) int
 const qr_body = 'file body written by a continuation|end'
 const qr_file_resp = 'HTTP/1.1 200 OK\r\nContent-Length: 39\r\nConnection: keep-alive\r\n\r\n' + qr_body
 const qr_file_head = 'HTTP/1.1 200 OK\r\nContent-Length: 39\r\nConnection: keep-alive\r\n\r\n'
+// GET /big: the whole file, qr_body then padding up to 4 MiB, ending in qr_fin.
+const qr_big_len = 4 * 1024 * 1024
+const qr_fin = '|fin'
+const qr_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\nConnection: keep-alive\r\n\r\n'
 const qr_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'
 
 // QrState is what the worker's calls and the test thread share: every field
@@ -58,6 +66,7 @@ mut:
 	bg_w    i64 = -1
 	// counters (qr_open)
 	accepted i64 // hand-offs queue_file accepted outside a handler call: must stay 0
+	handed   i64 // hand-offs queue_file accepted from GET /big's handler
 	parked   i64 // GET /pooled requests that parked
 	timeouts i64 // continuation runs with event_loop.timed_out()
 	bg_runs  i64 // runs of the clientless watch's continuation
@@ -73,7 +82,14 @@ fn qr_load(p &i64) int {
 fn qr_open() ! {
 	mut s := unsafe { qr }
 	file := os.join_path(os.temp_dir(), 'vanilla_qr_${os.getpid()}.bin')
-	os.write_file(file, qr_body)!
+	mut content := []u8{len: qr_big_len, init: `z`}
+	for i in 0 .. qr_body.len {
+		content[i] = qr_body[i]
+	}
+	for i in 0 .. qr_fin.len {
+		content[qr_big_len - qr_fin.len + i] = qr_fin[i]
+	}
+	os.write_file_array(file, content)!
 	fd := C.open(&char(file.str), C.O_RDONLY)
 	os.rm(file) or {}
 	if fd < 0 {
@@ -89,7 +105,7 @@ fn qr_open() ! {
 		stdatomic.store_i64(ends[0], i64(fds[0]))
 		stdatomic.store_i64(ends[1], i64(fds[1]))
 	}
-	for f in [&s.accepted, &s.parked, &s.timeouts, &s.bg_runs] {
+	for f in [&s.accepted, &s.handed, &s.parked, &s.timeouts, &s.bg_runs] {
 		stdatomic.store_i64(f, 0)
 	}
 }
@@ -142,6 +158,17 @@ fn qr_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		event_loop.watch_fd_persistent(qr_load(&s.pool_r), .readable, qr_pooled_cont,
 			unsafe { nil })
 		return .suspend
+	}
+	if qr_has_prefix(req, 'GET /big ') {
+		// A handler call: here the hand-off is the worker's to take.
+		fd := qr_load(&s.file_fd)
+		core.append_str(mut out, qr_big_head)
+		if core.queue_file(fd, 0, qr_big_len) {
+			stdatomic.add_i64(&s.handed, 1)
+		} else {
+			core.append_file_region(mut out, fd, 0, qr_big_len)
+		}
+		return .done
 	}
 	core.append_str(mut out, qr_ok)
 	return .done
@@ -294,6 +321,83 @@ fn check_no_region_from_queued_waiters(backend server.IOBackend) ! {
 	assert accepted == 0, 'queue_file accepted ${accepted} hand-off(s) from a queued continuation'
 }
 
+// qr_read_big reads GET /big's answer off fd, after `before` (the answer of
+// the request ahead of it), and says what is wrong with it ('' if nothing).
+fn qr_read_big(fd int, before string) string {
+	got := testkit.fd_read_until(fd, qr_fin, 10000)
+	want_len := before.len + qr_big_head.len + qr_big_len
+	if got.len != want_len {
+		return '${got.len} bytes of ${want_len}'
+	}
+	if !got.starts_with(before + qr_big_head + qr_body) {
+		return 'starts with ${got#[..before.len + qr_big_head.len + qr_body.len]}'
+	}
+	if !got.ends_with(qr_fin) {
+		return 'ends with ${got#[-16..]}'
+	}
+	return ''
+}
+
+// A request pipelined behind a park whose deadline passes is served by that
+// resume: the region its handler queues follows the continuation's answer,
+// all 4 MiB of it, and the connection serves on.
+fn check_region_behind_a_timed_out_park(backend server.IOBackend) ! {
+	qr_open()!
+	mut h := qr_start(backend, server.Limits{ park_timeout_ms: 100 }, false)!
+	fd := transport.dial_tcp('127.0.0.1', h.port())!
+	qr_send(fd, 'GET /hang HTTP/1.1\r\nHost: x\r\n\r\nGET /big HTTP/1.1\r\nHost: x\r\n\r\n')!
+	wrong := qr_read_big(fd, qr_file_resp)
+	next := qr_next_is_clean(fd)!
+	s := unsafe { qr }
+	accepted := qr_load(&s.accepted)
+	handed := qr_load(&s.handed)
+	transport.close_fd(fd)
+	h.stop()
+	qr_close()
+	assert wrong == '', 'the answers behind a timed-out park: ${wrong}'
+	assert next == qr_ok, 'after the region got ${next}'
+	assert accepted == 0, 'queue_file accepted ${accepted} hand-off(s) from the continuation'
+	$if !tinyc {
+		assert handed == 1, 'the handler behind the park handed off ${handed} region(s)'
+	}
+}
+
+// The same behind a request that waited its turn on a shared fd: two clients
+// park there, each with GET /big pipelined behind, and both replies come in
+// one readiness.
+fn check_region_behind_queued_waiters(backend server.IOBackend) ! {
+	qr_open()!
+	mut h := qr_start(backend, server.Limits{}, false)!
+	mut s := unsafe { qr }
+	mut fds := []int{}
+	for i in 0 .. 2 {
+		fd := transport.dial_tcp('127.0.0.1', h.port())!
+		qr_send(fd, 'GET /pooled HTTP/1.1\r\nHost: x\r\n\r\nGET /big HTTP/1.1\r\nHost: x\r\n\r\n')!
+		qr_until(&s.parked, i + 1)
+		fds << fd
+	}
+	C.vanilla_write(qr_load(&s.pool_w), c'ab', 2)
+	mut wrong := []string{}
+	mut next := []string{}
+	for fd in fds {
+		wrong << qr_read_big(fd, qr_file_resp)
+	}
+	for fd in fds {
+		next << qr_next_is_clean(fd)!
+		transport.close_fd(fd)
+	}
+	accepted := qr_load(&s.accepted)
+	handed := qr_load(&s.handed)
+	h.stop()
+	qr_close()
+	assert wrong == ['', ''], 'the answers behind the queued waiters: ${wrong}'
+	assert next == [qr_ok, qr_ok], 'after the regions got ${next}'
+	assert accepted == 0, 'queue_file accepted ${accepted} hand-off(s) from a continuation'
+	$if !tinyc {
+		assert handed == 2, 'the handlers behind the waiters handed off ${handed} region(s)'
+	}
+}
+
 // A clientless watch's continuation answers no one: a region it queued would
 // follow the answer of the next request the worker serves.
 fn check_no_region_from_a_clientless_watch(backend server.IOBackend) ! {
@@ -329,6 +433,18 @@ fn test_kqueue_no_region_from_queued_waiters() ! {
 	}
 }
 
+fn test_kqueue_region_behind_a_timed_out_park() ! {
+	$if macos {
+		check_region_behind_a_timed_out_park(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_region_behind_queued_waiters() ! {
+	$if macos {
+		check_region_behind_queued_waiters(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_no_region_from_a_clientless_watch() ! {
 	$if macos {
 		check_no_region_from_a_clientless_watch(unsafe { server.IOBackend(0) })!
@@ -346,6 +462,18 @@ fn test_epoll_no_region_from_a_timed_out_park() ! {
 fn test_epoll_no_region_from_queued_waiters() ! {
 	$if linux {
 		check_no_region_from_queued_waiters(.epoll)!
+	}
+}
+
+fn test_epoll_region_behind_a_timed_out_park() ! {
+	$if linux {
+		check_region_behind_a_timed_out_park(.epoll)!
+	}
+}
+
+fn test_epoll_region_behind_queued_waiters() ! {
+	$if linux {
+		check_region_behind_queued_waiters(.epoll)!
 	}
 }
 

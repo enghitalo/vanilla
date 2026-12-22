@@ -8,6 +8,9 @@
 //   * park deadlines: Limits.park_timeout_ms answers a hung park with 504;
 //   * several requests parked on one fd (a pooled connection) are answered
 //     in the order they parked, each with its own reply;
+//   * a file body (core.queue_file, or the bytes where the worker refuses
+//     the hand-off) pipelined behind a parked request goes out whole after
+//     the continuation's answer, whether the park completed or timed out;
 //   * a parked request's client leaving cleanly (close_notify, then FIN) is
 //     noticed at once, while one that pipelined a request and then a FIN is
 //     answered when the park ends;
@@ -91,6 +94,10 @@ const ta_upload_len = 3 * 1024 * 1024
 // larger than the 8 MiB pending-write cap.
 const ta_file_len = 12 << 20
 const ta_file_head = 'HTTP/1.1 200 OK\r\nContent-Length: 12582912\r\nConnection: keep-alive\r\n\r\n'
+// GET /part: the first 4 MiB of GET /file's file, under the pending-write cap
+// (8 MiB) for the worker that is handed the bytes instead of the region.
+const ta_part_len = 4 << 20
+const ta_part_head = 'HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\nConnection: keep-alive\r\n\r\n'
 const ta_expect_head = 'POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n'
 // How long a client that stops reading waits for the worker to park (only
 // reaching the park depends on it).
@@ -214,6 +221,15 @@ fn ta_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		core.append_str(mut out, ta_file_head)
 		if !core.queue_file(fd, 0, ta_file_len) {
 			core.append_file_region(mut out, fd, 0, ta_file_len) // a tcc build
+		}
+		return .done
+	}
+	if ta_prefix(req, 'GET /part ') {
+		s := unsafe { ta }
+		fd := int(stdatomic.load_i64(&s.file_fd))
+		core.append_str(mut out, ta_part_head)
+		if !core.queue_file(fd, 0, ta_part_len) {
+			core.append_file_region(mut out, fd, 0, ta_part_len) // kqueue over TLS, or a tcc build
 		}
 		return .done
 	}
@@ -701,6 +717,46 @@ fn check_tls_requests_parked_on_one_fd(backend server.IOBackend) ! {
 	}
 }
 
+// A file body pipelined behind a parked request, in the same write: the
+// resume that answers the park serves it too, and all 4 MiB follow the
+// continuation's answer. Once behind a park that completes, once behind one
+// whose deadline passes, on one connection, which then serves on.
+fn check_tls_file_body_behind_a_resumed_request(backend server.IOBackend) ! {
+	ta_file()!
+	for ktls in ta_ktls_runs() {
+		mut fds := [2]i32{}
+		assert C.pipe(&fds[0]) == 0
+		mut s := unsafe { ta }
+		stdatomic.store_i64(&s.hang_r, i64(fds[0]))
+		stdatomic.store_i64(&s.hang_w, i64(fds[1]))
+		mut h := ta_start(backend, ktls, 1, server.Limits{ park_timeout_ms: 150 })!
+		mut c := ta_dial(h.port())!
+		mut wrong := []string{}
+		for first in ['GET /park', 'GET /hang'] {
+			before := if first == 'GET /park' { ta_parked } else { ta_504 }
+			c.write_string(first + ' HTTP/1.1\r\nHost: x\r\n\r\nGET /part HTTP/1.1\r\nHost: x\r\n\r\n')!
+			want_len := before.len + ta_part_head.len + ta_part_len
+			got := ta_read_bytes(mut c, want_len)
+			head_len := before.len + ta_part_head.len
+			if got.len != want_len {
+				wrong << '${first}: ${got.len} bytes of ${want_len}'
+			} else if got[..head_len].bytestr() != before + ta_part_head {
+				wrong << '${first}: starts with ${got[..head_len].bytestr()}'
+			} else if !got[head_len..].all(it == 0) {
+				wrong << '${first}: foreign bytes inside the file body'
+			}
+		}
+		c.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		next := ta_read_n(mut c, ta_ok.len)
+		c.shutdown() or {}
+		h.stop()
+		C.close(fds[0])
+		C.close(fds[1])
+		assert wrong == [], 'ktls=${ktls}: ${wrong}'
+		assert next == ta_ok, 'ktls=${ktls}: after the file bodies got ${next}'
+	}
+}
+
 // A client that leaves cleanly while its request is parked (close_notify,
 // then FIN) is noticed at once: the connection and the watch's fd are
 // released. A raw peek, as on plain HTTP, reads the close_notify as data, and
@@ -1081,6 +1137,12 @@ fn test_kqueue_tls_requests_parked_on_one_fd() ! {
 	}
 }
 
+fn test_kqueue_tls_file_body_behind_a_resumed_request() ! {
+	$if macos {
+		check_tls_file_body_behind_a_resumed_request(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_tls_parked_client_close_is_noticed() ! {
 	$if macos {
 		check_tls_parked_client_close_is_noticed(unsafe { server.IOBackend(0) })!
@@ -1134,6 +1196,12 @@ fn test_epoll_tls_park_deadline_answers_504() ! {
 fn test_epoll_tls_requests_parked_on_one_fd() ! {
 	$if linux {
 		check_tls_requests_parked_on_one_fd(.epoll)!
+	}
+}
+
+fn test_epoll_tls_file_body_behind_a_resumed_request() ! {
+	$if linux {
+		check_tls_file_body_behind_a_resumed_request(.epoll)!
 	}
 }
 
