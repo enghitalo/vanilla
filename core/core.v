@@ -241,6 +241,10 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // is handed back to the continuation as its watch_payload parameter. After
 // calling watch_fd, return .suspend. The park is bounded by
 // Limits.park_timeout_ms when that is set (see watch_fd_deadline).
+// A fd below 0 (a timer or a pipe that failed to open) is no watch: nothing is
+// armed, and a watch the same call made before it is not ended. On the kqueue
+// worker the request still parks on that earlier watch; the epoll worker
+// takes the call as having armed nothing.
 pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.timeout_ms = 0
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)

@@ -1120,7 +1120,8 @@ fn (mut w KqWorker) discard_while_closing(fd int, mut cs KqConn) {
 // pooled connection) reports nothing between two watches. A fd another
 // request is parked on gets no second registration: the request queues behind
 // it (watch_queue_darwin.c.v). last_watched stays -1 when nothing was armed:
-//   • a fd kqueue refuses;
+//   • a fd kqueue refuses (a fd below 0 is no watch at all: last_watched
+//     keeps the call's earlier watch, which stays as it was);
 //   • a tombstone's run watching a number that is a connection's.
 // A watch on the client's own socket uses the connection's own filters. A
 // watch with no client (ev.client_fd -1: on_worker_start,
@@ -1136,18 +1137,21 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 	if client_fd >= 0 {
 		w.watch_tried = true
 	}
-	if earlier >= 0 && earlier != ext_fd && client_fd >= 0 {
-		// A second watch from one call: the request can park on one fd only,
-		// so the earlier watch ends like any watch its request does not wait
-		// on. (A clientless call may arm as many as it likes.) Before the
-		// refusals below: a watch that is refused ends the earlier one too.
-		w.drop_watch(earlier, client_fd)
-	}
 	if ext_fd < 0 {
-		if orphan {
+		// No fd is no watch (a timer or a pipe that failed to open): nothing
+		// is armed and nothing ends. The call keeps the watch it made before,
+		// if any; with none, this is a step that was refused.
+		ev.last_watched = earlier
+		if orphan && earlier < 0 {
 			w.orphan_refused = true
 		}
 		return
+	}
+	if earlier >= 0 && earlier != ext_fd && client_fd >= 0 {
+		// A second watch from one call: the request can park on one fd only,
+		// so the earlier watch ends like any watch its request does not wait
+		// on. (A clientless call may arm as many as it likes.)
+		w.drop_watch(earlier, client_fd)
 	}
 	if ext_fd >= w.watches.len {
 		mut new_len := if w.watches.len == 0 { kq_table_min } else { w.watches.len }
