@@ -98,7 +98,7 @@ Already used here for the per-worker epoll fd arrays
   `route[8..]` → **+625 MiB** (monotonic, never plateaus) vs `tos(route.str+8,
   route.len-8)` → **+28 KiB** flat — a ~22,000x gap for the same work. The vanilla
   LIBRARY is already the reference (the substr leak lived in an HttpArena benchmark
-  handler, not here): [`static_assets/static_assets.v:388-396`](../static_assets/static_assets.v)
+  handler, not here): [`static_assets/static_assets.v:392-400`](../static_assets/static_assets.v)
   builds the key as `key := tos(&buf[rs], rel_len)`, a view straight into the
   request buffer, "never retained, so routing costs no allocation."
 - **Zero-copy views, the pair to reach for:** `unsafe { (&buf[start]).vbytes(len) }`
@@ -221,6 +221,15 @@ on V 0.5.2 `5516000` (2026-10-09), after the upstream fixes they led to.
     that walks the iterator (examples/async_db_pg's `write_row`, pg_async's
     `int4_of` and `array_bytes` in its tests).
   - `!int`, `!i64` and `!u64` are as wide as a pointer and don't trigger it.
+- **A function that returns a nil reference must be `@[unsafe]`** since
+  vlang/v `fa8e62d7` (2026-12-17): `return unsafe { nil }` as a `&T` is an
+  error in a safe function, in every file of the project and in the library
+  functions its code reaches. The attribute, and the `unsafe { f() }` it asks
+  of each caller, change nothing in the emitted C: `static_assets`'s `route`
+  kept its nil-for-a-miss return and its `-prod` C is byte-identical.
+  `voidptr`, `&u8` / `&char` and `&C.T` results and `.c.v` files are exempt.
+  V suggests `?&T` instead, but as one value of a multi-return in a module it
+  emits C that does not compile (V `ddea1f5`, and `1c0a499` before it).
 - **Forwarding a `mut` parameter in a comptime call works** since
   vlang/v#29404: `app.$method(req, p, mut out)`.
 - **Methods are values** since vlang/v#29551: `App.one` and `T.$method` are
