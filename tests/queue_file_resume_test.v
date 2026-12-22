@@ -12,8 +12,9 @@
 //     request's answer has nothing behind it;
 //   * the continuations of several requests parked on one fd, each resumed in
 //     its turn: every client gets its own file body;
-//   * a clientless watch's continuation (on_worker_start): the answer to the
-//     request served after it has nothing behind it;
+//   * a clientless watch's continuation, and on kqueue on_worker_start
+//     itself: the answer to the request served after it has nothing behind
+//     it;
 //   * and what a resume must still send: a request pipelined behind the
 //     parked one is served by the same resume, its handler may queue a
 //     region, and that region (4 MiB, more than the socket takes at once)
@@ -212,7 +213,15 @@ fn qr_bg_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voi
 }
 
 fn qr_on_worker_start(worker_state voidptr, mut el core.EventLoop) {
-	s := unsafe { qr }
+	mut s := unsafe { qr }
+	$if macos {
+		// on_worker_start is no handler call either. The kqueue worker runs it
+		// before it enables the hand-off; the epoll worker after, with the
+		// gate open, so this is not asked of it here.
+		if core.queue_file(qr_load(&s.file_fd), 0, qr_body.len) {
+			stdatomic.add_i64(&s.accepted, 1)
+		}
+	}
 	el.watch_fd(qr_load(&s.bg_r), .readable, qr_bg_cont, unsafe { nil })
 }
 
@@ -414,7 +423,7 @@ fn check_no_region_from_a_clientless_watch(backend server.IOBackend) ! {
 	qr_close()
 	assert bg_runs == 1, 'the clientless continuation ran ${bg_runs} times'
 	assert next == qr_ok, 'after the clientless run got ${next}'
-	assert accepted == 0, 'queue_file accepted ${accepted} hand-off(s) from a clientless continuation'
+	assert accepted == 0, 'queue_file accepted ${accepted} hand-off(s) from on_worker_start or a clientless continuation'
 }
 
 // --- kqueue (macOS) ----------------------------------------------------------
