@@ -1,0 +1,686 @@
+// vtest build: !windows
+// A request parked on a watched fd (event_loop.watch_fd + .suspend), end to
+// end, on the two backends that resume a client's request from a watch
+// whatever the platform offers: epoll on Linux, kqueue on macOS. Only pipes
+// and the client's own socket are watched, so every check is the same on both
+// (vanilla#154 lists what the kqueue runtime got wrong):
+//
+//   - requests pipelined behind a parked one, in the same write or a later
+//     one, are answered after it, in order;
+//   - a parked client that leaves frees its slot at once, and its
+//     request-owned fd is closed;
+//   - what a client sent before its FIN is still answered once the park ends;
+//   - a caller-owned fd (watch_fd_persistent) outlives the client parked on
+//     it: the reply still due is consumed by an orphaned run, and the next
+//     request on that fd gets its own reply;
+//   - a caller-owned fd whose peer hangs up while nobody waits on it is left
+//     alone;
+//   - a request parked on its own socket's writability resumes, and the
+//     worker sleeps afterwards;
+//   - a .suspend that armed no watch sends what was appended, then closes;
+//   - a continuation that appends and parks again has that piece sent at once.
+//
+// The raw-socket checks read until the server closes, with no deadline of
+// their own, like the rest of the suite: a hang is a failure, and the CI
+// job's time limit catches it.
+import time
+import sync.stdatomic
+import core
+import server
+import socket
+import transport
+import vtest
+
+#include <unistd.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <time.h>
+#include <sys/socket.h>
+#include "@VMODROOT/core/libc_shim.h"
+
+fn C.pipe(fds &i32) int
+fn C.close(fd int) int
+fn C.fcntl(fd int, cmd int, arg int) int
+fn C.vanilla_poll(fds voidptr, nfds u64, timeout int) int
+fn C.vanilla_read(fd int, buf voidptr, count u64) int
+fn C.vanilla_write(fd int, buf voidptr, count u64) int
+fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
+fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
+fn C.signal(sig int, handler voidptr) voidptr
+fn C.clock_gettime(clk int, ts &C.timespec) int
+
+const wp_wait_req = 'GET /wait HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_ok_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_pool_req = 'GET /pool HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_self_req = 'GET /self HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_nowatch_req = 'GET /nowatch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_stream_req = 'GET /stream HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+
+const wp_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'.bytes()
+const wp_waited = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nwaited'.bytes()
+const wp_self = 'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nself'.bytes()
+const wp_nowatch = 'HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnowatch'.bytes()
+const wp_500 = 'HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'.bytes()
+// /pool answers with the one byte its continuation read from the pooled fd.
+const wp_pool_head = 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n'.bytes()
+// /stream: a chunked response, one 1-byte chunk per step.
+const wp_stream_head = 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n'.bytes()
+const wp_chunk_head = '1\r\n'.bytes()
+const wp_chunk_tail = '\r\n'.bytes()
+const wp_last_chunk = '0\r\n\r\n'.bytes()
+
+const wp_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
+
+// How long a check watches the server's CPU time, and how much of it an idle
+// server may use: a third. A worker that spins uses all of it.
+const wp_idle_ms = 300
+const wp_idle_cpu_ms = wp_idle_ms / 3
+
+// WpState is what the handler (a worker thread) and the checks (the test
+// thread) share, every field read and written atomically. The servers run
+// one worker, and one check at a time.
+struct WpState {
+mut:
+	parked  i64 // requests that parked so far
+	wait_w  i64 // write end of the pipe the last /wait or /stream parked on
+	pool_r  i64 // the caller-owned fd /pool parks on, and its other end
+	pool_w  i64
+	orphans i64 // /pool continuations that ran orphaned
+}
+
+const wp = &WpState{}
+
+fn wp_reset() {
+	mut s := unsafe { wp }
+	stdatomic.store_i64(&s.parked, 0)
+	stdatomic.store_i64(&s.wait_w, -1)
+	stdatomic.store_i64(&s.pool_r, -1)
+	stdatomic.store_i64(&s.pool_w, -1)
+	stdatomic.store_i64(&s.orphans, 0)
+}
+
+// wp_target_is reports whether the request line's target is exactly `target`.
+fn wp_target_is(req []u8, target string) bool {
+	mut sp := 0
+	for sp < req.len && req[sp] != ` ` {
+		sp++
+	}
+	start := sp + 1
+	if req.len < start + target.len + 1 {
+		return false
+	}
+	for i in 0 .. target.len {
+		if req[start + i] != target[i] {
+			return false
+		}
+	}
+	return req[start + target.len] == ` `
+}
+
+// wp_handler serves these routes:
+//   /wait    — parks on a pipe of its own (request-owned); the check makes it
+//              readable, and the continuation answers wp_waited
+//   /pool    — parks on the check's caller-owned fd (watch_fd_persistent) and
+//              answers the byte its continuation read there
+//   /self    — parks on its own socket's writability, then answers wp_self
+//   /nowatch — appends wp_nowatch and suspends without a watch (a contract
+//              violation on purpose)
+//   /stream  — a chunked response: the head and a first chunk at once, then
+//              one chunk per byte the check writes, `e` ending it
+//   other    — wp_ok, .done
+fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut s := unsafe { wp }
+	if wp_target_is(req, '/wait') || wp_target_is(req, '/stream') {
+		stream := wp_target_is(req, '/stream')
+		mut fds := [2]i32{} // C ints: V int is 64-bit
+		if C.pipe(&fds[0]) != 0 {
+			res << wp_500
+			return .close
+		}
+		if stream {
+			res << wp_stream_head
+			res << wp_chunk_head
+			res << `A`
+			res << wp_chunk_tail
+		}
+		stdatomic.store_i64(&s.wait_w, i64(fds[1]))
+		event_loop.watch_fd(int(fds[0]), .readable, if stream {
+			wp_stream_step
+		} else {
+			wp_wait_done
+		},
+			unsafe { nil })
+		stdatomic.add_i64(&s.parked, 1)
+		return .suspend
+	}
+	if wp_target_is(req, '/pool') {
+		event_loop.watch_fd_persistent(int(stdatomic.load_i64(&s.pool_r)), .readable,
+			wp_pool_done, unsafe { nil })
+		stdatomic.add_i64(&s.parked, 1)
+		return .suspend
+	}
+	if wp_target_is(req, '/self') {
+		event_loop.watch_fd(client_fd, .writable, wp_self_done, unsafe { nil })
+		stdatomic.add_i64(&s.parked, 1)
+		return .suspend
+	}
+	if wp_target_is(req, '/nowatch') {
+		res << wp_nowatch
+		return .suspend
+	}
+	res << wp_ok
+	return .done
+}
+
+// wp_wait_done ends a /wait: it takes the byte and closes the pipe's read end
+// (the request owns it).
+fn wp_wait_done(mut res []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
+	mut b := u8(0)
+	C.vanilla_read(ready_fd, &b, 1)
+	C.close(ready_fd)
+	res << wp_waited
+	return .done
+}
+
+// wp_stream_step sends one more chunk of a /stream and parks again, or ends
+// the response on `e`.
+fn wp_stream_step(mut res []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut b := u8(0)
+	if C.vanilla_read(ready_fd, &b, 1) != 1 || b == `e` {
+		C.close(ready_fd)
+		res << wp_last_chunk
+		return .done
+	}
+	res << wp_chunk_head
+	res << b
+	res << wp_chunk_tail
+	event_loop.watch_fd(ready_fd, .readable, wp_stream_step, unsafe { nil })
+	return .suspend
+}
+
+// wp_pool_done consumes one reply byte from the caller-owned fd. Run for a
+// request that is gone (orphaned) it only counts; otherwise it answers the
+// byte. The fd stays open either way: it is the check's.
+fn wp_pool_done(mut res []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut s := unsafe { wp }
+	mut b := u8(0)
+	C.vanilla_read(ready_fd, &b, 1)
+	if event_loop.orphaned() {
+		stdatomic.add_i64(&s.orphans, 1)
+		return .done
+	}
+	res << wp_pool_head
+	res << b
+	return .done
+}
+
+fn wp_self_done(mut res []u8, _ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
+	res << wp_self
+	return .done
+}
+
+// wp_start brings up a one-worker server on `backend`.
+fn wp_start(backend server.IOBackend) !&vtest.Harness {
+	wp_reset()
+	// A write to a pipe whose read end the runtime closed must fail, not end
+	// the test process.
+	C.signal(C.SIGPIPE, C.SIG_IGN)
+	return vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         wp_handler
+		workers:         1
+	})
+}
+
+// wp_until waits, for at most two seconds, until `counter` reaches `want`,
+// and reports whether it did.
+fn wp_until(counter &i64, want i64) bool {
+	for _ in 0 .. 2000 {
+		if stdatomic.load_i64(counter) == want {
+			return true
+		}
+		time.sleep(time.millisecond)
+	}
+	return stdatomic.load_i64(counter) == want
+}
+
+// wp_parked waits until `n` requests have parked, then a moment more: the
+// handler counts just before it returns .suspend.
+fn wp_parked(backend server.IOBackend, n i64) ! {
+	mut s := unsafe { wp }
+	if !wp_until(&s.parked, n) {
+		return error('${backend}: ${stdatomic.load_i64(&s.parked)} requests parked, expected ${n}')
+	}
+	time.sleep(30 * time.millisecond)
+}
+
+// wp_trigger makes the pipe the last /wait or /stream parked on readable.
+fn wp_trigger(b u8) {
+	mut s := unsafe { wp }
+	C.vanilla_write(int(stdatomic.load_i64(&s.wait_w)), &b, 1)
+}
+
+// wp_any is a predicate that holds at once: a send that waits for nothing.
+fn wp_any(_ []u8) bool {
+	return true
+}
+
+// wp_dial connects a blocking client socket the check drives by hand.
+// transport hands back a non-blocking fd whose connect may still be in
+// flight, and macOS refuses a send until it completed: wait for it first.
+fn wp_dial(port int) !int {
+	fd := transport.dial_tcp('127.0.0.1', port)!
+	mut p := C.pollfd{
+		fd:     fd
+		events: i16(C.POLLOUT)
+	}
+	C.vanilla_poll(&p, 1, -1)
+	if transport.socket_error(fd) != 0 {
+		transport.close_fd(fd)
+		return error('connect to 127.0.0.1:${port} failed')
+	}
+	socket.set_blocking(fd, true)
+	socket.set_nosigpipe(fd) // no-op outside darwin
+	return fd
+}
+
+fn wp_send(backend server.IOBackend, fd int, bytes []u8) ! {
+	if C.vanilla_send(fd, bytes.data, u64(bytes.len), wp_msg_nosignal) != bytes.len {
+		return error('${backend}: the request did not go out')
+	}
+}
+
+// wp_read_to_eof reads until the server closes the connection.
+fn wp_read_to_eof(fd int) []u8 {
+	mut got := []u8{cap: 1024}
+	mut buf := []u8{len: 4096}
+	for {
+		n := C.vanilla_recv(fd, buf.data, u64(buf.len), 0)
+		if n <= 0 {
+			break
+		}
+		unsafe { got.push_many(buf.data, n) }
+	}
+	return got
+}
+
+// wp_cpu_ms is the CPU time the whole process has used, in milliseconds.
+fn wp_cpu_ms() i64 {
+	mut ts := C.timespec{}
+	C.clock_gettime(C.CLOCK_PROCESS_CPUTIME_ID, &ts)
+	return i64(ts.tv_sec) * 1000 + i64(ts.tv_nsec) / 1_000_000
+}
+
+// wp_idle_cpu is the CPU time the process uses over wp_idle_ms with nothing
+// to do. A parked or idle worker uses next to none whatever the load, so a
+// busy host can only hide a spin, never fail a worker that sleeps.
+fn wp_idle_cpu() i64 {
+	cpu0 := wp_cpu_ms()
+	time.sleep(wp_idle_ms * time.millisecond)
+	return wp_cpu_ms() - cpu0
+}
+
+// --- backend-agnostic checks -------------------------------------------------
+
+// A request that parks, one pipelined behind it in the same write, and one
+// more in a later write while it is still parked: each is answered once, in
+// order, and only after the park ends. The handler must not run a second
+// request while one is parked (its response would go out first, or over the
+// parked one's).
+fn check_pipelined_behind_parked(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut both := wp_wait_req.clone()
+	both << wp_ok_req
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: both
+				want: 0
+			}]
+		},
+	])!
+	wp_parked(backend, 1)!
+	h.send(o.group, wp_ok_req, wp_any)!
+	time.sleep(30 * time.millisecond)
+	wp_trigger(`x`)
+	done := h.wait(o.group, vtest.frames(3))!
+	c := done.conns[0]
+	assert c.frames.len == 3, '${backend}: ${c.frames.len} of 3 responses: ${c.raw.bytestr()}'
+	assert c.frames[0] == wp_waited, '${backend}: the parked request must be answered first, got ${c.frames[0].bytestr()}'
+	assert c.frames[1] == wp_ok && c.frames[2] == wp_ok
+	assert !c.eof, '${backend}: the connection must stay open'
+	assert done.inflight_after == 0
+}
+
+// A client that leaves while its request is parked is noticed without the
+// watch ever firing: its max_connections slot and its in-flight count are
+// released, and the fd the request owned is closed.
+fn check_parked_client_gone(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { wp }
+	mut srv := h.server_ref()
+	fd := wp_dial(h.port())!
+	wp_send(backend, fd, wp_wait_req)!
+	wp_parked(backend, 1)!
+	assert stdatomic.load_i64(&srv.active_conns.n) == 1
+	transport.close_fd(fd)
+	assert wp_until(&srv.active_conns.n, 0), '${backend}: the parked connection outlived its client'
+	o := h.wait(vtest.Group([]int{}), wp_any)!
+	assert o.inflight_after == 0, '${backend}: a request whose client left still counts as in flight'
+	// The read end is closed, so the write fails instead of waking anything.
+	w := int(stdatomic.load_i64(&s.wait_w))
+	b := u8(1)
+	wrote := C.vanilla_write(w, &b, 1)
+	C.close(w)
+	assert wrote == -1, '${backend}: the fd a departed request owned is still open'
+}
+
+// A client pipelines a request behind a parked one, in a later write, then
+// half-closes: what it sent before its FIN is kept for when the park ends,
+// both get their answer in order, then the connection closes.
+fn check_parked_then_pipelined_then_fin(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut srv := h.server_ref()
+	fd := wp_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	wp_send(backend, fd, wp_wait_req)!
+	wp_parked(backend, 1)!
+	wp_send(backend, fd, wp_ok_req)!
+	socket.shutdown_write(fd)
+	time.sleep(50 * time.millisecond) // read while parked
+	open := stdatomic.load_i64(&srv.active_conns.n)
+	idle_cpu := wp_idle_cpu()
+	wp_trigger(`x`)
+	got := wp_read_to_eof(fd)
+	mut want := wp_waited.clone()
+	want << wp_ok
+	assert open == 1, '${backend}: the connection closed while answers were owed'
+	assert got == want, '${backend}: got ${got.bytestr()}'
+	assert idle_cpu <= wp_idle_cpu_ms, '${backend}: the server used ${idle_cpu} ms of CPU in ${wp_idle_ms} ms parked behind a half-closed peer'
+	assert wp_until(&srv.active_conns.n, 0)
+}
+
+// A caller-owned fd (watch_fd_persistent: a pooled connection) outlives the
+// client parked on it. The reply still due there is consumed by a run that is
+// told it answers no one (event_loop.orphaned()), and the next request parked
+// on the fd gets its own reply, not the one that left.
+fn check_persistent_watch_outlives_client(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { wp }
+	mut srv := h.server_ref()
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	pool_r := int(fds[0])
+	pool_w := int(fds[1])
+	defer {
+		C.close(pool_r)
+		C.close(pool_w)
+	}
+	stdatomic.store_i64(&s.pool_r, i64(pool_r))
+	fd := wp_dial(h.port())!
+	wp_send(backend, fd, wp_pool_req)!
+	wp_parked(backend, 1)!
+	transport.close_fd(fd)
+	assert wp_until(&srv.active_conns.n, 0), '${backend}: the parked connection outlived its client'
+	assert C.fcntl(pool_r, C.F_GETFD, 0) != -1, '${backend}: the runtime closed a caller-owned fd when its client left'
+	a := u8(`A`)
+	assert C.vanilla_write(pool_w, &a, 1) == 1
+	assert wp_until(&s.orphans, 1), '${backend}: the reply of a request that left was not consumed by an orphaned run'
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_pool_req
+				want: 0
+			}]
+		},
+	])!
+	wp_parked(backend, 2)!
+	b := u8(`B`)
+	assert C.vanilla_write(pool_w, &b, 1) == 1
+	done := h.wait(o.group, vtest.frames(1))!
+	c := done.conns[0]
+	mut want := wp_pool_head.clone()
+	want << `B`
+	assert c.frames.len == 1 && c.frames[0] == want, '${backend}: got ${c.raw.bytestr()}'
+	assert stdatomic.load_i64(&s.orphans) == 1
+}
+
+// A caller-owned fd whose peer hangs up while no request waits on it is not
+// the runtime's to act on: it stays open (its owner finds the hangup at its
+// next use), and the worker does not spin on it.
+fn check_idle_persistent_fd_hangup(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { wp }
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	pool_r := int(fds[0])
+	pool_w := int(fds[1])
+	defer {
+		C.close(pool_r)
+	}
+	stdatomic.store_i64(&s.pool_r, i64(pool_r))
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_pool_req
+				want: 0
+			}]
+		},
+	])!
+	wp_parked(backend, 1)!
+	a := u8(`A`)
+	assert C.vanilla_write(pool_w, &a, 1) == 1
+	done := h.wait(o.group, vtest.frames(1))!
+	assert done.conns[0].frames.len == 1
+	C.close(pool_w) // the fd's peer goes away while nobody waits on it
+	idle_cpu := wp_idle_cpu()
+	assert C.fcntl(pool_r, C.F_GETFD, 0) != -1, '${backend}: the runtime closed a caller-owned fd that hung up while idle'
+	assert idle_cpu <= wp_idle_cpu_ms, '${backend}: the server used ${idle_cpu} ms of CPU in ${wp_idle_ms} ms after an idle watched fd hung up'
+	// The connection that used the fd is unaffected.
+	again := h.send(o.group, wp_ok_req, vtest.frames(2))!
+	assert again.conns[0].frames.len == 2 && again.conns[0].frames[1] == wp_ok
+}
+
+// A request parked on its own socket's writability resumes on the worker's
+// next pass, the connection then serves the next request, and the worker
+// sleeps afterwards: the watch must not keep reporting a writable socket.
+fn check_park_on_own_writability(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_self_req
+			}, vtest.Round{
+				send: wp_ok_req
+			}]
+		},
+	])!
+	c := o.conns[0]
+	assert c.frames.len == 2, '${backend}: ${c.frames.len} of 2 responses'
+	assert c.frames[0] == wp_self && c.frames[1] == wp_ok
+	idle_cpu := wp_idle_cpu()
+	assert idle_cpu <= wp_idle_cpu_ms, '${backend}: the server used ${idle_cpu} ms of CPU in ${wp_idle_ms} ms after a watch on the client socket'
+	again := h.send(o.group, wp_ok_req, vtest.frames(3))!
+	assert again.conns[0].frames.len == 3 && !again.conns[0].eof
+}
+
+// A .suspend that armed no watch can never be resumed: what the handler
+// appended is sent, then the connection closes, with an orderly close.
+fn check_suspend_without_watch(backend server.IOBackend) ! {
+	out := vtest.drive(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         wp_handler
+		workers:         1
+	}, [
+		vtest.Script{
+			rounds:   [vtest.Round{
+				send: wp_nowatch_req
+			}]
+			then_eof: true
+		},
+	])!
+	c := out.conns[0]
+	assert c.frames.len == 1 && c.frames[0] == wp_nowatch, '${backend}: got ${c.raw.bytestr()}'
+	assert c.eof && !c.reset, '${backend}: expected an orderly close'
+	assert out.inflight_after == 0
+	assert out.active_after == 0
+}
+
+// A continuation that appends a piece of the response and parks again has
+// that piece sent at once (a streamed response), not held until .done; the
+// connection then serves the next request.
+fn check_stream_as_you_go(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	o := h.fire([
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  wp_stream_req
+					until: vtest.count('1\r\nA\r\n', 1)
+				},
+			]
+		},
+	])!
+	wp_parked(backend, 1)!
+	assert !o.conns[0].raw.bytestr().contains('1\r\nB\r\n')
+	wp_trigger(`B`)
+	second := h.wait(o.group, vtest.count('1\r\nB\r\n', 1))!
+	assert !second.conns[0].raw.bytestr().contains('0\r\n\r\n'), '${backend}: the response ended early'
+	wp_trigger(`e`)
+	h.wait(o.group, vtest.count('0\r\n\r\n', 1))!
+	done := h.send(o.group, wp_ok_req, vtest.count('\r\n\r\nok', 1))!
+	c := done.conns[0]
+	mut want := wp_stream_head.clone()
+	want << '1\r\nA\r\n1\r\nB\r\n0\r\n\r\n'.bytes()
+	want << wp_ok
+	assert c.raw == want, '${backend}: got ${c.raw.bytestr()}'
+	assert !c.eof
+	assert done.inflight_after == 0
+}
+
+// --- kqueue (macOS) ----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on every OS (tests/backend_behaviors_test.v does the
+// same).
+
+fn test_kqueue_pipelined_behind_parked() ! {
+	$if macos {
+		check_pipelined_behind_parked(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_parked_client_gone() ! {
+	$if macos {
+		check_parked_client_gone(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_parked_then_pipelined_then_fin() ! {
+	$if macos {
+		check_parked_then_pipelined_then_fin(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_persistent_watch_outlives_client() ! {
+	$if macos {
+		check_persistent_watch_outlives_client(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_idle_persistent_fd_hangup() ! {
+	$if macos {
+		check_idle_persistent_fd_hangup(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_park_on_own_writability() ! {
+	$if macos {
+		check_park_on_own_writability(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_suspend_without_watch() ! {
+	$if macos {
+		check_suspend_without_watch(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_stream_as_you_go() ! {
+	$if macos {
+		check_stream_as_you_go(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_pipelined_behind_parked() ! {
+	$if linux {
+		check_pipelined_behind_parked(.epoll)!
+	}
+}
+
+fn test_epoll_parked_client_gone() ! {
+	$if linux {
+		check_parked_client_gone(.epoll)!
+	}
+}
+
+fn test_epoll_parked_then_pipelined_then_fin() ! {
+	$if linux {
+		check_parked_then_pipelined_then_fin(.epoll)!
+	}
+}
+
+fn test_epoll_persistent_watch_outlives_client() ! {
+	$if linux {
+		check_persistent_watch_outlives_client(.epoll)!
+	}
+}
+
+fn test_epoll_idle_persistent_fd_hangup() ! {
+	$if linux {
+		check_idle_persistent_fd_hangup(.epoll)!
+	}
+}
+
+fn test_epoll_park_on_own_writability() ! {
+	$if linux {
+		check_park_on_own_writability(.epoll)!
+	}
+}
+
+fn test_epoll_suspend_without_watch() ! {
+	$if linux {
+		check_suspend_without_watch(.epoll)!
+	}
+}
+
+fn test_epoll_stream_as_you_go() ! {
+	$if linux {
+		check_stream_as_you_go(.epoll)!
+	}
+}

@@ -49,9 +49,7 @@ fn worker_count() int {
 //              connection (see reject_register).
 //   .close   — finish this connection: whatever is in `res` is flushed, then
 //              the connection is closed — from a handler or a continuation
-//              alike. macOS kqueue makes one best-effort write instead,
-//              bounded by the socket send buffer; every other worker closes
-//              once all of it is sent. Append an error response
+//              alike. Append an error response
 //              (e.g. response.tiny_bad_request_response) before returning
 //              .close if the client should see one.
 pub enum Step {
@@ -251,11 +249,11 @@ pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, conti
 // requests (a pooled connection): if the parked client disconnects before the
 // fd is ready, the runtime drops the request but leaves the fd OPEN for reuse,
 // instead of closing it (which on a pooled DB connection would force a reconnect
-// and a fresh auth handshake), and on the epoll worker the continuation still
-// runs when the fd is ready, with event_loop.orphaned() true, to consume the
-// reply (see EventLoop.orphaned). Use it only for fds whose lifetime you manage;
-// per-request fds (timerfd, pipe) must use watch_fd() so they are closed on
-// disconnect and do not leak.
+// and a fresh auth handshake), and on the epoll and kqueue workers the
+// continuation still runs when the fd is ready, with event_loop.orphaned()
+// true, to consume the reply (see EventLoop.orphaned). Use it only for fds
+// whose lifetime you manage; per-request fds (timerfd, pipe) must use
+// watch_fd() so they are closed on disconnect and do not leak.
 pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.timeout_ms = 0
 	event_loop.persistent = true
@@ -359,8 +357,10 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 // disconnects while parked is noticed only when its request resumes, so that
 // run is a live one (.ready) whose answer fails to send, and no park times
 // out (deadlines are the epoll worker's); a park rejected there, or a
-// pipelined one that suspends without a watch, runs orphaned. kqueue keeps no
-// tombstones. Always false outside a continuation.
+// pipelined one that suspends without a watch, runs orphaned. The kqueue
+// worker runs its tombstones so too: a client that left while parked on a
+// caller-owned fd, and a park its handler rejected (no park times out there
+// either). Always false outside a continuation.
 @[inline]
 pub fn (event_loop &EventLoop) orphaned() bool {
 	return event_loop.reason == .orphaned
@@ -460,15 +460,14 @@ pub mut:
 //
 // Timeouts are enforced by each worker's deadline sweep, which runs every
 // sweep_interval_ms(): a connection is closed at most that long after its
-// deadline. park_timeout_ms is not swept (see its field). The kqueue (darwin)
-// backend does not enforce max_connections or any timeout yet.
+// deadline. park_timeout_ms is not swept (see its field).
 pub struct Limits {
 pub:
 	max_header_bytes  int // > 0 ⇒ 431 Request Header Fields Too Large
 	max_body_bytes    int // > 0 ⇒ 413 Payload Too Large (rejected from Content-Length, before buffering)
 	max_request_bytes int // > 0 ⇒ ceiling on a single buffered request (headers+body); 0 ⇒ default_max_request_bytes (8 MiB)
 	max_connections   int // > 0 ⇒ refuse new connections past this many concurrent (checked at accept). Pair with read_timeout_ms: without a deadline, connections that never send (or peers that vanish) hold their slots forever
-	read_timeout_ms   int // > 0 ⇒ a request (head + body) must arrive complete within this long, else close — 408 if part of it arrived and no earlier response is still being sent (plaintext epoll/poll/iocp), silently otherwise. The FIRST request's clock starts at accept (it bounds a silent connect and the TLS handshake); a later request's starts at its first byte. Not refreshed on progress: size it for your largest upload
+	read_timeout_ms   int // > 0 ⇒ a request (head + body) must arrive complete within this long, else close — 408 if part of it arrived and no earlier response is still being sent (plaintext epoll/poll/iocp/kqueue), silently otherwise. The FIRST request's clock starts at accept (it bounds a silent connect and the TLS handshake); a later request's starts at its first byte. Not refreshed on progress: size it for your largest upload
 	write_timeout_ms  int // > 0 ⇒ close a connection whose parked response can't drain in this long
 	idle_timeout_ms   int // keep-alive: after a response is fully sent, how long to wait for the first byte of the next request before closing silently. It bounds only the wait for a request's first byte: a started request is bounded by read_timeout_ms alone, so pair max_connections with read_timeout_ms (and write_timeout_ms, for peers that stop reading). 0 ⇒ read_timeout_ms; < 0 (use -1) ⇒ never, e.g. a handler that hands the fd to another thread to stream, or a proxy in front that manages upstream idle itself
 	// park_timeout_ms > 0 ⇒ the default deadline of a request parked on a
@@ -495,8 +494,7 @@ pub const default_max_request_bytes = 8 * 1024 * 1024
 // responses exceed it is closed, since a peer that pipelines requests but
 // never reads the answers would otherwise grow its write buffer without bound.
 // Fixed, not a Limits field; it also caps ServerConfig.push_watermark_bytes.
-// Enforced by the epoll (plain HTTP and HTTPS), io_uring, poll and IOCP
-// backends.
+// Enforced by every backend.
 pub const max_pending_write_bytes = 8 * 1024 * 1024
 
 // idle_ms resolves the keep-alive idle budget: idle_timeout_ms when > 0,

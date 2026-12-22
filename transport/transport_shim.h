@@ -97,12 +97,15 @@ static inline int transport_dial(int family, const void *sa, unsigned int len, i
 }
 
 // transport_ip_addr parses the IPv4 or IPv6 literal `ip` (NUL-terminated, no
-// brackets) into a sockaddr for `port` in `out` (at least sizeof(struct
-// sockaddr_in6) bytes, zeroed here): its length, or 0 if `ip` is neither.
+// brackets or zone) into a sockaddr for `port` in `out` (at least
+// sizeof(struct sockaddr_in6) bytes, zeroed here): its length, or 0 if `ip` is
+// neither. A zone is refused here: macOS's inet_pton takes `fe80::1%en0` and
+// drops the zone, which would dial another address than the one written.
 static inline unsigned int transport_ip_addr(const char *ip, int port, void *out, int *family) {
 	struct sockaddr_in *v4 = (struct sockaddr_in *)out;
 	struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)out;
 	memset(out, 0, sizeof(struct sockaddr_in6));
+	if (strchr(ip, '%') != NULL) return 0;
 	if (inet_pton(AF_INET, ip, &v4->sin_addr) == 1) {
 		v4->sin_family = AF_INET;
 		v4->sin_port = htons((unsigned short)port);
@@ -174,7 +177,9 @@ static inline int transport_resolve(const char *host, const char *port, transpor
 	return n;
 }
 
-// transport_pipe opens a non-blocking, close-on-exec pipe: 0, or -errno.
+// transport_pipe opens a non-blocking, close-on-exec pipe: 0, or -errno. On
+// macOS the pipe raises no SIGPIPE (F_SETNOSIGPIPE): a write without a reader
+// fails with EPIPE, which transport_block_sigpipe cannot ensure there.
 static inline int transport_pipe(int *fds) {
 #if defined(__linux__)
 	return pipe2(fds, O_NONBLOCK | O_CLOEXEC) == 0 ? 0 : -errno;
@@ -183,6 +188,9 @@ static inline int transport_pipe(int *fds) {
 	for (int i = 0; i < 2; i++) {
 		fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL, 0) | O_NONBLOCK);
 		fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+#if defined(F_SETNOSIGPIPE)
+		fcntl(fds[i], F_SETNOSIGPIPE, 1);
+#endif
 	}
 	return 0;
 #endif
@@ -190,6 +198,10 @@ static inline int transport_pipe(int *fds) {
 
 // transport_block_sigpipe blocks SIGPIPE on the calling thread: a write to a
 // pipe without a reader then fails with EPIPE instead of killing the process.
+// That holds on Linux, which sends the signal to the writing thread. macOS
+// sends it to the process, where any thread that has not blocked it takes it:
+// there only an fd that raises none is safe, as transport_pipe's and
+// transport_dial's are.
 static inline void transport_block_sigpipe(void) {
 	sigset_t set;
 	sigemptyset(&set);

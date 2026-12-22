@@ -34,8 +34,7 @@ module main
 //   All default to 0 = unlimited and cost nothing on the hot path (no clock
 //   reads, no sweep) unless a timeout is set; then each worker sweeps its
 //   deadlines every Limits.sweep_interval_ms() (25-250 ms), so a connection
-//   closes at most one interval after its deadline. The kqueue (macOS) backend
-//   enforces none of max_connections or the timeouts yet.
+//   closes at most one interval after its deadline.
 import server
 import core
 

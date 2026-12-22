@@ -5,6 +5,11 @@ module server
 import kqueue
 import socket
 import core
+import time
+import sync.stdatomic
+
+#include <unistd.h>
+#include <fcntl.h>
 
 // IOBackend selects the event loop a Server runs on macOS
 // (ServerConfig.io_multiplexing): kqueue, the only one.
@@ -14,56 +19,136 @@ pub enum IOBackend {
 
 fn C.perror(s &char)
 fn C.close(fd int) int
+fn C.open(path &char, flags int) int
+fn C.pause() int
 
-// Accept loop for main thread
-fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int) {
+// handle_accept_loop is the accept thread: it takes every pending connection
+// when the listener is readable and hands each one, round-robin, to a
+// worker's kqueue. Limits.max_connections is enforced here (a connection over
+// the cap is closed unanswered), and a connection is counted in active_conns
+// before its worker can see it, so the worker's close can never run ahead of
+// the count. Returns only when waiting on main_kq fails.
+fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limits, active_conns &core.Counter) {
+	// With a read or an idle timeout on, a connection is registered with a
+	// birth event (kqueue.add_conn_to_kqueue): its worker starts the deadline
+	// at accept, for a client that never sends a byte too. Decided once.
+	birth := limits.read_timeout_ms > 0 || limits.idle_ms() > 0
 	mut worker_idx := 0
+	mut next_log := u64(0) // rate limit of the accept-pause notice
 	mut events := [1]C.kevent{}
 
 	for {
-		nev := kqueue.wait_kqueue(main_kq, &events[0], 1, -1)
-		if nev <= 0 {
-			if nev < 0 && C.errno != C.EINTR {
-				C.perror(c'kevent accept')
+		// A listener that Server.shutdown() shut down and closed reports
+		// nothing here (the close takes it out of this kqueue), so the thread
+		// then blocks for good.
+		if kqueue.wait_kqueue(main_kq, &events[0], 1, -1) < 0 {
+			if C.errno == C.EINTR {
+				continue
 			}
-			continue
+			C.perror(c'kevent accept')
+			return
 		}
-
-		if events[0].filter == kqueue.evfilt_read {
-			for {
-				// Non-blocking fd + SO_NOSIGPIPE (no MSG_NOSIGNAL on macOS).
-				client_fd := socket.accept_client(socket_fd)
-				if client_fd < 0 {
-					break
+		for {
+			// Non-blocking fd + SO_NOSIGPIPE (no MSG_NOSIGNAL on macOS).
+			client_fd := socket.accept_client(socket_fd)
+			if client_fd < 0 {
+				err := C.errno
+				if err == C.EINTR || err == C.ECONNABORTED {
+					continue // that one connection, or a signal: take the next
 				}
-				// Disable Nagle so small responses are not delayed (parity with Linux).
-				socket.set_tcp_nodelay(client_fd)
-
-				target_kq := worker_kqs[worker_idx]
-				worker_idx = (worker_idx + 1) % worker_kqs.len
-
-				if kqueue.add_fd_to_kqueue(target_kq, client_fd, kqueue.evfilt_read) < 0 {
-					C.close(client_fd)
+				if err == C.EAGAIN || err == C.EWOULDBLOCK {
+					break // the backlog is empty
 				}
+				if socket.listener_gone(err) {
+					// Closed while this burst ran (Server.shutdown closes it
+					// from another thread): the number is free, or already
+					// names another file. Stop.
+					stop_accepting(main_kq)
+				}
+				// Out of fds, socket buffers or memory (socket.accept_starved),
+				// or an error accept() should not return: pause before the
+				// next try.
+				if socket.accept_starved(err) {
+					next_log = socket.note_accept_pause(err, next_log)
+				} else {
+					C.perror(c'accept')
+				}
+				time.sleep(socket.accept_pause)
+				// Out of fds, macOS closes the connection accept() had no fd
+				// for, where Linux keeps it queued: every failed try costs a
+				// waiting client. So no accept() until an fd can be had, and
+				// the clients in the backlog wait there, as on Linux. The
+				// probe opens a file of its own: the listener is not touched,
+				// since Server.shutdown() may close it meanwhile.
+				for err == C.EMFILE || err == C.ENFILE {
+					spare := C.open(c'/dev/null', C.O_RDONLY)
+					if spare >= 0 {
+						C.close(spare)
+						break
+					}
+					if C.errno != C.EMFILE && C.errno != C.ENFILE {
+						break
+					}
+					next_log = socket.note_accept_pause(err, next_log)
+					time.sleep(socket.accept_pause)
+				}
+				break
+			}
+			// Enforce max_connections: refuse (close immediately) once at the cap.
+			if limits.max_connections > 0
+				&& stdatomic.load_i64(&active_conns.n) >= i64(limits.max_connections) {
+				socket.close_socket(client_fd)
+				continue
+			}
+			// Disable Nagle so small responses are not delayed (parity with Linux).
+			socket.set_tcp_nodelay(client_fd)
+
+			target_kq := worker_kqs[worker_idx]
+			worker_idx = (worker_idx + 1) % worker_kqs.len
+
+			// Count BEFORE registering: once the fd is in the worker's kqueue
+			// that worker may serve and close it (decrementing) at any moment.
+			stdatomic.add_i64(&active_conns.n, 1)
+			if kqueue.add_conn_to_kqueue(target_kq, client_fd, birth) < 0 {
+				// Nothing was registered: the connection is still this thread's.
+				stdatomic.add_i64(&active_conns.n, -1)
+				socket.close_socket(client_fd)
 			}
 		}
+	}
+}
+
+// stop_accepting ends the accept loop once the listener is gone. run() still
+// blocks, as it always has: the documented way out is Server.shutdown() and
+// then exit() from another thread, and run() returning on the main thread
+// would end the process before that drain. So it closes the acceptor's kqueue
+// and parks the thread, with no wake-ups.
+@[noreturn]
+fn stop_accepting(main_kq int) {
+	C.close(main_kq)
+	for {
+		C.pause()
 	}
 }
 
 // run_kqueue_backend is the macOS backend behind Server.run (call that
 // instead): the calling thread accepts and hands each connection round-robin
 // to one kqueue per worker thread (threads.len). It prints the listening line
-// and calls after_server_start, then blocks for good, even after
-// Server.shutdown. It returns at once, without reporting an error, when a
-// kqueue cannot be created (#298). No max_connections or timeouts yet (#154).
-pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, mut threads []thread) {
+// and calls after_server_start, then blocks for good: after Server.shutdown
+// the acceptor parks. It returns only if waiting on the acceptor's kqueue
+// fails; exit(1), after perror, when a kqueue cannot be created or the
+// listener cannot be registered.
+pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, active_conns &core.Counter, mut threads []thread) {
+	// create_kqueue_fd and add_fd_to_kqueue report their own failure (perror).
 	main_kq := kqueue.create_kqueue_fd()
 	if main_kq < 0 {
-		return
+		socket.close_socket(socket_fd)
+		exit(1)
 	}
 	if kqueue.add_fd_to_kqueue(main_kq, socket_fd, kqueue.evfilt_read) < 0 {
 		C.close(main_kq)
-		return
+		socket.close_socket(socket_fd)
+		exit(1)
 	}
 
 	// Worker count = the thread array new_server sized from config.workers.
@@ -73,19 +158,21 @@ pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () 
 	for i in 0 .. n_workers {
 		kq := kqueue.create_kqueue_fd()
 		if kq < 0 {
-			// Cleanup already created
 			for j in 0 .. i {
 				C.close(worker_kqs[j])
 			}
 			C.close(main_kq)
-			return
+			socket.close_socket(socket_fd)
+			exit(1)
 		}
 		worker_kqs[i] = kq
 
-		// One worker loop for every handler: it owns a watch registry and resumes
-		// parked requests when a watched fd fires (see async_darwin.c.v); a handler
-		// that never suspends just appends and returns .done.
-		threads[i] = spawn process_kqueue_worker(kq, handler, make_state, limits, inflight[i])
+		// One worker loop for every handler: it owns its connections' state and
+		// a watch registry, and resumes parked requests when a watched fd fires
+		// (see async_darwin.c.v); a handler that never suspends just appends
+		// and returns .done.
+		threads[i] = spawn process_kqueue_worker(kq, handler, make_state, limits, inflight[i],
+			active_conns)
 	}
 
 	println('listening on http://localhost:${port}/ (kqueue)')
@@ -94,7 +181,7 @@ pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () 
 	if after_server_start != unsafe { nil } {
 		after_server_start()
 	}
-	handle_accept_loop(socket_fd, main_kq, worker_kqs)
+	handle_accept_loop(socket_fd, main_kq, worker_kqs, limits, active_conns)
 }
 
 // run_selected_backend dispatches to the configured macOS backend. Defined per
@@ -104,7 +191,7 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 	match srv.io_multiplexing {
 		.kqueue {
 			run_kqueue_backend(srv.socket_fd, srv.handler, srv.make_state, srv.after_server_start,
-				srv.port, srv.limits, srv.inflight, mut threads)
+				srv.port, srv.limits, srv.inflight, srv.active_conns, mut threads)
 		}
 	}
 }
@@ -112,8 +199,8 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 // run starts the kqueue workers and serves on the calling thread: it prints
 // the listening line, calls after_server_start, then accepts, and does not
 // return after shutdown(): once shutdown() has drained, end the process with
-// exit() (see examples/graceful_shutdown). It returns at once, without
-// reporting an error, when a kqueue cannot be created (#298).
+// exit() (see examples/graceful_shutdown). It ends the process itself, with
+// exit(1) after reporting why, when a kqueue cannot be created.
 pub fn (mut srv Server) run() {
 	run_selected_backend(srv, mut srv.threads)
 }

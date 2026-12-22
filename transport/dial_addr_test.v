@@ -123,7 +123,10 @@ fn test_ip_addr() {
 	}
 }
 
-#include <malloc.h>
+// glibc's malloc statistics: <malloc.h> and mallinfo2 exist on Linux only.
+$if linux {
+	#include <malloc.h>
+}
 
 struct C.mallinfo2 {
 	uordblks u64
@@ -131,6 +134,17 @@ struct C.mallinfo2 {
 }
 
 fn C.mallinfo2() C.mallinfo2
+
+// heap_bytes is how many bytes malloc has handed out and not had back; 0 where
+// there are no such statistics, and the check below then skips.
+fn heap_bytes() i64 {
+	$if linux {
+		mi := C.mallinfo2()
+		return i64(mi.uordblks) + i64(mi.hblkhd)
+	} $else {
+		return 0
+	}
+}
 
 // A failed dial allocates nothing (an error string per failed dial would leak
 // under -gc none): 10,000 failed dials leave the heap where it was. Run with
@@ -155,8 +169,7 @@ fn test_failed_dial_allocates_nothing() {
 	}
 	bad.data[0] = u8(C.AF_INET)
 	assert dial_addr(&bad, TcpOpts{}) == -C.EINVAL
-	mi0 := C.mallinfo2()
-	heap0 := i64(mi0.uordblks) + i64(mi0.hblkhd)
+	heap0 := heap_bytes()
 	if heap0 == 0 {
 		return
 	}
@@ -168,7 +181,6 @@ fn test_failed_dial_allocates_nothing() {
 			assert false
 		}
 	}
-	mi1 := C.mallinfo2()
-	growth := i64(mi1.uordblks) + i64(mi1.hblkhd) - heap0
+	growth := heap_bytes() - heap0
 	assert growth < 1024, 'the heap grew ${growth} bytes over 10000 failed dials'
 }

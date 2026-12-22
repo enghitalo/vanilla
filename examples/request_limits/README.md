@@ -130,8 +130,7 @@ its deadline.
   (for a handler that hands its fd to another thread to stream, see
   [examples/video_stream](../video_stream/)).
 - **Free when off.** Every field defaults to `0` (unlimited); with no timeout
-  set there are no clock reads and no sweep. The kqueue (macOS) backend does
-  not yet enforce `max_connections` or the timeouts.
+  set there are no clock reads and no sweep.
 - The handler appends a `const` string with `core.append_str`: no
   allocation per request
   ([BEST_PRACTICES §3a](../../docs/BEST_PRACTICES.md#3a-static-responses--a-const-string-appended-with-coreappend_str)).

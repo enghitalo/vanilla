@@ -214,9 +214,12 @@ if begin_example simple3 examples/simple3/src; then
 fi
 
 # --- auth (bearer token flow) ---
+# The example refuses to start without a JWT_SECRET of at least 32 bytes, and
+# issues a token only for POST /token with the demo password as the body.
+export JWT_SECRET="${JWT_SECRET:-$(openssl rand -base64 32)}"
 if begin_example auth examples/auth/src; then
-	check auth "GET /token" 200 "$BASE/token"
-	TOKEN=$(curl -s --max-time 10 "$BASE/token" | /usr/bin/python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
+	check auth "GET /token" 405 "$BASE/token"
+	TOKEN=$(curl -s --max-time 10 -X POST --data 'correct horse battery staple' "$BASE/token" | /usr/bin/python3 -c 'import sys,json;print(json.load(sys.stdin).get("token",""))' 2>/dev/null)
 	if [ -n "${TOKEN:-}" ]; then
 		check auth "GET /protected (token)" 200 -H "Authorization: Bearer $TOKEN" "$BASE/protected"
 	else

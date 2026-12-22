@@ -14,7 +14,8 @@
 // helper and invoked per backend: epoll and io_uring under $if linux (those
 // enum values exist only there; io_uring additionally self-skips at runtime
 // where io_uring_setup is sandboxed, e.g. GitHub's hosted runners), iocp under
-// $if windows. On other platforms every test is a no-op.
+// $if windows, kqueue under $if macos. On other platforms every test is a
+// no-op.
 //
 // Standalone on purpose: vtest imports server, so this file lives outside
 // that module (no import cycle) and uses only public API.
@@ -1964,5 +1965,110 @@ fn test_poll_expect_100_continue() ! {
 		$if vanilla_poll ? {
 			check_expect_100_continue(.poll)!
 		}
+	}
+}
+
+// --- kqueue (macOS) ---------------------------------------------------------
+// The same backend-agnostic checks, against the macOS kqueue backend
+// (vanilla#154). On macOS `IOBackend` has the single member `kqueue` (= 0), so
+// the casts keep this file compiling on every OS, as for iocp above.
+
+fn test_kqueue_large_upload_drain() ! {
+	$if macos {
+		check_large_upload_drain(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_streamed_body_over_max_body_bytes() ! {
+	$if macos {
+		check_streamed_body_over_max_body_bytes(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_pipelining_and_framing() ! {
+	$if macos {
+		check_pipelining_and_framing(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_max_connections() ! {
+	$if macos {
+		check_max_connections(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_read_timeout() ! {
+	$if macos {
+		check_read_timeout(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_silent_conn_timeout() ! {
+	$if macos {
+		check_silent_conn_timeout(unsafe { server.IOBackend(0) }, server.Limits{
+			read_timeout_ms: 400
+		})!
+		check_silent_conn_timeout(unsafe { server.IOBackend(0) }, server.Limits{
+			idle_timeout_ms: 400
+		})!
+	}
+}
+
+fn test_kqueue_idle_keepalive_timeout() ! {
+	$if macos {
+		check_idle_keepalive_timeout(unsafe { server.IOBackend(0) }, server.Limits{
+			read_timeout_ms: 400
+		})!
+		check_idle_keepalive_timeout(unsafe { server.IOBackend(0) }, server.Limits{
+			idle_timeout_ms: 400
+		})!
+	}
+}
+
+fn test_kqueue_idle_opt_out() ! {
+	$if macos {
+		check_idle_opt_out(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_reaped_slots_free_max_connections() ! {
+	$if macos {
+		check_reaped_slots_free_max_connections(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_keepalive_under_timeouts() ! {
+	$if macos {
+		check_keepalive_under_timeouts(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_first_byte_clears_idle() ! {
+	$if macos {
+		check_first_byte_clears_idle(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_idle_after_parked_write() ! {
+	$if macos {
+		check_idle_after_parked_write(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_graceful_shutdown() ! {
+	$if macos {
+		check_graceful_shutdown(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_half_close_after_request() ! {
+	$if macos {
+		check_half_close_after_request(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_expect_100_continue() ! {
+	$if macos {
+		check_expect_100_continue(unsafe { server.IOBackend(0) })!
 	}
 }

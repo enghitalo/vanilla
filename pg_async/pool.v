@@ -40,8 +40,9 @@ const rollback_timeout = u64(5 * time.second)
 // event_loop.watch_fd_persistent, several requests on one fd when they
 // pipeline. The epoll worker (plain HTTP and HTTPS) and io_uring keep such an
 // fd open when a parked client leaves, and run every request parked on it.
-// kqueue does neither (it closes the fd, and keeps one watch per fd), and IOCP
-// and poll cannot park a request. start_maintenance, park deadlines and
+// kqueue keeps it open too, but parks one request per fd: use acquire() there,
+// not acquire_pipelined() (a second request parking on the fd is closed).
+// IOCP and poll cannot park a request. start_maintenance, park deadlines and
 // PgConn.cancel need the epoll worker.
 pub struct PgPool {
 mut:
