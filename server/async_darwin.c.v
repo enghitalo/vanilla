@@ -204,9 +204,13 @@ mut:
 	// The last watch of the running tombstone armed nothing: it tried to step
 	// away, which is not "it waits on" (run_orphan).
 	orphan_refused bool
-	drain_fd       int       = -1
-	batch          &C.kevent = unsafe { nil }
-	batch_len      int
+	// The request whose continuation is running made a watch, armed or
+	// refused: one that suspends with none armed tried to step away, which
+	// is not "it watched nothing" (resume, stays_head).
+	watch_tried bool
+	drain_fd    int       = -1
+	batch       &C.kevent = unsafe { nil }
+	batch_len   int
 	// Park deadlines (park_deadline_darwin.c.v). timers is the heap of the
 	// armed ones; park_ns is Limits.park_timeout_ms in ns (0 = none). park_fd
 	// and park_ms are the connection and the deadline (EventLoop.timeout_ms) of
@@ -1248,6 +1252,9 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 	earlier := ev.last_watched
 	ev.last_watched = -1
 	orphan := client_fd == kq_watch_orphaned // run_orphan's EventLoop
+	if client_fd >= 0 {
+		w.watch_tried = true
+	}
 	if ext_fd < 0 {
 		if orphan {
 			w.orphan_refused = true
@@ -1358,10 +1365,13 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 	w.watches[ext_fd].udata = udata
 	w.watches[ext_fd].writable = writable
 	w.watches[ext_fd].armed = true
-	if holder == kq_watch_free {
+	if holder == kq_watch_free || w.watches[ext_fd].queue.len == 0 {
+		// Nobody else waits on it: the fd is what this watch says it is, also
+		// for a head that watches its number again (a fd of its own may have
+		// got a pooled one's number).
 		w.watches[ext_fd].persistent = ev.persistent
 	} else if ev.persistent {
-		w.watches[ext_fd].persistent = true // sticky while the fd has waiters
+		w.watches[ext_fd].persistent = true // sticky while others wait on the fd
 	}
 	ev.last_watched = ext_fd
 	if client_fd >= 0 {
@@ -1516,15 +1526,22 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	// response, another client's. The gate is closed around the call:
 	// queue_file refuses, and the continuation writes its body itself.
 	core.set_queue_file_allowed(false)
-	w.run_src = ext_fd // a waiter behind the head runs here too: gave_up tells
+	if w.watches[ext_fd].client_fd == fd {
+		// The head's run. Not a waiter's behind it, whose park timed out: a
+		// watch it makes on ext_fd for another caller queues.
+		w.run_src = ext_fd
+	}
+	w.watch_tried = false
 	step := call_wake(cont, mut cs.write_buf, ext_fd, ready_err, udata, w.state, mut event_loop)
 	w.run_src = -1
 	core.set_queue_file_allowed(true)
 	mut armed := event_loop.last_watched
 	w.take_takeover(mut cs, step) // an upgrade whose handler parked first
-	if armed < 0 && step == .suspend && w.stays_head(ext_fd, fd, timed_out, ready_err) {
+	if armed < 0 && step == .suspend && !w.watch_tried
+		&& w.stays_head(ext_fd, fd, timed_out, ready_err) {
 		// It watched nothing, with others waiting behind it: it keeps its
-		// place, and its fd is armed again for it.
+		// place, and its fd is armed again for it. Not after a watch that
+		// was refused: it read its reply and tried to step away.
 		armed = ext_fd
 	} else if armed != ext_fd {
 		// It stopped waiting on ext_fd. Before anything else is served: a

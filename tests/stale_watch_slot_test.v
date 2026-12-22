@@ -199,7 +199,7 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 		stdatomic.store_i64(&p.parks, parks + 1)
 		return .suspend
 	}
-	if req.len > 12 && req[5] == `g` { // GET /give-ready, /give-late, /give-pool
+	if req.len > 12 && req[5] == `g` { // GET /give-ready, /give-late, /give-pool, /give-swap
 		// A fd of the request's own, or a pooled one (a payload marks it),
 		// that its continuation gives up.
 		fd := testkit.signal_fd(false)
@@ -209,6 +209,8 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 			event_loop.watch_fd(fd, .readable, give_up, unsafe { nil })
 		} else if req[10] == `l` {
 			event_loop.watch_fd_deadline(fd, .readable, give_up, unsafe { nil }, 20)
+		} else if req[10] == `s` {
+			event_loop.watch_fd_persistent(fd, .readable, swap, unsafe { nil })
 		} else {
 			event_loop.watch_fd_persistent_deadline(fd, .readable, give_up, voidptr(ss),
 				20)
@@ -350,6 +352,24 @@ fn give_up(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 		}
 	}
 	return .done
+}
+
+// swap is done with the pooled fd it waited on: it closes it, opens a fd of
+// its request's own, which gets the number (a backoff timer, a pipe), and
+// parks on that one with a plain watch_fd.
+fn swap(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	drain(ready_fd)
+	C.close(ready_fd)
+	fd := fd_numbered(ready_fd)
+	if fd < 0 {
+		core.append_str(mut out, ok_resp) // the number is taken: the test reports it
+		return .done
+	}
+	event_loop.watch_fd(fd, .readable, on_again, unsafe { nil })
+	mut p := unsafe { ss }
+	stdatomic.store_i64(&p.reused, 1)
+	stdatomic.store_i64(&p.again_fd, fd)
+	return .suspend
 }
 
 // in_background is the clientless watch on the fd give_up opened: it runs
@@ -784,6 +804,40 @@ fn check_background_watch_on_the_number_a_tombstone_closed(backend server.IOBack
 	handed_over_case(backend, 'pool')
 }
 
+// A request parked on a pooled fd (watch_fd_persistent) whose continuation
+// closes it, opens a fd of its own that gets the number, and parks on that
+// one with a plain watch_fd. The watch is the request's own now: when its
+// client leaves, the runtime closes the fd, as for any request-owned fd. A
+// slot that kept the pooled fd's mark left it open, as a tombstone.
+fn check_request_owned_fd_on_the_number_of_a_pooled_one(backend server.IOBackend) {
+	ss_reset(false)
+	mut h := start(backend, server.ServerConfig{})
+	defer {
+		h.stop()
+	}
+	c := tcp_socket()
+	tcp_connect(c, h.port())
+	send_str(c, 'GET /give-swap HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert wait_for(&ss.parks, 1), 'the request did not park'
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.shared_fd)))
+	swapped := wait_for(&ss.again_fd, 0)
+	own := int(stdatomic.load_i64(&ss.again_fd))
+	C.close(c) // the client leaves while its request is parked on its own fd
+	mut closed := false
+	deadline := time.sys_mono_now() + 3_000_000_000
+	for swapped && time.sys_mono_now() < deadline {
+		if C.fcntl(own, C.F_GETFD, 0) < 0 {
+			closed = true
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	report("request-owned fd on a pooled one's number")
+	assert swapped, 'interleaving not reached: the new fd did not get the number'
+	assert closed, "the fd of a request whose client left stayed open: its slot kept the pooled fd's mark"
+	assert old_runs() == 0
+}
+
 // --- kqueue (macOS) ----------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
 // this file compiling on Linux, where the member does not exist.
@@ -842,6 +896,12 @@ fn test_kqueue_background_watch_on_the_number_a_tombstone_closed() {
 	}
 }
 
+fn test_kqueue_request_owned_fd_on_the_number_of_a_pooled_one() {
+	$if macos {
+		check_request_owned_fd_on_the_number_of_a_pooled_one(unsafe { server.IOBackend(0) })
+	}
+}
+
 // --- epoll (Linux) -----------------------------------------------------------
 
 fn test_epoll_timed_out_continuation_closing_its_persistent_fd() {
@@ -889,5 +949,11 @@ fn test_epoll_background_watch_on_the_number_a_resumed_request_closed() {
 fn test_epoll_background_watch_on_the_number_a_timed_out_request_closed() {
 	$if linux {
 		check_background_watch_on_the_number_a_timed_out_request_closed(.epoll)
+	}
+}
+
+fn test_epoll_request_owned_fd_on_the_number_of_a_pooled_one() {
+	$if linux {
+		check_request_owned_fd_on_the_number_of_a_pooled_one(.epoll)
 	}
 }

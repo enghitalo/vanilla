@@ -100,8 +100,9 @@ fn (mut w KqWorker) rearm_head(ext_fd int) bool {
 }
 
 // stays_head keeps connection fd's request at the head of ext_fd's queue
-// when its continuation suspended without watching anything while others wait
-// behind it: its reply is not there yet, so no later one is, and its place
+// when its continuation suspended without watching anything (not: having
+// tried to, and been refused; resume tells, by KqWorker.watch_tried) while
+// others wait behind it: its reply is not there yet, so no later one is, and its place
 // given up would hand that reply to the next waiter. The fd is armed again
 // for it, with the continuation it had, as for a tombstone (run_orphan), and
 // as the epoll worker's drain_pipelined keeps such a head parked. It gets

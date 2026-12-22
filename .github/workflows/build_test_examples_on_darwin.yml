@@ -202,8 +202,11 @@ jobs:
         run: |
           v test tests/pg_async_e2e_test.v
           v test tests/pg_async_cancel_test.v
+      # late_detach's re-dial case needs the fake PostgreSQL too.
       - name: Closed watch fds on kqueue
         shell: bash
+        env:
+          VANILLA_REQUIRE_FAKE_PG: 1
         run: |
           v test tests/late_detach_test.v
           v test tests/stale_watch_slot_test.v
