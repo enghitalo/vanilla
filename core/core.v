@@ -175,7 +175,7 @@ pub mut:
 	client_fd    int = -1 // plumbing: the client whose request parks on the next watch_fd (-1 = clientless background watch)
 	loop_fd      int     // plumbing: the worker's event-loop fd (epoll on Linux, kqueue on macOS)
 	reactor      voidptr // plumbing: the worker's watch registry
-	last_watched int = -1 // plumbing: the fd passed to the most recent watch_fd()
+	last_watched int = -1 // plumbing: the fd the worker holds as this call's watch (what a request that suspends parks on), -1 when there is none
 	// persistent: set by watch_fd_persistent for the duration of the register
 	// call to flag the watched fd as a long-lived, caller-owned resource (e.g. a
 	// pooled DB connection). The runtime then must NOT close that fd if the
@@ -242,9 +242,10 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // calling watch_fd, return .suspend. The park is bounded by
 // Limits.park_timeout_ms when that is set (see watch_fd_deadline).
 // A fd below 0 (a timer or a pipe that failed to open) is no watch: nothing is
-// armed, and a watch the same call made before it is not ended. On the kqueue
-// worker the request still parks on that earlier watch; the epoll worker
-// takes the call as having armed nothing.
+// armed. Check the fd before the call and answer without suspending when
+// there is none: what becomes of a watch the same call made before it, and of
+// a request that then suspends, differs between backends (the kqueue worker
+// keeps the earlier watch and parks the request on it).
 pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.timeout_ms = 0
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)

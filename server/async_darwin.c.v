@@ -210,8 +210,8 @@ mut:
 	// kqueue may still have its event (event_pending).
 	run_src     int = -1
 	orphan_step int = -1
-	// The last watch of the running tombstone armed nothing: it tried to step
-	// away, which is not "it waits on" (run_orphan).
+	// The running tombstone's last watch was refused and no watch of the run
+	// stands: it tried to step away, which is not "it waits on" (run_orphan).
 	orphan_refused bool
 	// The request whose continuation is running made a watch, armed or
 	// refused: one that suspends with none armed tried to step away, which
