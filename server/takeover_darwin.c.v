@@ -14,7 +14,9 @@
 // write deadline and the watch/park/resume runtime are those of
 // async_darwin.c.v (serve, end_burst, flush, resume), which ask
 // `cs.takeover != nil` where the two differ. So every byte of a connection
-// goes through one recv and one send, whoever frames it. The differences:
+// goes through one recv and one send (conn_recv / conn_send), whoever frames
+// it, and an HTTPS connection's new protocol runs inside its TLS session
+// (tls_darwin.c.v). The differences:
 //   • its bytes are not HTTP: no request framing, no 100 Continue, no 408,
 //     no streamed body, and its buffer grows by doubling up to the request
 //     ceiling (Limits.max_request_bytes), where a frame that still does not

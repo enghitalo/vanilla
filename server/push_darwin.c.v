@@ -6,7 +6,9 @@
 // connection stays in takeover mode the whole time: it keeps reading client
 // frames, it is not parked (it holds no in-flight count, so
 // Server.shutdown(grace) does not wait for it), and the wake fn runs on the
-// same thread as its ConnHandler, never at the same time.
+// same thread as its ConnHandler, never at the same time. What a wake fn
+// appends is sent by the connection's flush, so on an HTTPS connection it
+// goes through the TLS session like every other byte.
 //
 // A ConnHandle carries the fd and the connection's id (KqConn.conn_id, which
 // no other connection gets), so a post for a connection that is gone, its
