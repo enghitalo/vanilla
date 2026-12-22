@@ -375,11 +375,13 @@ huge pages are `always`, RSS moves in 2 MiB steps with no allocation at all
 
 ## 8. TLS and kTLS
 
-- TLS is served by the **epoll** backend only, and only in a build with
-  `-d vanilla_tls`. `new_server` refuses a `tls_config` on every other
-  backend (io_uring, poll, kqueue, IOCP). HTTPS connections run on the same
-  epoll worker as plain ones, with the same buffers, limits and async
-  features.
+- TLS is served by the **epoll** backend (Linux) and the **kqueue** backend
+  (macOS), and only in a build with `-d vanilla_tls`. `new_server` refuses a
+  `tls_config` on every other backend (io_uring, poll, IOCP). HTTPS
+  connections run on the same worker as plain ones, with the same buffers,
+  limits and async features. The rest of this section is Linux: macOS has no
+  kernel TLS, so the kqueue worker keeps every connection on userspace Mbed
+  TLS.
 - **Handshakes in parallel** need Mbed TLS built with `MBEDTLS_THREADING_C`
   and `MBEDTLS_THREADING_PTHREAD`. Distro packages usually are not, and then
   every worker takes turns in the crypto library. The server says so at

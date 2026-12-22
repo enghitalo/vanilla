@@ -15,6 +15,9 @@ env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
   HOMEBREW_NO_ANALYTICS: 1
+  # The Mbed TLS 4 release the `tls` job builds: the same tag as the Linux TLS
+  # lane (tls_backend.yml). Bump both together; the cache key follows it.
+  MBEDTLS_TAG: v4.2.0
 
 # A new push to a pull request cancels that PR's run still in progress, so
 # superseded commits don't queue for the account's runners; on main every
@@ -99,8 +102,8 @@ jobs:
           v test $(pwd)/${{ matrix.folder }}
 
   # new_server's config checks on kqueue (no example lane runs server/ here):
-  # tls_config is refused instead of served as plaintext (#156), and the
-  # after_server_start hook fires once the server is accepting.
+  # tls_config is accepted (the kqueue worker serves HTTPS: the `tls` job
+  # below), and the after_server_start hook fires once the server is accepting.
   server-tests:
     runs-on: macos-latest
     name: server/server_test.v
@@ -160,3 +163,99 @@ jobs:
         shell: bash
         run: |
           v test transport/
+
+  # HTTPS on the kqueue worker (server/tls_darwin.c.v): the only macOS job that
+  # builds with `-d vanilla_tls`; every other one compiles the TLS stub. The
+  # suites are the Linux TLS lane's (tls_backend.yml), running their
+  # test_kqueue_* cases: userspace Mbed TLS only, macOS has no kernel TLS.
+  # Mbed TLS 4 is built from the pinned tag and cached (Homebrew's formula
+  # follows the newest release). Static libraries: the shared build's
+  # libmbedcrypto.dylib keeps an @rpath install name that a plain
+  # `-L/usr/local/lib -lmbedcrypto` link cannot load at run time.
+  # `-cc clang`: V's bundled tcc cannot link the static libraries, and falls
+  # back to cc after a failed attempt per test file.
+  tls:
+    runs-on: macos-latest
+    name: tests/ (HTTPS on kqueue, -d vanilla_tls)
+    timeout-minutes: 30 # also covers a cold Mbed TLS build
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up V
+        uses: vlang/setup-v@v1.7
+        with:
+          version-file: .v-version
+          clean: false
+      - name: Remove Vlang folder to avoid conflicts
+        shell: bash
+        run: |
+          rm -rf -v ./vlang || true
+      - name: Cache Mbed TLS ${{ env.MBEDTLS_TAG }}
+        id: mbedtls-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/mbedtls-stage
+          key: mbedtls-${{ env.MBEDTLS_TAG }}-static-${{ runner.os }}-${{ runner.arch }}
+      - name: Build Mbed TLS ${{ env.MBEDTLS_TAG }} from source
+        if: steps.mbedtls-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          # A tag checkout (unlike the release tarball) lacks the generated
+          # sources; the generators need jinja2 + jsonschema, in a venv (the
+          # runner's Python refuses a global pip install).
+          python3 -m venv "$RUNNER_TEMP/mbedtls-venv"
+          "$RUNNER_TEMP/mbedtls-venv/bin/pip" install jinja2 jsonschema
+          git clone --depth 1 --recursive -b "$MBEDTLS_TAG" \
+            https://github.com/Mbed-TLS/mbedtls "$RUNNER_TEMP/mbedtls"
+          cmake -S "$RUNNER_TEMP/mbedtls" -B "$RUNNER_TEMP/mbedtls/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF \
+            -DUSE_SHARED_MBEDTLS_LIBRARY=OFF -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
+            -DPython3_EXECUTABLE="$RUNNER_TEMP/mbedtls-venv/bin/python3" \
+            -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib
+          cmake --build "$RUNNER_TEMP/mbedtls/build" -j"$(sysctl -n hw.ncpu)"
+          DESTDIR="$HOME/mbedtls-stage" cmake --install "$RUNNER_TEMP/mbedtls/build"
+      # Where tls/tls_mbedtls_d_vanilla_tls.c.v looks: -I/usr/local/include
+      # -L/usr/local/lib -lmbedtls -lmbedx509 -lmbedcrypto.
+      - name: Install Mbed TLS into /usr/local
+        shell: bash
+        run: |
+          sudo mkdir -p /usr/local/include /usr/local/lib
+          sudo cp -R "$HOME/mbedtls-stage/usr/local/." /usr/local/
+          grep -m1 'define MBEDTLS_VERSION_STRING ' /usr/local/include/mbedtls/build_info.h
+          ls -l /usr/local/lib/libmbedtls.a /usr/local/lib/libmbedx509.a /usr/local/lib/libmbedcrypto.a
+      # The upstream default config has no MBEDTLS_THREADING_C: tls/ checks
+      # the shim serializes the crypto calls of that build.
+      - name: tls/ module tests
+        shell: bash
+        run: |
+          v -cc clang -d vanilla_tls -d vanilla_expect_serialized_crypto test tls/
+      - name: TLS timeouts on kqueue
+        shell: bash
+        run: |
+          v -cc clang -d vanilla_tls test tests/tls_timeouts_test.v
+      - name: TLS pipelining on kqueue
+        shell: bash
+        run: |
+          v -cc clang -d vanilla_tls test tests/tls_pipelining_test.v
+      - name: TLS multi-worker on kqueue
+        shell: bash
+        run: |
+          v -cc clang -d vanilla_tls test tests/tls_workers_test.v
+      - name: TLS async on kqueue (suspend, .close, uploads)
+        shell: bash
+        run: |
+          v -cc clang -d vanilla_tls test tests/tls_async_test.v
+      - name: Static files over HTTPS on kqueue
+        shell: bash
+        run: |
+          v -cc clang -d vanilla_tls test tests/tls_static_test.v
+      # No allocation per request on the TLS path: the heap does not grow
+      # under -gc none.
+      - name: Static files over HTTPS on kqueue, -gc none (leak check)
+        shell: bash
+        run: |
+          v -cc clang -gc none -d vanilla_tls test tests/tls_static_test.v
+      - name: HTTPS example e2e
+        shell: bash
+        run: |
+          v -cc clang -d vanilla_tls test examples/https/src
