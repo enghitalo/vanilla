@@ -719,9 +719,14 @@ mut:
 }
 
 // start_fake_pg launches tests/testdata/fake_pg.py on an ephemeral port, or
-// returns none (the test then skips) when python3 is not installed.
+// returns none (the test then skips) when python3 is not installed. With
+// VANILLA_REQUIRE_FAKE_PG set (CI) a missing python3 is a failure instead.
 fn start_fake_pg() ?FakePg {
 	python := os.find_abs_path_of_executable('python3') or {
+		if os.getenv('VANILLA_REQUIRE_FAKE_PG') != '' {
+			// CI: the case must run (as testkit.fake_pg_available has it).
+			panic('VANILLA_REQUIRE_FAKE_PG is set but python3 is not on PATH')
+		}
 		eprintln('late_detach pg case: python3 not found, skipping')
 		return none
 	}
