@@ -42,8 +42,8 @@ const rollback_timeout = u64(5 * time.second)
 // fd open when a parked client leaves, and run every request parked on it.
 // kqueue keeps it open too, but parks one request per fd: use acquire() there,
 // not acquire_pipelined() (a second request parking on the fd is closed).
-// IOCP and poll cannot park a request. start_maintenance, park deadlines and
-// PgConn.cancel need the epoll worker.
+// IOCP and poll cannot park a request. Park deadlines need the epoll or the
+// kqueue worker; start_maintenance and PgConn.cancel the epoll worker.
 pub struct PgPool {
 mut:
 	conns []PgConn

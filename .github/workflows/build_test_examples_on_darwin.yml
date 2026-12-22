@@ -150,6 +150,13 @@ jobs:
         shell: bash
         run: |
           v test tests/watch_park_test.v
+      # The watch runtime's own suites: park deadlines (the e2e checks, and
+      # the worker's deadline heap).
+      - name: Park deadlines on kqueue
+        shell: bash
+        run: |
+          v test tests/park_deadline_test.v
+          v test server/kqueue_park_timer_test.v
       - name: Out of fds on kqueue
         shell: bash
         run: |

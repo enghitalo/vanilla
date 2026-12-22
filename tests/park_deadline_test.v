@@ -1,5 +1,6 @@
-// vtest build: linux
-// Park deadlines (vanilla#200) on the epoll worker. A request parked on
+// vtest build: !windows
+// Park deadlines (vanilla#200) on the two workers that enforce them: epoll on
+// Linux, kqueue on macOS. A request parked on
 // a watch whose fd never becomes ready (a hung database or upstream: here the
 // read end of a pipe nobody writes) used to wait forever, with every Limits
 // timeout set, because a parked request has no read, write or idle deadline.
@@ -18,10 +19,15 @@
 //     tombstone run, so the next request on that fd gets its own reply; also
 //     with a pipelined queue, where the slot that times out is not the head;
 //   * a continuation that re-arms on timeout keeps waiting, with a new deadline;
-//   * a taken-over connection parked with a deadline resumes its protocol;
+//   * a taken-over connection parked with a deadline resumes its protocol
+//     (epoll: kqueue has no connection takeover);
 //   * watch_fd_background arms a clientless watch from a handler;
 //   * io_uring: the deadline is not enforced and nothing breaks.
 // The shutdown drain bounded by a park deadline is in shutdown_drain_test.v.
+//
+// Each check is a check_*(backend) function with a test_kqueue_* and a
+// test_epoll_* wrapper, as in watch_park_test.v: only pipes and socketpairs
+// are watched, so the checks are the same on both.
 import server
 import core
 import sync.stdatomic
@@ -31,6 +37,7 @@ import testkit
 import vtest
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -40,6 +47,7 @@ fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.close(fd int) int
 fn C.vanilla_recv(fd int, buf voidptr, len u64, flags int) int
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
+fn C.fcntl(fd int, cmd int, arg int) int
 fn C.clock() i64
 
 const pd_504 = 'HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n'
@@ -86,7 +94,12 @@ fn pd_open() {
 	stdatomic.store_i64(&p.never_r, i64(fds[0]))
 	stdatomic.store_i64(&p.never_w, i64(fds[1]))
 	mut sv := [2]i32{}
-	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) == 0
+	// Non-blocking, as a pooled connection is: a continuation that finds no
+	// result yet watches again. (SOCK_NONBLOCK is Linux's; fcntl is portable.)
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	for end in sv {
+		C.fcntl(int(end), C.F_SETFL, C.fcntl(int(end), C.F_GETFL, 0) | C.O_NONBLOCK)
+	}
 	stdatomic.store_i64(&p.db0, i64(sv[0]))
 	stdatomic.store_i64(&p.db1, i64(sv[1]))
 	pd_reset()
@@ -334,9 +347,9 @@ fn pd_write(p &i64, s string) {
 // The issue's Limits, every timeout 300 ms, plus park_timeout_ms 300: the
 // parked request gets the continuation's 504 at ~300 ms (the heap fires
 // within a millisecond or so; the slack is for loaded CI), once.
-fn test_epoll_park_timeout_answers_hung_park() ! {
+fn check_park_timeout_answers_hung_park(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{
+	mut h := vtest.start(pd_config(backend, server.Limits{
 		read_timeout_ms:  300
 		write_timeout_ms: 300
 		idle_timeout_ms:  300
@@ -363,9 +376,9 @@ fn test_epoll_park_timeout_answers_hung_park() ! {
 
 // A per-watch deadline needs no Limits at all: the default config runs no
 // sweep and no batch clock, and the park still times out.
-fn test_epoll_watch_deadline_fires_with_default_limits() ! {
+fn check_watch_deadline_fires_with_default_limits(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{}))!
+	mut h := vtest.start(pd_config(backend, server.Limits{}))!
 	defer {
 		h.stop()
 		pd_close()
@@ -389,9 +402,9 @@ fn test_epoll_watch_deadline_fires_with_default_limits() ! {
 
 // park_timeout_ms 0, every other timeout set (the issue's measurement): the
 // park still has no deadline. No answer, the connection open.
-fn test_epoll_park_timeout_zero_keeps_parks_unbounded() ! {
+fn check_park_timeout_zero_keeps_parks_unbounded(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{
+	mut h := vtest.start(pd_config(backend, server.Limits{
 		read_timeout_ms:  300
 		write_timeout_ms: 300
 		idle_timeout_ms:  300
@@ -412,9 +425,9 @@ fn test_epoll_park_timeout_zero_keeps_parks_unbounded() ! {
 }
 
 // A negative per-watch deadline exempts the park from park_timeout_ms.
-fn test_epoll_negative_watch_deadline_exempts_park() ! {
+fn check_negative_watch_deadline_exempts_park(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{
+	mut h := vtest.start(pd_config(backend, server.Limits{
 		park_timeout_ms: 200
 	}))!
 	defer {
@@ -441,9 +454,9 @@ fn test_epoll_negative_watch_deadline_exempts_park() ! {
 // A request-owned fd that becomes ready after its park timed out: the
 // continuation does not run again (it ran once, timed out), the late
 // readiness does not spin the worker, and the connection keeps serving.
-fn test_epoll_late_readiness_wakes_nothing() ! {
+fn check_late_readiness_wakes_nothing(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{}))!
+	mut h := vtest.start(pd_config(backend, server.Limits{}))!
 	defer {
 		h.stop()
 		pd_close()
@@ -473,9 +486,9 @@ fn test_epoll_late_readiness_wakes_nothing() ! {
 // A persistent (pooled) fd: the request times out with the reply still due.
 // When it arrives, the tombstone run consumes it (not the client: no second
 // response), and the next request parked on the same fd gets its own reply.
-fn test_epoll_persistent_late_reply_is_drained_in_order() ! {
+fn check_persistent_late_reply_is_drained_in_order(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{}))!
+	mut h := vtest.start(pd_config(backend, server.Limits{}))!
 	defer {
 		h.stop()
 		pd_close()
@@ -504,9 +517,9 @@ fn test_epoll_persistent_late_reply_is_drained_in_order() ! {
 // A background watch armed from a tombstone run (pg_async cancels from a
 // continuation; a tombstone run is one) is a watch of its own: it is not
 // taken for the tombstone's re-arm, and its continuation runs.
-fn test_epoll_background_watch_from_a_tombstone_run() ! {
+fn check_background_watch_from_a_tombstone_run(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{}))!
+	mut h := vtest.start(pd_config(backend, server.Limits{}))!
 	defer {
 		h.stop()
 		pd_close()
@@ -528,9 +541,9 @@ fn test_epoll_background_watch_from_a_tombstone_run() ! {
 // with 200 ms. B times out while A heads the queue: B's slot stays as a
 // tombstone, so when the "DB" answers A then B, A gets A, B's result is
 // consumed and dropped, and a later request C gets C.
-fn test_epoll_pipelined_slot_times_out_behind_the_head() ! {
+fn check_pipelined_slot_times_out_behind_the_head(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{}))!
+	mut h := vtest.start(pd_config(backend, server.Limits{}))!
 	defer {
 		h.stop()
 		pd_close()
@@ -566,9 +579,9 @@ fn test_epoll_pipelined_slot_times_out_behind_the_head() ! {
 
 // A continuation that re-arms on timeout keeps waiting, with a new deadline:
 // two timeouts of 150 ms, then the 504.
-fn test_epoll_rearm_on_timeout_keeps_waiting() ! {
+fn check_rearm_on_timeout_keeps_waiting(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{}))!
+	mut h := vtest.start(pd_config(backend, server.Limits{}))!
 	defer {
 		h.stop()
 		pd_close()
@@ -589,13 +602,13 @@ fn test_epoll_rearm_on_timeout_keeps_waiting() ! {
 // A taken-over connection parked with a deadline: the timeout continuation's
 // bytes go out and the protocol carries on. Takeover is inert under tcc
 // (#173): gcc/clang only.
-fn test_epoll_takeover_park_deadline() ! {
+fn check_takeover_park_deadline(backend server.IOBackend) ! {
 	$if tinyc {
 		eprintln('[test] takeover is inert under tcc; skipping')
 		return
 	}
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{}))!
+	mut h := vtest.start(pd_config(backend, server.Limits{}))!
 	defer {
 		h.stop()
 		pd_close()
@@ -615,9 +628,9 @@ fn test_epoll_takeover_park_deadline() ! {
 
 // watch_fd_background: a handler arms a clientless watch and answers at once;
 // the background continuation runs when its fd is ready.
-fn test_epoll_background_watch_from_a_handler() ! {
+fn check_background_watch_from_a_handler(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.epoll, server.Limits{}))!
+	mut h := vtest.start(pd_config(backend, server.Limits{}))!
 	defer {
 		h.stop()
 		pd_close()
@@ -637,16 +650,11 @@ fn test_epoll_background_watch_from_a_handler() ! {
 
 // --- io_uring -------------------------------------------------------------------
 // Deadlines are not enforced there: a deadline park is a plain park (it
-// resumes on readiness), and watch_fd_background arms nothing. Self-skipping
-// where io_uring_setup is blocked or VANILLA_NO_IOURING is set.
+// resumes on readiness), and watch_fd_background arms nothing.
 
-fn test_iouring_deadline_is_a_plain_watch() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
-		return
-	}
+fn check_deadline_is_a_plain_watch(backend server.IOBackend) ! {
 	pd_open()
-	mut h := vtest.start(pd_config(.io_uring, server.Limits{
+	mut h := vtest.start(pd_config(backend, server.Limits{
 		park_timeout_ms: 100
 	}))!
 	defer {
@@ -669,4 +677,131 @@ fn test_iouring_deadline_is_a_plain_watch() ! {
 	}
 	got2 := testkit.fd_read_until(fd2, '\r\n\r\n0', 2000)
 	assert got2.ends_with('\r\n\r\n0'), 'io_uring armed a background watch: ${got2}'
+}
+
+// --- kqueue (macOS) ----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on every OS (tests/watch_park_test.v does the same).
+
+fn test_kqueue_park_timeout_answers_hung_park() ! {
+	$if macos {
+		check_park_timeout_answers_hung_park(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_watch_deadline_fires_with_default_limits() ! {
+	$if macos {
+		check_watch_deadline_fires_with_default_limits(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_park_timeout_zero_keeps_parks_unbounded() ! {
+	$if macos {
+		check_park_timeout_zero_keeps_parks_unbounded(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_negative_watch_deadline_exempts_park() ! {
+	$if macos {
+		check_negative_watch_deadline_exempts_park(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_late_readiness_wakes_nothing() ! {
+	$if macos {
+		check_late_readiness_wakes_nothing(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_persistent_late_reply_is_drained_in_order() ! {
+	$if macos {
+		check_persistent_late_reply_is_drained_in_order(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_rearm_on_timeout_keeps_waiting() ! {
+	$if macos {
+		check_rearm_on_timeout_keeps_waiting(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_park_timeout_answers_hung_park() ! {
+	$if linux {
+		check_park_timeout_answers_hung_park(.epoll)!
+	}
+}
+
+fn test_epoll_watch_deadline_fires_with_default_limits() ! {
+	$if linux {
+		check_watch_deadline_fires_with_default_limits(.epoll)!
+	}
+}
+
+fn test_epoll_park_timeout_zero_keeps_parks_unbounded() ! {
+	$if linux {
+		check_park_timeout_zero_keeps_parks_unbounded(.epoll)!
+	}
+}
+
+fn test_epoll_negative_watch_deadline_exempts_park() ! {
+	$if linux {
+		check_negative_watch_deadline_exempts_park(.epoll)!
+	}
+}
+
+fn test_epoll_late_readiness_wakes_nothing() ! {
+	$if linux {
+		check_late_readiness_wakes_nothing(.epoll)!
+	}
+}
+
+fn test_epoll_persistent_late_reply_is_drained_in_order() ! {
+	$if linux {
+		check_persistent_late_reply_is_drained_in_order(.epoll)!
+	}
+}
+
+fn test_epoll_background_watch_from_a_tombstone_run() ! {
+	$if linux {
+		check_background_watch_from_a_tombstone_run(.epoll)!
+	}
+}
+
+fn test_epoll_pipelined_slot_times_out_behind_the_head() ! {
+	$if linux {
+		check_pipelined_slot_times_out_behind_the_head(.epoll)!
+	}
+}
+
+fn test_epoll_rearm_on_timeout_keeps_waiting() ! {
+	$if linux {
+		check_rearm_on_timeout_keeps_waiting(.epoll)!
+	}
+}
+
+fn test_epoll_takeover_park_deadline() ! {
+	$if linux {
+		check_takeover_park_deadline(.epoll)!
+	}
+}
+
+fn test_epoll_background_watch_from_a_handler() ! {
+	$if linux {
+		check_background_watch_from_a_handler(.epoll)!
+	}
+}
+
+// --- io_uring (Linux) --------------------------------------------------------
+// Self-skipping where io_uring_setup is blocked or VANILLA_NO_IOURING is set.
+
+fn test_iouring_deadline_is_a_plain_watch() ! {
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_deadline_is_a_plain_watch(.io_uring)!
+	}
 }

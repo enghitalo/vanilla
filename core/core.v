@@ -270,8 +270,8 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInte
 // chain, a reply that arrives in pieces) gets a fresh one, so pass the time
 // left to bound a whole request.
 //
-// Enforced by the epoll worker. Elsewhere (io_uring, kqueue) it is a
-// plain watch_fd: the deadline is not enforced and timed_out() stays false.
+// Enforced by the epoll and kqueue workers. On io_uring it is a plain
+// watch_fd: the deadline is not enforced and timed_out() stays false.
 // A clientless background watch (on_worker_start, watch_fd_background) has no
 // deadline.
 pub fn (mut event_loop EventLoop) watch_fd_deadline(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr, timeout_ms int) {
@@ -356,11 +356,11 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 // The epoll worker runs every tombstone so. On io_uring, a client that
 // disconnects while parked is noticed only when its request resumes, so that
 // run is a live one (.ready) whose answer fails to send, and no park times
-// out (deadlines are the epoll worker's); a park rejected there, or a
-// pipelined one that suspends without a watch, runs orphaned. The kqueue
+// out (deadlines are the epoll and kqueue workers'); a park rejected there,
+// or a pipelined one that suspends without a watch, runs orphaned. The kqueue
 // worker runs its tombstones so too: a client that left while parked on a
-// caller-owned fd, and a park its handler rejected (no park times out there
-// either). Always false outside a continuation.
+// caller-owned fd, a park its handler rejected, and a park that timed out.
+// Always false outside a continuation.
 @[inline]
 pub fn (event_loop &EventLoop) orphaned() bool {
 	return event_loop.reason == .orphaned
@@ -480,7 +480,7 @@ pub:
 	// the earliest, so it fires within ~1 ms of its time and needs no other
 	// timeout set. Read, write and idle deadlines never apply to a parked
 	// request, so without it a park waits as long as its fd does. 0 ⇒ none.
-	// Epoll worker only (io_uring and kqueue do not enforce it).
+	// Enforced by the epoll and kqueue workers (io_uring does not).
 	park_timeout_ms int
 }
 

@@ -28,8 +28,8 @@
 // a mark in its table slot until the batch ends (KqWorker.dead).
 //
 // Not here (see server/README.md): TLS, core.queue_file, connection takeover,
-// park deadlines, clientless watches, and more than one request parked on one
-// fd at a time.
+// clientless watches, and more than one request parked on one fd at a time.
+// Park deadlines are in park_deadline_darwin.c.v.
 
 module server
 
@@ -82,6 +82,7 @@ mut:
 	body_drain        i64 // >0 while a streamed large body is being discarded
 	drain_off         int // while body_drain > 0: where the streamed request's own held output (its reply, after its interim 100 if that is still unsent) starts in write_buf
 	awaiting_fd       int = -1 // the fd this connection's request is parked on (-1: not parked)
+	park_timer        int = -1 // while parked with a deadline: its slot in KqWorker.timers (park_deadline_darwin.c.v)
 	close_after_flush bool
 	sent_100          bool
 	idle              bool // read_deadline is an idle deadline (nothing of a request has arrived yet): the first byte clears it, expiry closes silently
@@ -133,6 +134,17 @@ mut:
 	orphan    bool
 	orphan_fd int = -1
 	scratch   []u8
+	// Park deadlines (park_deadline_darwin.c.v). timers is the heap of the
+	// armed ones; park_ns is Limits.park_timeout_ms in ns (0 = none). park_fd
+	// and park_ms are the connection and the deadline (EventLoop.timeout_ms) of
+	// the watch last armed for a request, which park reads when that request
+	// parks. timing_out tells resume that the park's deadline passed
+	// (on_park_timeout), not that its fd is ready.
+	timers     []KqTimer
+	park_ns    u64
+	park_fd    int = -1
+	park_ms    int
+	timing_out bool
 }
 
 // process_kqueue_worker is the worker loop (one per worker thread). Client
@@ -162,6 +174,9 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 	if idle_ms > 0 {
 		w.idle_ns = u64(idle_ms) * 1_000_000
 	}
+	if limits.park_timeout_ms > 0 {
+		w.park_ns = u64(limits.park_timeout_ms) * 1_000_000
+	}
 	// sweep_ms > 0 iff any timeout (read, write, idle) is on. With none set
 	// there are no clock reads, no sweep, and kevent() blocks without a timeout.
 	sweep_ms := limits.sweep_interval_ms()
@@ -175,12 +190,20 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		// intervals late. w.now is the clock read after the last kevent return,
 		// an EINTR included (no extra read); rounding up lands the wake at or
 		// after next_sweep.
-		wait_ms := if !(sweep_on && w.parked > 0) {
+		mut wait_ms := if !(sweep_on && w.parked > 0) {
 			-1
 		} else if w.now >= w.next_sweep {
 			0
 		} else {
 			int((w.next_sweep - w.now + 999_999) / 1_000_000)
+		}
+		if w.timers.len > 0 && wait_ms != 0 {
+			// A park deadline is armed: block no longer than until the earliest
+			// is due (park_deadline_darwin.c.v).
+			park_ms := w.park_wait_ms()
+			if wait_ms < 0 || park_ms < wait_ms {
+				wait_ms = park_ms
+			}
 		}
 		nev := kqueue.wait_kqueue(kq, &events[0], kq_max_events, wait_ms)
 		if nev < 0 {
@@ -197,7 +220,12 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 			C.perror(c'kevent worker')
 			break
 		}
-		if sweep_on {
+		// The batch clock: one read per wake, while a Limits timeout or a park
+		// deadline is armed. A deadline armed in this batch reads the clock
+		// itself (arm_park_timer), so with none armed here none can be due
+		// after it.
+		parks_due := w.timers.len > 0
+		if sweep_on || parks_due {
 			w.now = time.sys_mono_now()
 		}
 		for i in 0 .. nev {
@@ -225,6 +253,11 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 			} else {
 				w.serve(fd, mut cs, failed)
 			}
+		}
+		// Parks whose deadline passed (as of the batch clock) get their
+		// continuation, with the timeout reason.
+		if parks_due && w.timers.len > 0 && w.timers[0].at <= w.now {
+			w.fire_timers()
 		}
 		// Rate-limited: a busy worker scans its table at most once per
 		// interval (a timeout wake always scans). The wait above never sleeps
@@ -387,13 +420,23 @@ fn (mut w KqWorker) read_filter(fd int, mut cs KqConn, on bool) {
 // step: one count per parked connection, from the park until it resumes or
 // closes, so shutdown() waits for parked requests too. Every write of
 // awaiting_fd goes through here; only the transition counts, so a
-// continuation that re-parks is not counted twice.
+// continuation that re-parks is not counted twice. A park takes the deadline
+// its watch asked for (watch_fd_deadline, or Limits.park_timeout_ms), and
+// the end of a park cancels it: with neither set, two tests of fields that
+// never change.
 @[inline]
 fn (mut w KqWorker) park(mut cs KqConn, ext_fd int) {
 	if (cs.awaiting_fd >= 0) != (ext_fd >= 0) {
 		stdatomic.add_i64(&w.inflight.n, if ext_fd >= 0 { i64(1) } else { i64(-1) })
 	}
 	cs.awaiting_fd = ext_fd
+	if ext_fd < 0 {
+		if cs.park_timer >= 0 {
+			w.cancel_park_timer(mut cs)
+		}
+	} else if w.park_ms != 0 || w.park_ns != 0 {
+		w.arm_park_timer(mut cs)
+	}
 }
 
 // update_read_deadline arms the read deadline once while a request is
@@ -991,6 +1034,8 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 			writable:  writable
 		}
 		ev.last_watched = ext_fd
+		w.park_fd = client_fd
+		w.park_ms = ev.timeout_ms
 		return
 	}
 	holder := w.watches[ext_fd].client_fd
@@ -1036,6 +1081,12 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 		persistent: ev.persistent
 	}
 	ev.last_watched = ext_fd
+	if !w.orphan {
+		// The deadline this watch asked for, for the park that follows (park).
+		// A tombstone's watch has none: its drain waits as long as its fd does.
+		w.park_fd = client_fd
+		w.park_ms = ev.timeout_ms
+	}
 }
 
 // drop_watch ends the watch `client_fd` holds on ext_fd without resuming its
@@ -1088,8 +1139,31 @@ fn (mut w KqWorker) on_watch_event(ext_fd int, gen u64, ready_err bool) {
 	w.resume(client_fd, mut cs, ext_fd, ready_err)
 }
 
+// leave_watch ends the watch of connection fd's park on ext_fd once its
+// continuation ran and stopped waiting there (it watched another fd, or
+// none). After a readiness the watch is simply over: its one-shot
+// registration is gone. After a timeout (timed_out) the reply is still due
+// on a caller-owned fd (watch_fd_persistent*), and must not reach the next
+// request there: the watch stays, registered, as a tombstone, whose run
+// consumes that reply in order when it arrives (run_orphan), as after a
+// client disconnect. A request-owned fd left the kqueue before the
+// continuation ran (on_park_timeout) and is the continuation's to close; the
+// client's own socket only loses the watch.
+@[direct_array_access; inline]
+fn (mut w KqWorker) leave_watch(ext_fd int, fd int, timed_out bool) {
+	if w.watches[ext_fd].client_fd != fd {
+		return // not this park's any more
+	}
+	w.watches[ext_fd].client_fd = if timed_out && ext_fd != fd && w.watches[ext_fd].persistent {
+		kq_watch_orphaned
+	} else {
+		kq_watch_free
+	}
+}
+
 // resume runs the continuation of the request parked on ext_fd, now that it
-// is ready (or failed: ready_err), and settles its step as epoll does:
+// is ready (or failed: ready_err) or that the park's deadline passed
+// (on_park_timeout), and settles its step as epoll does:
 //   .done    — the response is complete: the requests buffered behind the
 //              park are served, then the batch goes out;
 //   .suspend — it watched again (a multi-step chain, or the next piece of a
@@ -1099,8 +1173,10 @@ fn (mut w KqWorker) on_watch_event(ext_fd int, gen u64, ready_err bool) {
 //   .close   — what was appended goes out, then the close.
 @[direct_array_access]
 fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
+	// The watch stays in its slot while the continuation runs, so a watch on
+	// ext_fd from it is that slot's re-arm (its one-shot registration is
+	// gone, or still there after a timeout: the re-arm replaces it).
 	watch := w.watches[ext_fd]
-	w.watches[ext_fd].client_fd = kq_watch_free // one-shot: its registration is gone
 	// Resumes count toward the in-flight window too: this hold covers the
 	// continuation between the unpark below and its response being sent.
 	stdatomic.add_i64(&w.inflight.n, 1)
@@ -1114,9 +1190,20 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 		reactor:   unsafe { voidptr(w) }
 		register:  kqueue_async_register
 	}
+	timed_out := w.timing_out
+	if timed_out {
+		// on_park_timeout: the park's deadline passed, ext_fd is not ready.
+		w.timing_out = false
+		event_loop.reason = .timeout
+	}
 	step := call_wake(watch.cont, mut cs.write_buf, ext_fd, ready_err, watch.udata, w.state, mut
 		event_loop)
 	armed := event_loop.last_watched
+	if armed != ext_fd {
+		// It stopped waiting on ext_fd. Before anything else is served: a
+		// request behind this one may park there.
+		w.leave_watch(ext_fd, fd, timed_out)
+	}
 	if step == .suspend && armed >= 0 {
 		w.park(mut cs, armed)
 		// A parked request that keeps appending to a client that does not
@@ -1181,8 +1268,9 @@ fn (mut w KqWorker) run_orphan(ext_fd int, ready_err bool) {
 // deadline sends 408 only when part of a request is buffered and the 408 is
 // the next response on the wire; an idle wait, a peer that never spoke, or a
 // request stuck behind a response still being sent closes silently. A parked
-// request has no read deadline (update_read_deadline); the write deadline of
-// what it already appended still applies, and closing ends its watch.
+// request has no read deadline (update_read_deadline) and its park deadline
+// is not swept (park_deadline_darwin.c.v); the write deadline of what it
+// already appended still applies, and closing ends its watch.
 @[direct_array_access]
 fn (mut w KqWorker) sweep_timeouts() {
 	now := w.now

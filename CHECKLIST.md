@@ -258,7 +258,7 @@ concatenates, interpolates or allocates per request. The
   original plan (a fixed 5-second `epoll_wait`/`kevent` timeout) was not used:
   a rate-limited sweep costs nothing when no timeout is configured (PR #151).
   Parked requests are bounded by `Limits.park_timeout_ms` /
-  `watch_fd_deadline` (PR #249, #200; epoll worker only). An
+  `watch_fd_deadline` (PR #249, #200; the epoll and kqueue workers). An
   `http1_1.upstream` exchange ends at whichever passes first, its own deadline
   (the pool's maintenance timer) or `park_timeout_ms`, which bounds each wait,
   with `.timeout` either way (#322).
@@ -266,7 +266,9 @@ concatenates, interpolates or allocates per request. The
   [#154](https://github.com/enghitalo/vanilla/issues/154). Out of fds, its
   acceptor makes no `accept()` until one is free: macOS closes the connection
   a failed `accept()` had no fd for, so retrying emptied the backlog
-  (`tests/accept_starved_test.v`). Park deadlines stay the epoll worker's.
+  (`tests/accept_starved_test.v`). Park deadlines too: a heap per worker, as
+  on epoll, whose earliest entry bounds the `kevent` wait
+  (`tests/park_deadline_test.v`).
 - **Testing:** `tests/backend_behaviors_test.v` — `check_silent_conn_timeout`,
   `check_idle_keepalive_timeout`, `check_idle_opt_out`,
   `check_reaped_slots_free_max_connections`, `check_keepalive_under_timeouts`,
