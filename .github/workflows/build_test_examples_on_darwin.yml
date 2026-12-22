@@ -245,6 +245,17 @@ jobs:
         shell: bash
         run: |
           v -cc clang -run-only 'test_kqueue_queue_file_refused_in_conn_handler' test tests/backend_behaviors_test.v
+      # The same for the takeover checks of two more suites that job runs
+      # under tcc: a ConnHandler's .close sends all of its bytes, and a
+      # taken-over connection is not idle-reaped nor reaped between frames.
+      - name: A ConnHandler's .close on kqueue
+        shell: bash
+        run: |
+          v -cc clang -run-only 'test_kqueue_takeover_close_backpressure' test tests/close_flush_test.v
+      - name: A taken-over connection and the timeouts on kqueue
+        shell: bash
+        run: |
+          v -cc clang -run-only 'test_kqueue_takeover_*' test tests/epoll_timeouts_test.v
       - name: Connection ids on kqueue
         shell: bash
         run: |

@@ -25,9 +25,10 @@
 //
 //   v -cc gcc -no-parallel -d vanilla_poll -run-only 'test_poll_*' test tests/close_flush_test.v
 //
-// The kqueue worker (macOS) runs every check but three: two clients parked on
-// one fd, which it refuses (one request per watched fd), and the ConnHandler's
-// .close, since it has no takeover. core.queue_file refuses there too, so the
+// The kqueue worker (macOS) runs every check but two: the ones with two
+// clients parked on one fd, which it refuses (one request per watched fd).
+// The ConnHandler's .close runs with clang (tcc, as above).
+// core.queue_file refuses there, so the
 // file checks send the same bytes from `res`. The timer a check parks on is
 // testkit.timer_fd: a timerfd on Linux, a socketpair end elsewhere.
 import os
@@ -974,7 +975,17 @@ fn test_poll_half_closed_peer_sleeps_while_parked() ! {
 // --- kqueue (macOS) ----------------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
 // this file compiling on every OS. Not here: the two pipelined checks (the
-// kqueue worker parks one request per watched fd) and the takeover one.
+// kqueue worker parks one request per watched fd).
+
+fn test_kqueue_takeover_close_backpressure() ! {
+	$if macos {
+		$if tinyc {
+			eprintln('[test] takeover is inert under tcc; skipping')
+			return
+		}
+		check_takeover_close_backpressure(unsafe { server.IOBackend(0) })!
+	}
+}
 
 fn test_kqueue_resume_close() ! {
 	$if macos {
