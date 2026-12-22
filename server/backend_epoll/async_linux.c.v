@@ -1022,8 +1022,9 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 // where it completes (end_read_deadline), so a pipelined partial behind it is
 // armed afresh here. An empty read side therefore clears nothing on the HTTP
 // path: a wake that read nothing (a stale event adopted as a birth) keeps the
-// accept-time deadline. A taken-over connection clears it whenever its buffer
-// is empty (between messages).
+// accept-time deadline. A taken-over connection ends it with each frame it
+// consumes (drain_takeover) and clears it whenever its buffer is empty
+// (between messages).
 @[inline]
 fn update_read_deadline(limits core.Limits, mut st PlainState, mut cs ConnState) {
 	if cs.awaiting_fd < 0 && (cs.read_buf.len > 0 || cs.body_drain > 0) {
@@ -1091,8 +1092,13 @@ fn serve_takeover_conn(mut reactor Reactor, epoll_fd int, fd int, limits core.Li
 		if n == 0 {
 			// Peer EOF. A taken-over protocol has its own close choreography (the
 			// ConnHandler answers close frames with .close); a bare EOF means the
-			// peer is gone — nothing left to say, close.
-			close_conn(epoll_fd, fd, active_conns, mut st)
+			// peer is gone. What the ConnHandler already appended for the frames
+			// that came ahead of the FIN goes out first, on the open write half.
+			if cs.write_buf.len > cs.write_off {
+				flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			} else {
+				close_conn(epoll_fd, fd, active_conns, mut st)
+			}
 			return
 		}
 		unsafe {
@@ -1132,6 +1138,11 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 		mut consumed, step := call_conn_handler(cs.takeover, buf_view(cs.read_buf, 0, cs.read_buf.len), mut
 			cs.write_buf, fd, cs.takeover_state, state, mut event_loop)
 		core.set_queue_file_allowed(true)
+		// Nor hand a connection over: the takeover slot is the thread's too,
+		// and one left queued here would be installed on the connection of
+		// the next request this worker answers, another client's.
+		if _ := core.take_queued_takeover() {
+		}
 		if step != .suspend && event_loop.last_watched >= 0 {
 			// Watched but did not park (.done/.close after watch_fd — a contract
 			// violation): tear the stray watch down before it can fire against a
@@ -1143,6 +1154,12 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 		}
 		if consumed > 0 {
 			compact_read_buf(mut cs, consumed)
+			// A frame is done: its read deadline ends with it, and a partial
+			// one behind it gets its own (update_read_deadline), as the request
+			// behind a completed one does. Kept until the buffer emptied, it
+			// would reap a client whose frames all complete but whose reads
+			// always end inside the next one.
+			end_read_deadline(mut st, mut cs)
 		}
 		match step {
 			.done {

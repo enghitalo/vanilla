@@ -679,12 +679,14 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 			// continuation's response, and a pending response is still owed, on
 			// the open write half (RFC 9112 §9.6): they go out, then the close,
 			// and a partial request behind them can never complete. With
-			// nothing pending, close now. A taken-over connection closes at
-			// once: its protocol has its own close (its ConnHandler answers
-			// one with .close), so a bare EOF is a peer that is gone.
+			// nothing pending, close now. A taken-over connection closes
+			// whatever its buffer holds (takeover_eof), once what is already
+			// appended is out.
 			if cs.takeover != unsafe { nil } {
-				w.close_conn(fd, mut cs)
-				return
+				if !w.takeover_eof(fd, mut cs) {
+					return
+				}
+				break
 			}
 			if cs.awaiting_fd >= 0 {
 				cs.eof = true

@@ -5,8 +5,8 @@
 //
 // GET /up upgrades to a line protocol (tk_lines): `ping` -> `pong`, `close`
 // -> `bye` and .close, `park` waits on a pipe (.suspend), `nowatch` suspends
-// without a watch, `blob` answers 512 KiB and .close, anything else is
-// echoed. GET /later upgrades from a continuation (its handler parks first),
+// without a watch, `blob` answers 512 KiB and .close, `again` calls
+// core.queue_takeover from the ConnHandler, anything else is echoed. GET /later upgrades from a continuation (its handler parks first),
 // POST /up tries to from the head of a streamed upload, and GET /hold
 // upgrades to a protocol whose one frame ends at a `!` (tk_hold). GET /upfile
 // upgrades with a body: a file region handed off with core.queue_file.
@@ -31,7 +31,13 @@
 //   - a frame larger than a request may be, and a peer that sends frames and
 //     reads no answer, are closed;
 //   - a file region the upgrade response handed off (core.queue_file) is
-//     sent, all of it, before anything the ConnHandler appends.
+//     sent, all of it, before anything the ConnHandler appends;
+//   - a takeover queued where no request is being answered (a ConnHandler,
+//     on_worker_start) is dropped: the next client stays on HTTP/1.1;
+//   - an upgrade request that arrives with its FIN still gets its switching
+//     response, and the responses pipelined before it;
+//   - the read deadline of a frame that arrived in part ends with that
+//     frame: a client whose frames all complete is not reaped.
 // Takeover is inert under tcc (#173): run with gcc or clang.
 import os
 import server
@@ -141,6 +147,11 @@ fn tk_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		}
 		return .done
 	}
+	if tk_prefix(req, 'GET /busy ') {
+		time.sleep(300 * time.millisecond) // the worker reads nothing meanwhile
+		core.append_str(mut out, tk_ok)
+		return .done
+	}
 	if tk_prefix(req, 'GET /hold ') {
 		if !core.queue_takeover(tk_hold, unsafe { nil }) {
 			core.append_str(mut out, tk_501)
@@ -203,6 +214,10 @@ fn tk_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 		stdatomic.store_i64(&s.park_w, i64(fds[1]))
 		event_loop.watch_fd(int(fds[0]), .readable, tk_park_done, unsafe { nil })
 		return consumed, core.Step.suspend
+	} else if line.len == 5 && tk_prefix(line, 'again') {
+		// Not a request handler: the takeover it queues must go nowhere.
+		core.queue_takeover(tk_hold, unsafe { nil })
+		core.append_str(mut out, 'again\n')
 	} else if line.len == 7 && tk_prefix(line, 'nowatch') {
 		core.append_str(mut out, 'nowatch\n')
 		return consumed, core.Step.suspend // a contract violation, on purpose
@@ -671,6 +686,135 @@ fn check_takeover_flood(backend server.IOBackend) ! {
 // this file compiling on every OS (tests/backend_behaviors_test.v does the
 // same).
 
+// A takeover queued by a ConnHandler is dropped: the slot is the worker's,
+// and nothing but a request's answer hands a connection over. Left there, it
+// would be installed on the connection of the next request that worker
+// answers, another client's, whose bytes would then be read as this
+// protocol's. That client gets its answers and stays on HTTP/1.1.
+fn check_takeover_queued_by_conn_handler_is_dropped(backend server.IOBackend) ! {
+	tk_reset()
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	mut a := tk_up(h.port(), '/up')!
+	defer {
+		a.close()
+	}
+	a.send('again\n')!
+	assert a.until('again\n', 3000), '${backend}: ${a.acc.bytestr()}'
+	a.acc.clear()
+	mut b := tk_dial(h.port())!
+	defer {
+		b.close()
+	}
+	b.send('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+	assert b.until(tk_ok, 3000), '${backend}: ${b.acc.bytestr()}'
+	b.send('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+	assert b.until(tk_ok + tk_ok, 2000), "${backend}: a takeover queued by a ConnHandler took the next client's connection over: ${b.acc.bytestr()}"
+	assert b.acc.bytestr() == tk_ok + tk_ok, '${backend}: ${b.acc.bytestr()}'
+	// And the connection that called it keeps its own protocol.
+	a.send('ping\n')!
+	assert a.until('pong\n', 3000), '${backend}: ${a.acc.bytestr()}'
+}
+
+// tk_start_takeover is an on_worker_start that queues a takeover: no request
+// is being answered, so it must go nowhere.
+fn tk_start_takeover(worker_state voidptr, mut event_loop core.EventLoop) {
+	core.queue_takeover(tk_hold, unsafe { nil })
+}
+
+// The same at worker start (the epoll worker runs on_worker_start): the
+// first client of that worker stays on HTTP/1.1.
+fn check_takeover_queued_at_worker_start_is_dropped(backend server.IOBackend) ! {
+	tk_reset()
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         tk_handler
+		workers:         1
+		on_worker_start: tk_start_takeover
+	})!
+	defer {
+		h.stop()
+	}
+	mut b := tk_dial(h.port())!
+	defer {
+		b.close()
+	}
+	b.send('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+	assert b.until(tk_ok, 3000), '${backend}: ${b.acc.bytestr()}'
+	b.send('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+	assert b.until(tk_ok + tk_ok, 2000), "${backend}: a takeover queued by on_worker_start took the first client's connection over: ${b.acc.bytestr()}"
+}
+
+// tk_with_fin sends `reqs` and the FIN while the worker is busy with another
+// client's request, so it reads both in one pass, and returns what came back
+// before the close.
+fn tk_with_fin(backend server.IOBackend, port int, reqs string) !string {
+	mut busy := tk_dial(port)!
+	defer {
+		busy.close()
+	}
+	busy.send('GET /busy HTTP/1.1\r\nHost: x\r\n\r\n')!
+	time.sleep(100 * time.millisecond) // the worker is inside /busy
+	mut c := tk_dial(port)!
+	defer {
+		c.close()
+	}
+	c.send(reqs)!
+	C.shutdown(c.fd, C.SHUT_WR)
+	assert c.eof(3000), '${backend}: the connection of a peer that left stayed open'
+	assert busy.until(tk_ok, 3000)
+	return c.acc.bytestr()
+}
+
+// An upgrade request whose FIN arrives with it gets its switching response
+// before the close, and so does a request pipelined ahead of it: what is
+// already appended goes out, as on an HTTP connection (RFC 9112 section 9.6).
+fn check_takeover_request_with_fin(backend server.IOBackend) ! {
+	tk_reset()
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	up := 'GET /up HTTP/1.1\r\nHost: x\r\n\r\n'
+	alone := tk_with_fin(backend, h.port(), up)!
+	assert alone == tk_101, '${backend}: an upgrade request with its FIN: ${alone}'
+	behind := tk_with_fin(backend, h.port(), 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' + up)!
+	assert behind == tk_ok + tk_101, '${backend}: a GET, an upgrade and the FIN: ${behind}'
+	lines := tk_with_fin(backend, h.port(), up + 'one\n')!
+	assert lines == tk_101 + 'echo:one\n', '${backend}: an upgrade, a line and the FIN: ${lines}'
+	assert tk_conns_until(mut h, 0, 3000) == 0
+}
+
+// With read_timeout_ms 300: a client that keeps sending, each write ending
+// one frame and starting the next, never leaves the buffer empty. Every
+// frame completes well inside its budget, so the connection lives on past
+// several of them; the deadline is the frame's, not the stream's.
+fn check_takeover_deadline_is_per_frame(backend server.IOBackend) ! {
+	tk_reset()
+	mut h := vtest.start(tk_config(backend, server.Limits{
+		read_timeout_ms: 300
+	}))!
+	defer {
+		h.stop()
+	}
+	mut c := tk_up(h.port(), '/up')!
+	defer {
+		c.close()
+	}
+	c.send('a')!
+	for _ in 0 .. 12 { // 1.2 s: four budgets
+		time.sleep(100 * time.millisecond)
+		c.send('a\na') or { break }
+	}
+	c.send('a\n') or {}
+	assert c.until('echo:aa\n'.repeat(13), 3000), '${backend}: reaped while its frames completed: ${c.acc.len} bytes, ${c.acc.bytestr().count('echo:')} frames answered'
+	// The deadline still reaps a frame that stalls.
+	c.send('stalled')!
+	assert c.eof(3000), '${backend}: a frame stalled half-way was not reaped'
+}
+
 // tk_file_run asks GET /upfile for `length` bytes of the fixture and sends a
 // line behind the upgrade: with `apart`, once the server has had time to
 // start on the file (which then waits for the client, who has read only the
@@ -842,6 +986,30 @@ fn test_kqueue_takeover_follows_its_file_region() ! {
 	}
 }
 
+fn test_kqueue_takeover_queued_by_conn_handler_is_dropped() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_queued_by_conn_handler_is_dropped(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_kqueue_takeover_request_with_fin() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_request_with_fin(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_kqueue_takeover_deadline_is_per_frame() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_deadline_is_per_frame(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
 fn test_kqueue_takeover_flood() ! {
 	$if macos {
 		if !tk_skip() {
@@ -928,6 +1096,38 @@ fn test_epoll_takeover_frame_over_ceiling() ! {
 	$if linux {
 		if !tk_skip() {
 			check_takeover_frame_over_ceiling(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_queued_by_conn_handler_is_dropped() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_queued_by_conn_handler_is_dropped(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_queued_at_worker_start_is_dropped() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_queued_at_worker_start_is_dropped(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_request_with_fin() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_request_with_fin(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_deadline_is_per_frame() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_deadline_is_per_frame(.epoll)!
 		}
 	}
 }

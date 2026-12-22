@@ -248,6 +248,10 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 			register:  register_watch
 		}
 		on_worker_start(state, mut startup_loop)
+		// No request is being answered: a takeover queued here would be
+		// installed on this worker's first connection.
+		if _ := core.take_queued_takeover() {
+		}
 	}
 	// Only run the clock and the timeout sweep if a deadline is actually
 	// configured (sweep_interval_ms is 0 when read, write and idle are all off).

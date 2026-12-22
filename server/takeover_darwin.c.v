@@ -23,9 +23,15 @@
 //     fit closes the connection (grow_takeover_buf);
 //   • it is never idle (no idle deadline: the protocol decides how long a
 //     connection may stay quiet), and its read deadline covers only a frame
-//     that arrived in part (update_read_deadline);
-//   • a peer's EOF closes it at once, parked or not: the protocol has its own
-//     close, which its ConnHandler answers with .close.
+//     that arrived in part: it ends when a frame is consumed (drain_takeover)
+//     and starts again for a partial one behind it (update_read_deadline);
+//   • a peer's EOF closes it, parked or not: the protocol has its own close,
+//     which its ConnHandler answers with .close. What is already appended
+//     goes out first (takeover_eof): the switching response of an upgrade
+//     request that arrived with its FIN, the answers to the frames before it;
+//   • a ConnHandler cannot hand anything off: core.queue_file is refused
+//     while it runs, and a takeover it queues is dropped after the call
+//     (both slots are the thread's, and nothing takes them for it).
 
 module server
 
@@ -53,6 +59,28 @@ fn (mut w KqWorker) take_takeover(mut cs KqConn, step core.Step) {
 			cs.takeover_state = qt.state
 		}
 	}
+}
+
+// takeover_eof ends a taken-over connection whose peer sent its EOF: the
+// protocol has its own close, so a bare EOF is a peer that is gone. What is
+// already appended still goes out first, on the open write half, as for an
+// HTTP connection (RFC 9112 section 9.6): the switching response of an
+// upgrade request read together with its FIN, the responses pipelined
+// before it, the answers to the frames that came ahead of the FIN. A park
+// ends here (its continuation never runs). Returns false when the connection
+// was closed, true when it is closing (the caller's end_burst flushes it).
+fn (mut w KqWorker) takeover_eof(fd int, mut cs KqConn) bool {
+	if cs.write_off == cs.write_buf.len {
+		w.close_conn(fd, mut cs)
+		return false
+	}
+	if cs.awaiting_fd >= 0 {
+		w.drop_watch(cs.awaiting_fd, fd)
+		w.park(mut cs, -1)
+	}
+	w.begin_close(mut cs)
+	cs.eof = true
+	return true
 }
 
 // drop_queued_takeover empties this thread's takeover slot after a call that
@@ -112,6 +140,9 @@ fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
 		mut consumed, step := call_conn_handler(cs.takeover, kq_buf_view(cs.read_buf,
 			pos, rest), mut cs.write_buf, fd, cs.takeover_state, w.state, mut event_loop)
 		core.set_queue_file_allowed(true)
+		// Nor hand a connection over: a takeover it queued would be installed
+		// on the connection of the next request this worker answers.
+		w.drop_queued_takeover()
 		armed := event_loop.last_watched
 		if step != .suspend && armed >= 0 {
 			// A watch, but no park (.done/.close after watch_fd): it must not
@@ -123,6 +154,13 @@ fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
 		}
 		if consumed > 0 {
 			pos += consumed
+			// A frame is done: its read deadline ends with it. A partial one
+			// behind it gets its own (update_read_deadline), as the request
+			// behind a completed one does (dispatch).
+			if cs.read_deadline != 0 {
+				cs.read_deadline = 0
+				w.parked--
+			}
 		}
 		if step == .suspend {
 			if armed >= 0 {

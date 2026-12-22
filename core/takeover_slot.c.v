@@ -81,6 +81,14 @@ pub fn enable_takeover() {
 // connections over (neither the epoll nor the kqueue worker, or a tcc dev build) — the
 // caller MUST then answer an error (e.g. 501) instead of upgrading, because
 // the peer would otherwise speak a protocol nobody parses.
+//
+// Call it only while answering a request: from a core.Handler, or from the
+// continuation that resumes its park. The slot is the thread's and cannot
+// tell who calls, so it answers true elsewhere too, but the worker then
+// drops what was queued once the call returns, and nothing is handed over:
+// from a ConnHandler (a connection is taken over once), a wake fn
+// (EventLoop.subscribe), on_worker_start, a watch with no client, a
+// tombstone's run, and the head of a streamed upload (which is answered 400).
 @[inline]
 pub fn queue_takeover(cont ConnHandler, takeover_state voidptr) bool {
 	return C.vanilla_to_queue(voidptr(cont), takeover_state)
