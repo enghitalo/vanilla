@@ -25,6 +25,9 @@ fn (mut w KqWorker) start_background(on_worker_start core.WorkerStartFn) {
 		register: kqueue_async_register
 	}
 	on_worker_start(w.state, mut startup_loop)
+	// No request is being answered: a takeover queued here would be installed
+	// on this worker's first connection (core.queue_takeover).
+	w.drop_queued_takeover()
 }
 
 // run_background runs a clientless watch's continuation: ext_fd is ready (or
@@ -56,6 +59,7 @@ fn (mut w KqWorker) run_background(ext_fd int, ready_err bool) {
 	core.set_queue_file_allowed(false) // no file from a continuation (resume)
 	step := call_wake(cont, mut w.scratch, ext_fd, ready_err, udata, w.state, mut bg_loop)
 	core.set_queue_file_allowed(true)
+	w.drop_queued_takeover() // no connection to hand over
 	w.run_src = -1
 	if step == .suspend && bg_loop.last_watched == ext_fd {
 		return

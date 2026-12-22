@@ -33,7 +33,8 @@
 //   - a file region the upgrade response handed off (core.queue_file) is
 //     sent, all of it, before anything the ConnHandler appends;
 //   - a takeover queued where no request is being answered (a ConnHandler,
-//     on_worker_start) is dropped: the next client stays on HTTP/1.1;
+//     on_worker_start, a watch with no client) is dropped: the next client
+//     stays on HTTP/1.1;
 //   - an upgrade request that arrives with its FIN still gets its switching
 //     response, and the responses pipelined before it;
 //   - the read deadline of a frame that arrived in part ends with that
@@ -85,6 +86,8 @@ mut:
 	park_runs i64 // runs of `park`'s continuation
 	file_fd   i64 = -1 // GET /upfile's file, open for the length of its check,
 	file_len  i64 // and how much of it the upgrade response hands off
+	bg_r      i64 = -1 // the pipe tk_start_takeover watches with no client,
+	bg_runs   i64 // and the runs of that watch's continuation
 }
 
 const tk = &TkShared{}
@@ -95,6 +98,8 @@ fn tk_reset() {
 	stdatomic.store_i64(&s.park_runs, 0)
 	stdatomic.store_i64(&s.file_fd, -1)
 	stdatomic.store_i64(&s.file_len, 0)
+	stdatomic.store_i64(&s.bg_r, -1)
+	stdatomic.store_i64(&s.bg_runs, 0)
 }
 
 // tk_close_park closes the last `park` pipe's write end.
@@ -719,15 +724,33 @@ fn check_takeover_queued_by_conn_handler_is_dropped(backend server.IOBackend) ! 
 }
 
 // tk_start_takeover is an on_worker_start that queues a takeover: no request
-// is being answered, so it must go nowhere.
+// is being answered, so it must go nowhere. It also watches the check's pipe
+// with no client (tk_bg_takeover).
 fn tk_start_takeover(worker_state voidptr, mut event_loop core.EventLoop) {
 	core.queue_takeover(tk_hold, unsafe { nil })
+	s := unsafe { tk }
+	event_loop.watch_fd(int(stdatomic.load_i64(&s.bg_r)), .readable, tk_bg_takeover,
+		unsafe { nil })
 }
 
-// The same at worker start (the epoll worker runs on_worker_start): the
-// first client of that worker stays on HTTP/1.1.
-fn check_takeover_queued_at_worker_start_is_dropped(backend server.IOBackend) ! {
+// tk_bg_takeover is that clientless watch's continuation: it queues a
+// takeover too, and is done (the worker closes the pipe's read end).
+fn tk_bg_takeover(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	core.queue_takeover(tk_hold, unsafe { nil })
+	mut s := unsafe { tk }
+	stdatomic.add_i64(&s.bg_runs, 1)
+	return .done
+}
+
+// The same where no request is being answered at all: in on_worker_start,
+// and in the continuation of a watch with no client. The next client of that
+// worker stays on HTTP/1.1 after each.
+fn check_takeover_queued_with_no_client_is_dropped(backend server.IOBackend) ! {
 	tk_reset()
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	mut s := unsafe { tk }
+	stdatomic.store_i64(&s.bg_r, i64(fds[0]))
 	mut h := vtest.start(server.ServerConfig{
 		io_multiplexing: backend
 		handler:         tk_handler
@@ -736,15 +759,31 @@ fn check_takeover_queued_at_worker_start_is_dropped(backend server.IOBackend) ! 
 	})!
 	defer {
 		h.stop()
+		C.close(int(fds[1]))
 	}
+	two := 'GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n'
 	mut b := tk_dial(h.port())!
 	defer {
 		b.close()
 	}
-	b.send('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
-	assert b.until(tk_ok, 3000), '${backend}: ${b.acc.bytestr()}'
-	b.send('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
-	assert b.until(tk_ok + tk_ok, 2000), "${backend}: a takeover queued by on_worker_start took the first client's connection over: ${b.acc.bytestr()}"
+	b.send(two)!
+	assert b.until(tk_ok + tk_ok, 3000), "${backend}: a takeover queued by on_worker_start took the first client's connection over: ${b.acc.bytestr()}"
+	// The watch armed there runs now, with no client.
+	one := [u8(`x`)]!
+	assert C.vanilla_write(int(fds[1]), &one[0], 1) == 1
+	for _ in 0 .. 3000 {
+		if stdatomic.load_i64(&s.bg_runs) == 1 {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	assert stdatomic.load_i64(&s.bg_runs) == 1, '${backend}: the clientless watch did not run'
+	mut c := tk_dial(h.port())!
+	defer {
+		c.close()
+	}
+	c.send(two)!
+	assert c.until(tk_ok + tk_ok, 3000), "${backend}: a takeover queued by a clientless watch took the next client's connection over: ${c.acc.bytestr()}"
 }
 
 // tk_with_fin sends `reqs` and the FIN while the worker is busy with another
@@ -994,6 +1033,14 @@ fn test_kqueue_takeover_queued_by_conn_handler_is_dropped() ! {
 	}
 }
 
+fn test_kqueue_takeover_queued_with_no_client_is_dropped() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_queued_with_no_client_is_dropped(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
 fn test_kqueue_takeover_request_with_fin() ! {
 	$if macos {
 		if !tk_skip() {
@@ -1108,10 +1155,10 @@ fn test_epoll_takeover_queued_by_conn_handler_is_dropped() ! {
 	}
 }
 
-fn test_epoll_takeover_queued_at_worker_start_is_dropped() ! {
+fn test_epoll_takeover_queued_with_no_client_is_dropped() ! {
 	$if linux {
 		if !tk_skip() {
-			check_takeover_queued_at_worker_start_is_dropped(.epoll)!
+			check_takeover_queued_with_no_client_is_dropped(.epoll)!
 		}
 	}
 }
