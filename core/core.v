@@ -422,7 +422,9 @@ pub fn reject_register(mut event_loop EventLoop, ext_fd int, interest WatchInter
 // fd. Such a watch's continuation later runs on this worker's loop and is
 // handed a scratch (ignored) `response` buffer. worker_state is this worker's
 // make_state value, or nil when no make_state is set (a stateless watch is
-// fine; a stateful one must configure make_state).
+// fine; a stateful one must configure make_state). No response is being
+// written: core.queue_file returns false here, and what core.queue_takeover
+// queues is dropped.
 //
 // CONTRACT for a clientless continuation (a core.WakeFn):
 //   - To keep the watch alive, re-arm THE SAME fd

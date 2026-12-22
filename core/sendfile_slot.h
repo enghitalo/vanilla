@@ -12,7 +12,8 @@
  * only reader/writer — no locking, no cross-thread sharing.
  *
  * Two gates, both checked by vanilla_sf_queue(): `enabled` is set once by a
- * worker that can send files at all, and `allowed` narrows it per call:
+ * worker that can send files at all (once its on_worker_start has run, which
+ * answers no request), and `allowed` narrows it per call:
  * around a call whose region the worker never takes (the epoll worker's watch
  * continuations, wake fns and ConnHandlers; the kqueue worker's watch
  * continuations). vanilla_sf_enable() opens both,
