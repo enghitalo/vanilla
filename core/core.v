@@ -318,9 +318,9 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent_deadline(fd int, interest 
 //     abandon the work (pg_async: PgConn.cancel); to give up on the
 //     connection, shutdown(2) its socket (the tombstone then drains on the
 //     hangup). A close(2) there leaves no draining run: a closed fd
-//     reports nothing, and the epoll worker drops the tombstone once the
-//     number names another file (vanilla#342). Hand the connection back
-//     in this run then.
+//     reports nothing, and the epoll and kqueue workers drop the tombstone
+//     once the number names another file (vanilla#342). Hand the connection
+//     back in this run then.
 // Always false outside a continuation, and on backends that do not enforce
 // deadlines.
 @[inline]
@@ -359,7 +359,8 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 // out (deadlines are the epoll and kqueue workers'); a park rejected there,
 // or a pipelined one that suspends without a watch, runs orphaned. The kqueue
 // worker runs its tombstones so too: a client that left while parked on a
-// caller-owned fd, a park its handler rejected, and a park that timed out.
+// caller-owned fd or on a fd others wait on, a park its handler rejected, and
+// a park that timed out.
 // Always false outside a continuation.
 @[inline]
 pub fn (event_loop &EventLoop) orphaned() bool {

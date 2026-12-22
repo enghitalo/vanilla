@@ -162,8 +162,8 @@ fn (mut w KqWorker) fire_timers() {
 // deadline passed, with the timeout reason (event_loop.timed_out()): the
 // watched fd is not ready. resume runs it and settles what it returns, as
 // for a readiness; what differs is the watch it stops waiting on:
-//   • a request-owned fd (watch_fd, watch_fd_deadline) leaves the kqueue
-//     BEFORE the continuation runs: the fd is the continuation's, and its
+//   • a request-owned fd (watch_fd, watch_fd_deadline) nobody else waits on
+//     leaves the kqueue BEFORE the continuation runs: the fd is the continuation's, and its
 //     timed_out() branch may close it. An EV_DELETE after that, by number,
 //     could only hit whatever has the number by then, maybe a connection the
 //     accept thread just registered here, whose request would never be read
@@ -172,20 +172,22 @@ fn (mut w KqWorker) fire_timers() {
 //     registration);
 //   • any other watch stays in place while the continuation runs, so a watch
 //     on the same fd (keep waiting, with a new deadline) is its re-arm. Once
-//     it stopped waiting there, leave_watch retires it: a caller-owned fd
-//     keeps a tombstone for the reply still due, the client's own socket
-//     only loses the watch.
+//     it stopped waiting there, leave_watch retires it: a caller-owned fd,
+//     or one others wait on too, keeps a tombstone in the request's place
+//     for the reply still due; the client's own socket only loses the watch.
 // Out of line, like run_orphan: a park times out rarely.
 @[direct_array_access; noinline]
 fn (mut w KqWorker) on_park_timeout(fd int, mut cs KqConn) {
 	ext_fd := cs.awaiting_fd
-	if ext_fd < 0 || ext_fd >= w.watches.len || w.watches[ext_fd].client_fd != fd {
+	// The park's watch: the head of ext_fd's queue, or a slot behind it.
+	head := ext_fd >= 0 && ext_fd < w.watches.len && w.watches[ext_fd].client_fd == fd
+	if !head && (ext_fd < 0 || ext_fd >= w.watches.len || w.queued_slot(ext_fd, fd) < 0) {
 		// A park always has its watch, so this does not happen; if it did,
 		// nothing could ever resume the request: close it.
 		w.close_conn(fd, mut cs)
 		return
 	}
-	if ext_fd != fd && !w.watches[ext_fd].persistent {
+	if head && ext_fd != fd && !w.watches[ext_fd].persistent && w.watches[ext_fd].queue.len == 0 {
 		// The events this batch read are all handled by now (fire_timers runs
 		// after them), so none of this registration's is still to come.
 		kqueue.change_fd_in_kqueue(w.kq, ext_fd, if w.watches[ext_fd].writable {
@@ -193,6 +195,7 @@ fn (mut w KqWorker) on_park_timeout(fd int, mut cs KqConn) {
 		} else {
 			kqueue.evfilt_read
 		}, kqueue.ev_delete, unsafe { nil })
+		w.watches[ext_fd].armed = false
 	}
 	w.timing_out = true
 	w.resume(fd, mut cs, ext_fd, false)

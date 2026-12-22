@@ -1,8 +1,8 @@
-// vtest build: linux
+// vtest build: !windows
 // A continuation can tell that it runs as a tombstone (vanilla#349). When a
 // client leaves while its request is parked on a caller-owned fd
-// (watch_fd_persistent*), or the park times out first, the epoll runtime
-// keeps the watch as a tombstone: when the reply arrives, the continuation
+// (watch_fd_persistent*), or the park times out first, the epoll and kqueue
+// runtimes keep the watch as a tombstone: when the reply arrives, the continuation
 // runs once more, against a discarded response buffer, to consume it in
 // order. That run used to get the default wake reason, .ready: it looked
 // exactly like a live run, so a multi-step continuation (a transaction's
@@ -23,9 +23,12 @@
 //   * an orphaned run that steps to another persistent fd (#231, #257), then
 //     re-arms that one: each later run is orphaned too;
 //   * a park the handler rejects (.close after the watch): the runtime keeps
-//     a tombstone, whose run is orphaned; on epoll and on io_uring, where a
-//     client that leaves while parked is not noticed (that run is a live one)
-//     and this is how a tombstone comes about.
+//     a tombstone, whose run is orphaned; also on io_uring, where a client
+//     that leaves while parked is not noticed (that run is a live one) and
+//     this is how a tombstone comes about.
+// Each check is a check_*(backend) function with a test_kqueue_* and a
+// test_epoll_* wrapper, as in watch_park_test.v: only socketpairs are
+// watched, so the checks are the same on both.
 import os
 import server
 import core
@@ -35,6 +38,7 @@ import transport
 import testkit
 import vtest
 
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include "@VMODROOT/core/libc_shim.h"
@@ -43,6 +47,7 @@ fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.close(fd int) int
+fn C.fcntl(fd int, cmd int, arg int) int
 
 const or_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'
 
@@ -83,16 +88,25 @@ fn or_load(p &i64) i64 {
 	return stdatomic.load_i64(p)
 }
 
+// or_pair makes a non-blocking socketpair (SOCK_NONBLOCK is Linux's: fcntl
+// works everywhere).
+fn or_pair(mut sv [2]i32) {
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	for fd in sv {
+		C.fcntl(int(fd), C.F_SETFL, C.fcntl(int(fd), C.F_GETFL, 0) | C.O_NONBLOCK)
+	}
+}
+
 // or_open makes the two pooled connections (socketpairs) and clears the
 // record.
 fn or_open() {
 	mut s := unsafe { ors }
 	mut sv := [2]i32{}
-	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) == 0
+	or_pair(mut sv)
 	stdatomic.store_i64(&s.db0, i64(sv[0]))
 	stdatomic.store_i64(&s.db1, i64(sv[1]))
 	mut up := [2]i32{}
-	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &up[0]) == 0
+	or_pair(mut up)
 	stdatomic.store_i64(&s.up0, i64(up[0]))
 	stdatomic.store_i64(&s.up1, i64(up[1]))
 	stdatomic.store_i64(&s.parks, 0)
@@ -293,10 +307,10 @@ fn or_write(p &i64, s string) {
 // A request parked on a pooled fd whose client stays: its run is a live one,
 // .ready. The same request from a client that leaves first: the watch is a
 // tombstone, and its run is orphaned. The two used to look the same.
-fn test_epoll_run_of_a_client_that_left_is_orphaned() ! {
+fn check_run_of_a_client_that_left_is_orphaned(backend server.IOBackend) ! {
 	path := or_uds('repro')
 	or_open()
-	mut h := vtest.start(or_config(.epoll, path))!
+	mut h := vtest.start(or_config(backend, path))!
 	defer {
 		h.stop()
 		or_close()
@@ -341,10 +355,10 @@ fn test_epoll_run_of_a_client_that_left_is_orphaned() ! {
 // sees .timeout and answers 504. The reply still due arrives later, and the
 // run that drains it is orphaned: the request was already answered, and its
 // client, still connected, gets nothing more.
-fn test_epoll_drain_after_a_timed_out_park_is_orphaned() ! {
+fn check_drain_after_a_timed_out_park_is_orphaned(backend server.IOBackend) ! {
 	path := or_uds('deadline')
 	or_open()
-	mut h := vtest.start(or_config(.epoll, path))!
+	mut h := vtest.start(or_config(backend, path))!
 	defer {
 		h.stop()
 		or_close()
@@ -374,10 +388,10 @@ fn test_epoll_drain_after_a_timed_out_park_is_orphaned() ! {
 // one goes to a tombstone, whose run is orphaned although the request lives
 // on there. The run on the second connection is a live one, and the client
 // gets its answer, and only that one.
-fn test_epoll_drain_after_a_timeout_run_moved_on_is_orphaned() ! {
+fn check_drain_after_a_timeout_run_moved_on_is_orphaned(backend server.IOBackend) ! {
 	path := or_uds('move')
 	or_open()
-	mut h := vtest.start(or_config(.epoll, path))!
+	mut h := vtest.start(or_config(backend, path))!
 	defer {
 		h.stop()
 		or_close()
@@ -404,10 +418,10 @@ fn test_epoll_drain_after_a_timeout_run_moved_on_is_orphaned() ! {
 // An orphaned run that steps to another persistent fd (a retry on a fresh
 // connection) leaves a tombstone there; that one's runs are orphaned too,
 // also after a re-arm of that fd (a two-step exchange).
-fn test_epoll_orphaned_run_that_steps_stays_orphaned() ! {
+fn check_orphaned_run_that_steps_stays_orphaned(backend server.IOBackend) ! {
 	path := or_uds('step')
 	or_open()
-	mut h := vtest.start(or_config(.epoll, path))!
+	mut h := vtest.start(or_config(backend, path))!
 	defer {
 		h.stop()
 		or_close()
@@ -440,10 +454,10 @@ fn test_epoll_orphaned_run_that_steps_stays_orphaned() ! {
 // A parks on the pooled fd first, B behind it, then A leaves. One readiness
 // edge brings both replies: A's tombstone runs orphaned, and B's run, after
 // it in the same pass over the queue, is a live one that gets B's reply.
-fn test_epoll_live_run_behind_an_orphaned_one_is_ready() ! {
+fn check_live_run_behind_an_orphaned_one_is_ready(backend server.IOBackend) ! {
 	path := or_uds('queue')
 	or_open()
-	mut h := vtest.start(or_config(.epoll, path))!
+	mut h := vtest.start(or_config(backend, path))!
 	defer {
 		h.stop()
 		or_close()
@@ -471,7 +485,7 @@ fn test_epoll_live_run_behind_an_orphaned_one_is_ready() ! {
 	assert or_saw(2) == 'ready', "B's run, behind A's tombstone, saw ${or_saw(2)}"
 }
 
-// --- a rejected park, epoll and io_uring -----------------------------------------
+// --- a rejected park, io_uring too -----------------------------------------------
 
 // check_rejected_park: the handler parks on a pooled fd and returns .close.
 // The connection is closed unanswered, and the watch stays as a tombstone
@@ -496,15 +510,91 @@ fn check_rejected_park(backend server.IOBackend) ! {
 	assert !or_timed(1)
 }
 
+// --- kqueue (macOS) ----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on Linux, where the member does not exist.
+
+fn test_kqueue_run_of_a_client_that_left_is_orphaned() ! {
+	$if macos {
+		check_run_of_a_client_that_left_is_orphaned(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_drain_after_a_timed_out_park_is_orphaned() ! {
+	$if macos {
+		check_drain_after_a_timed_out_park_is_orphaned(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_drain_after_a_timeout_run_moved_on_is_orphaned() ! {
+	$if macos {
+		check_drain_after_a_timeout_run_moved_on_is_orphaned(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_orphaned_run_that_steps_stays_orphaned() ! {
+	$if macos {
+		check_orphaned_run_that_steps_stays_orphaned(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_live_run_behind_an_orphaned_one_is_ready() ! {
+	$if macos {
+		check_live_run_behind_an_orphaned_one_is_ready(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_run_of_a_rejected_park_is_orphaned() ! {
+	$if macos {
+		check_rejected_park(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_run_of_a_client_that_left_is_orphaned() ! {
+	$if linux {
+		check_run_of_a_client_that_left_is_orphaned(.epoll)!
+	}
+}
+
+fn test_epoll_drain_after_a_timed_out_park_is_orphaned() ! {
+	$if linux {
+		check_drain_after_a_timed_out_park_is_orphaned(.epoll)!
+	}
+}
+
+fn test_epoll_drain_after_a_timeout_run_moved_on_is_orphaned() ! {
+	$if linux {
+		check_drain_after_a_timeout_run_moved_on_is_orphaned(.epoll)!
+	}
+}
+
+fn test_epoll_orphaned_run_that_steps_stays_orphaned() ! {
+	$if linux {
+		check_orphaned_run_that_steps_stays_orphaned(.epoll)!
+	}
+}
+
+fn test_epoll_live_run_behind_an_orphaned_one_is_ready() ! {
+	$if linux {
+		check_live_run_behind_an_orphaned_one_is_ready(.epoll)!
+	}
+}
+
 fn test_epoll_run_of_a_rejected_park_is_orphaned() ! {
-	check_rejected_park(.epoll)!
+	$if linux {
+		check_rejected_park(.epoll)!
+	}
 }
 
 // Self-skipping where io_uring_setup is blocked or VANILLA_NO_IOURING is set.
 fn test_iouring_run_of_a_rejected_park_is_orphaned() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_rejected_park(.io_uring)!
 	}
-	check_rejected_park(.io_uring)!
 }

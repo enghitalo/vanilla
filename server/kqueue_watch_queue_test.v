@@ -1,0 +1,454 @@
+// vtest build: macos
+module server
+
+import core
+import kqueue
+
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+fn C.pipe(fds &i32) int
+fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
+fn C.fcntl(fd int, cmd int, arg int) int
+
+// Unit tests for the kqueue worker's per-fd queue of waiters
+// (watch_queue_darwin.c.v), on a real kqueue: who is the head, who queues
+// behind it and in which order, what a re-arm changes, what becomes of a
+// waiter whose client goes, how a fd closed under its waiters is told from
+// one whose event is still to be served, and what a tombstone's run may
+// watch. The epoll reactor's twin is
+// backend_epoll/reactor_pipelining_test.v; requests resumed off a queue, end
+// to end, are in tests/orphaned_run_test.v, tests/park_deadline_test.v,
+// tests/stale_watch_slot_test.v and tests/pg_async_e2e_test.v.
+
+// QtRuns is what the continuations below saw.
+struct QtRuns {
+mut:
+	order  []int // the payload of each run, in order
+	rearm  int = -1 // a run with this payload watches its fd again and suspends
+	reason []core.WakeReason
+}
+
+const qt_runs = &QtRuns{}
+
+fn qt_reset() {
+	mut r := unsafe { qt_runs }
+	r.order.clear()
+	r.reason.clear()
+	r.rearm = -1
+}
+
+fn qt_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut r := unsafe { qt_runs }
+	r.order << int(u64(watch_payload))
+	r.reason << event_loop.reason()
+	if int(u64(watch_payload)) == r.rearm {
+		event_loop.watch_fd_persistent(ready_fd, .readable, qt_cont, watch_payload)
+		return .suspend
+	}
+	return .done
+}
+
+// qt_not_yet suspends without watching anything on its first run (its reply
+// is not there yet), and is done on a later one.
+fn qt_not_yet(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut r := unsafe { qt_runs }
+	r.order << int(u64(watch_payload))
+	if r.order.len == 1 {
+		return .suspend
+	}
+	return .done
+}
+
+// qt_bad_step tries to step to a fd that cannot be watched, and suspends.
+fn qt_bad_step(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut r := unsafe { qt_runs }
+	r.order << int(u64(watch_payload))
+	event_loop.watch_fd_persistent(-1, .readable, qt_bad_step, watch_payload)
+	return .suspend
+}
+
+fn qt_other(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	return .done
+}
+
+fn qt_worker() &KqWorker {
+	return &KqWorker{
+		kq:       kqueue.create_kqueue_fd()
+		conns:    []&KqConn{len: kq_table_min, init: unsafe { nil }}
+		dead:     &KqConn{}
+		inflight: &core.Counter{}
+		active:   &core.Counter{}
+	}
+}
+
+// qt_loop is the EventLoop of a call that serves connection client_fd (or a
+// clientless one: -1, a tombstone's run: kq_watch_orphaned).
+fn qt_loop(w &KqWorker, client_fd int) core.EventLoop {
+	return core.EventLoop{
+		client_fd: client_fd
+		loop_fd:   w.kq
+		reactor:   unsafe { voidptr(w) }
+		register:  kqueue_async_register
+	}
+}
+
+// qt_pipe is a pipe: its read end (what the tests watch) and its write end.
+fn qt_pipe() (int, int) {
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	return int(fds[0]), int(fds[1])
+}
+
+// qt_conn makes a connection of w: a real socket, parked on ext_fd.
+fn qt_conn(mut w KqWorker, ext_fd int) int {
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	fd := int(sv[0])
+	w.conns[fd] = &KqConn{
+		awaiting_fd: ext_fd
+	}
+	return fd
+}
+
+fn qt_open(fd int) bool {
+	return C.fcntl(fd, C.F_GETFD, 0) >= 0
+}
+
+fn qt_queue(w &KqWorker, fd int) []int {
+	mut q := []int{}
+	for s in w.watches[fd].queue {
+		q << s.client_fd
+	}
+	return q
+}
+
+// qt_wait reads the events that are ready into the worker's batch, as its
+// loop does, and returns how many.
+fn qt_wait(mut w KqWorker, mut events [8]C.kevent) int {
+	n := kqueue.wait_kqueue(w.kq, unsafe { &events[0] }, 8, 200)
+	w.batch = unsafe { &events[0] }
+	w.batch_len = n
+	return n
+}
+
+// One waiter is the head, in the slot's own fields: no queue.
+fn test_one_waiter_has_no_queue() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	mut a := qt_loop(w, 100)
+	a.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(1)))
+	assert a.last_watched == r
+	assert w.watches[r].client_fd == 100
+	assert w.watches[r].armed && w.watches[r].persistent
+	assert w.watches[r].queue.len == 0
+}
+
+// Whoever watches a fd that has a head queues behind it, in arrival order,
+// on the registration the fd has (its generation does not change).
+fn test_later_waiters_queue_in_order() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	mut a := qt_loop(w, 100)
+	a.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(1)))
+	gen := w.watches[r].gen
+	mut b := qt_loop(w, 101)
+	b.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(2)))
+	mut c := qt_loop(w, 102)
+	c.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(3)))
+	assert b.last_watched == r && c.last_watched == r
+	assert w.watches[r].client_fd == 100
+	assert qt_queue(w, r) == [101, 102]
+	assert w.watches[r].queue[1].udata == voidptr(u64(3))
+	assert w.watches[r].gen == gen
+	// A clientless watch queues like any other.
+	mut bg := qt_loop(w, -1)
+	bg.watch_fd(r, .readable, qt_cont, voidptr(u64(4)))
+	assert qt_queue(w, r) == [101, 102, kq_watch_background]
+}
+
+// The head watching its fd again (it wants more bytes) keeps its place and
+// takes the new continuation: a new registration, never a second slot. So
+// does a waiter behind the head (its park timed out and it keeps waiting).
+fn test_rearm_keeps_the_place() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	mut a := qt_loop(w, 100)
+	a.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(1)))
+	mut b := qt_loop(w, 101)
+	b.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(2)))
+	gen := w.watches[r].gen
+	a.watch_fd_persistent(r, .readable, qt_other, voidptr(u64(7)))
+	assert w.watches[r].client_fd == 100 && w.watches[r].udata == voidptr(u64(7))
+	assert w.watches[r].gen != gen && w.watches[r].armed
+	assert qt_queue(w, r) == [101]
+	b.watch_fd_persistent(r, .readable, qt_other, voidptr(u64(8)))
+	assert qt_queue(w, r) == [101]
+	assert w.watches[r].queue[0].udata == voidptr(u64(8))
+	assert w.watches[r].client_fd == 100
+}
+
+// next_head: the waiter behind the head takes its place, in order, and the
+// last one leaves the fd free.
+fn test_next_head_promotes_in_order() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	for i in 0 .. 3 {
+		mut l := qt_loop(w, 100 + i)
+		l.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(i)))
+	}
+	w.next_head(r)
+	assert w.watches[r].client_fd == 101 && w.watches[r].udata == voidptr(u64(1))
+	assert qt_queue(w, r) == [102]
+	w.next_head(r)
+	assert w.watches[r].client_fd == 102 && w.watches[r].queue.len == 0
+	w.next_head(r)
+	assert w.watches[r].client_fd == kq_watch_free
+}
+
+// A waiter whose client goes keeps its place as a tombstone: the head of a
+// caller-owned fd, the head of any fd others wait on, a waiter behind the
+// head. The fd stays open. Only a request-owned fd nobody else waits on is
+// closed.
+fn test_drop_watch_keeps_the_place() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	for i in 0 .. 3 {
+		mut l := qt_loop(w, 100 + i)
+		l.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(i)))
+	}
+	w.drop_watch(r, 101) // behind the head
+	assert w.watches[r].client_fd == 100
+	assert qt_queue(w, r) == [kq_watch_orphaned, 102]
+	assert w.watches[r].queue[0].udata == voidptr(u64(1))
+	w.drop_watch(r, 100) // the head
+	assert w.watches[r].client_fd == kq_watch_orphaned
+	assert qt_queue(w, r) == [kq_watch_orphaned, 102]
+	assert qt_open(r)
+	// A tombstone is nobody's: a new connection with a dead one's number
+	// neither finds its slot nor ends it.
+	assert w.queued_slot(r, 101) == -1
+	w.drop_watch(r, 101)
+	assert qt_queue(w, r) == [kq_watch_orphaned, 102]
+	// Request-owned (watch_fd), with a waiter behind: kept open for it.
+	r2, _ := qt_pipe()
+	mut a := qt_loop(w, 100)
+	a.watch_fd(r2, .readable, qt_cont, unsafe { nil })
+	mut b := qt_loop(w, 101)
+	b.watch_fd(r2, .readable, qt_cont, unsafe { nil })
+	w.drop_watch(r2, 100)
+	assert w.watches[r2].client_fd == kq_watch_orphaned && qt_open(r2)
+	// Request-owned and alone: closed, and the fd is free.
+	r3, _ := qt_pipe()
+	a.watch_fd(r3, .readable, qt_cont, unsafe { nil })
+	w.drop_watch(r3, 100)
+	assert w.watches[r3].client_fd == kq_watch_free && !qt_open(r3)
+}
+
+// One event serves the queue: each waiter that finishes gives its place to
+// the next, which runs too, until one watches the fd again or nobody is left.
+// Tombstones here (their runs need no connection), told so.
+fn test_one_event_serves_the_queue() {
+	qt_reset()
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	for i in 0 .. 4 {
+		mut l := qt_loop(w, 100 + i)
+		l.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(i)))
+		w.drop_watch(r, 100 + i) // its client left
+	}
+	assert w.watches[r].client_fd == kq_watch_orphaned
+	assert qt_queue(w, r) == [kq_watch_orphaned, kq_watch_orphaned, kq_watch_orphaned]
+	mut rr := unsafe { qt_runs }
+	rr.rearm = 2 // the third one's reply is not there yet
+	b := u8(`x`)
+	assert C.write(wr, &b, 1) == 1
+	mut events := [8]C.kevent{}
+	assert qt_wait(mut w, mut events) == 1
+	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
+	assert qt_runs.order == [0, 1, 2]
+	assert qt_runs.reason == [core.WakeReason.orphaned, .orphaned, .orphaned]
+	// The third stays the head, armed again; the fourth waits behind it.
+	assert w.watches[r].client_fd == kq_watch_orphaned && w.watches[r].udata == voidptr(u64(2))
+	assert w.watches[r].armed
+	assert qt_queue(w, r) == [kq_watch_orphaned]
+	assert w.drain_fd == -1 && w.run_src == -1
+	// The next event: the third finishes, and the fourth with it.
+	rr.rearm = -1
+	assert qt_wait(mut w, mut events) == 1
+	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
+	assert qt_runs.order == [0, 1, 2, 2, 3]
+	assert w.watches[r].client_fd == kq_watch_free && w.watches[r].queue.len == 0
+	// An event of a registration that is over changes nothing.
+	w.on_watch_event(r, u64(events[0].udata), false)
+	assert qt_runs.order.len == 5
+}
+
+// A tombstone that suspends without watching anything keeps waiting, as on
+// epoll, where its fd stays registered: it stays the head and the fd is armed
+// again, so the reply still due is not the next waiter's. Unless the fd
+// failed (nothing more can come, and arming it again would spin) or its step
+// to another fd was refused.
+fn test_tombstone_suspending_without_a_watch_keeps_its_place() {
+	qt_reset()
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	mut a := qt_loop(w, 100)
+	a.watch_fd_persistent(r, .readable, qt_not_yet, voidptr(u64(1)))
+	mut b := qt_loop(w, 101)
+	b.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(2)))
+	w.drop_watch(r, 100)
+	w.drop_watch(r, 101)
+	x := u8(`x`)
+	assert C.write(wr, &x, 1) == 1
+	mut events := [8]C.kevent{}
+	assert qt_wait(mut w, mut events) == 1
+	gen := w.watches[r].gen
+	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
+	assert qt_runs.order == [1]
+	assert w.watches[r].client_fd == kq_watch_orphaned && w.watches[r].udata == voidptr(u64(1))
+	assert w.watches[r].armed && w.watches[r].gen != gen
+	assert qt_queue(w, r) == [kq_watch_orphaned]
+	// The byte is still there: the fd reports again, both finish.
+	assert qt_wait(mut w, mut events) == 1
+	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
+	assert qt_runs.order == [1, 1, 2]
+	assert w.watches[r].client_fd == kq_watch_free
+	// On a fd that failed, the same tombstone is dropped.
+	qt_reset()
+	r2, _ := qt_pipe()
+	a.watch_fd_persistent(r2, .readable, qt_not_yet, voidptr(u64(3)))
+	w.drop_watch(r2, 100)
+	w.watches[r2].armed = false // as on_watch_event leaves it for an event
+	w.run_orphan(r2, true)
+	assert qt_runs.order == [3]
+	assert w.watches[r2].client_fd == kq_watch_free && !w.watches[r2].armed
+	// So is one whose step to another fd armed nothing: it read its reply
+	// and tried to move on (#257), it does not wait here.
+	qt_reset()
+	r3, _ := qt_pipe()
+	a.watch_fd_persistent(r3, .readable, qt_bad_step, voidptr(u64(4)))
+	w.drop_watch(r3, 100)
+	w.watches[r3].armed = false
+	w.run_orphan(r3, false)
+	assert qt_runs.order == [4]
+	assert w.watches[r3].client_fd == kq_watch_free && !w.watches[r3].armed
+}
+
+// A registration that reported is out of the kqueue until its event is
+// served. A watch that arrives in between (earlier in the same batch) finds
+// it gone, as it would if the app had closed the fd: the batch tells the two
+// apart, and the newcomer queues.
+fn test_join_while_the_event_is_pending() {
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	mut a := qt_loop(w, 100)
+	a.watch_fd_persistent(r, .readable, qt_cont, unsafe { nil })
+	b := u8(`x`)
+	assert C.write(wr, &b, 1) == 1
+	mut events := [8]C.kevent{}
+	assert qt_wait(mut w, mut events) == 1 // read, not served yet
+	mut l := qt_loop(w, 101)
+	l.watch_fd_persistent(r, .readable, qt_cont, unsafe { nil })
+	assert l.last_watched == r
+	assert w.watches[r].client_fd == 100
+	assert qt_queue(w, r) == [101]
+}
+
+// The app closed the fd under its waiters, and the number is a new file's
+// (vanilla#342): the next watch on the number finds the registration gone
+// and nothing pending, so the old waiters are retired (a parked connection
+// is closed: nothing can resume it; a tombstone just goes) and the watch is
+// a fresh one, the head.
+fn test_join_on_a_closed_fd_retires_its_waiters() {
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	parked := qt_conn(mut w, r)
+	mut a := qt_loop(w, parked)
+	a.watch_fd_persistent(r, .readable, qt_cont, unsafe { nil })
+	mut b := qt_loop(w, 101)
+	b.watch_fd_persistent(r, .readable, qt_cont, unsafe { nil })
+	w.drop_watch(r, 101) // a tombstone behind the head
+	C.close(r)
+	C.close(wr)
+	r2, _ := qt_pipe()
+	assert r2 == r, 'the new pipe did not get the freed number'
+	mut c := qt_loop(w, 102)
+	c.watch_fd(r2, .readable, qt_other, voidptr(u64(9)))
+	assert c.last_watched == r2
+	assert w.watches[r2].client_fd == 102 && w.watches[r2].udata == voidptr(u64(9))
+	assert w.watches[r2].queue.len == 0
+	assert !w.watches[r2].persistent && w.watches[r2].armed
+	assert !qt_open(parked), 'the request parked on the closed fd was left parked'
+	assert w.is_dead(w.conns[parked])
+}
+
+// What a tombstone's run may watch (register_orphan_watch): its own fd, as
+// the head it is; another caller-owned fd, where it leaves one tombstone,
+// behind whoever waits there, however often it watches it; a request-owned
+// fd, which is never armed and is closed after the run. Never a number that
+// is a connection of this worker.
+fn test_tombstone_run_watches() {
+	mut w := qt_worker()
+	src, _ := qt_pipe()
+	mut a := qt_loop(w, 100)
+	a.watch_fd_persistent(src, .readable, qt_cont, voidptr(u64(1)))
+	mut q := qt_loop(w, 101)
+	q.watch_fd_persistent(src, .readable, qt_cont, voidptr(u64(2)))
+	w.drop_watch(src, 100)
+	w.run_src = src // as run_orphan sets it
+	w.orphan_step = -1
+	mut run := qt_loop(w, kq_watch_orphaned)
+	// Its own fd: the head's re-arm.
+	gen := w.watches[src].gen
+	run.watch_fd_persistent(src, .readable, qt_other, voidptr(u64(5)))
+	assert run.last_watched == src
+	assert w.watches[src].client_fd == kq_watch_orphaned && w.watches[src].udata == voidptr(u64(5))
+	assert w.watches[src].gen != gen && qt_queue(w, src) == [101]
+	// Another pooled fd (a socket), with a live head: one tombstone behind it.
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	other := int(sv[0])
+	mut h := qt_loop(w, 102)
+	h.watch_fd_persistent(other, .readable, qt_cont, unsafe { nil })
+	run.watch_fd_persistent(other, .readable, qt_other, voidptr(u64(6)))
+	assert run.last_watched == other
+	assert qt_queue(w, other) == [kq_watch_orphaned]
+	run.watch_fd_persistent(other, .readable, qt_other, voidptr(u64(7)))
+	assert qt_queue(w, other) == [kq_watch_orphaned]
+	assert w.watches[other].queue[0].udata == voidptr(u64(7))
+	assert w.watches[other].client_fd == 102
+	// A repeat with the other interest moves the fd's one registration to it.
+	other_gen := w.watches[other].gen
+	run.watch_fd_persistent(other, .writable, qt_other, voidptr(u64(8)))
+	assert run.last_watched == other && qt_queue(w, other) == [kq_watch_orphaned]
+	assert w.watches[other].queue[0].udata == voidptr(u64(8))
+	assert w.watches[other].writable && w.watches[other].gen != other_gen
+	mut events := [8]C.kevent{}
+	assert qt_wait(mut w, mut events) == 1 // a socket with room is writable at once
+	assert int(events[0].ident) == other && events[0].filter == kqueue.evfilt_write
+	assert u64(events[0].udata) == w.watches[other].gen
+	// A request-owned fd: not armed, not recorded, closed after the run.
+	timer, _ := qt_pipe()
+	run.watch_fd(timer, .readable, qt_other, unsafe { nil })
+	assert run.last_watched == timer
+	assert w.watches[timer].client_fd == kq_watch_free && !w.watches[timer].armed
+	assert w.orphan_fd == timer
+	w.close_orphan_fd()
+	assert !qt_open(timer) && w.orphan_fd == -1
+	// A connection of this worker: refused, and never closed.
+	conn := qt_conn(mut w, -1)
+	run.watch_fd(conn, .readable, qt_other, unsafe { nil })
+	assert run.last_watched == -1 && w.orphan_fd == -1
+	run.watch_fd_persistent(conn, .writable, qt_other, unsafe { nil })
+	assert run.last_watched == -1
+	assert w.watches[conn].client_fd == kq_watch_free && !w.watches[conn].armed
+	w.orphan_fd = conn
+	w.close_orphan_fd()
+	assert qt_open(conn)
+	// Nor a fd others wait on.
+	w.orphan_fd = other
+	w.close_orphan_fd()
+	assert qt_open(other)
+}

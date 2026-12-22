@@ -51,9 +51,10 @@ per-request allocation.
   when that fd is ready, with `event_loop.orphaned()` true, to drain the reply
   (its answer is discarded). Linux epoll (plain HTTP and HTTPS) + io_uring and
   macOS/kqueue; on Windows/IOCP a `.suspend` closes the connection (no watch
-  reactor there yet). kqueue parks one request per watched fd: a second one
-  parking on an fd that already has a parked request is not armed, and its
-  connection is closed.
+  reactor there yet). Several requests may park on one fd (a pooled
+  connection carrying pipelined queries): on epoll and kqueue they are
+  resumed in the order they parked, one readiness serving as many as have
+  their reply.
 - **Bounding a wait** — a park lasts as long as its fd takes, unless it has a
   deadline: `Limits.park_timeout_ms` for every park, or one per watch with
   `event_loop.watch_fd_deadline(..., timeout_ms)` /

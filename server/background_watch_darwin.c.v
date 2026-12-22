@@ -35,11 +35,13 @@ fn (mut w KqWorker) start_background(on_worker_start core.WorkerStartFn) {
 //     registration the continuation made and then gave up out of the kqueue;
 //   • .suspend on another fd, or on none: ext_fd stays the app's, open, and
 //     reports nothing until it is watched again.
+// A fd that others wait on too (watch_queue_darwin.c.v) is never closed
+// here: the next waiter takes this watch's place.
 // Out of line: background watches are rare next to requests.
 @[direct_array_access; noinline]
 fn (mut w KqWorker) run_background(ext_fd int, ready_err bool) {
-	watch := w.watches[ext_fd]
-	w.watches[ext_fd].client_fd = kq_watch_free // one-shot: its registration is gone
+	cont := w.watches[ext_fd].cont
+	udata := w.watches[ext_fd].udata
 	unsafe {
 		w.scratch.len = 0
 	}
@@ -48,14 +50,24 @@ fn (mut w KqWorker) run_background(ext_fd int, ready_err bool) {
 		reactor:  unsafe { voidptr(w) }
 		register: kqueue_async_register
 	}
-	step := call_wake(watch.cont, mut w.scratch, ext_fd, ready_err, watch.udata, w.state, mut
-		bg_loop)
-	if step == .suspend {
-		return // watching ext_fd again, or stepped away from it: nothing to undo
+	// The watch keeps its place while it runs: a watch on ext_fd from this
+	// run is its own (run_src).
+	w.run_src = ext_fd
+	step := call_wake(cont, mut w.scratch, ext_fd, ready_err, udata, w.state, mut bg_loop)
+	w.run_src = -1
+	if step == .suspend && bg_loop.last_watched == ext_fd {
+		return
 	}
-	if w.watches[ext_fd].client_fd == kq_watch_background {
-		// It watched ext_fd again, then gave up: the watch goes with the fd.
-		w.watches[ext_fd].client_fd = kq_watch_free
+	if w.watches[ext_fd].client_fd != kq_watch_background {
+		return // its fd was closed under it, and the number is another watch's
 	}
-	C.close(ext_fd)
+	if w.watches[ext_fd].queue.len > 0 {
+		w.next_head(ext_fd)
+		return
+	}
+	w.watches[ext_fd].client_fd = kq_watch_free
+	if step != .suspend {
+		w.watches[ext_fd].armed = false
+		C.close(ext_fd)
+	}
 }

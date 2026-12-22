@@ -1,6 +1,7 @@
-// vtest build: linux
+// vtest build: !windows
 // A watch slot that stays active after the app closed its fd must never get
-// a later file's events (vanilla#342). The epoll worker sends an event on a
+// a later file's events (vanilla#342), on the epoll and on the kqueue worker.
+// The epoll worker sends an event on a
 // number with an active watch slot to that watch before anything else, and a
 // slot can outlive its fd: a caller-owned watch whose park timed out becomes
 // a tombstone once its continuation returns (retire_watch), and the requests
@@ -30,21 +31,24 @@
 // Every client must be served, the closed fd's continuations must never run
 // again, and a request still parked on the closed fd is closed: nothing can
 // resume it (except in the guard's case, where its slot stays as it was).
+//
+// Each case is a check_*(backend) function with a test_kqueue_* and a
+// test_epoll_* wrapper. The fds the requests park on are testkit signal fds
+// (an eventfd on Linux, one end of a socketpair on macOS: one number each),
+// and "registered in the worker's event loop" is testkit.loop_has_fd.
 module main
 
-import os
 import core
 import server
 import sync.stdatomic
+import testkit
 import time
 import vtest
 
 #include <fcntl.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
-fn C.eventfd(initval u32, flags int) int
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.close(fd int) int
@@ -113,26 +117,11 @@ fn old_runs() int {
 	return int(stdatomic.load_i64(&ss.old_runs))
 }
 
-// in_epoll reports whether fd n is registered in epoll instance ep, from
-// /proc/self/fdinfo/<ep> ("tfd: %8d events: ..." per registration).
-fn in_epoll(ep int, n int) bool {
-	s := os.read_file('/proc/self/fdinfo/${ep}') or { return false }
-	for line in s.split_into_lines() {
-		if line.starts_with('tfd:') {
-			f := line.fields()
-			if f.len > 1 && f[1].int() == n {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // taken reports whether the accept thread gave number n to a client and
-// registered it in epoll instance ep. The fcntl comes first: reading /proc
-// opens a file, which would take n while it is free.
+// registered it in the worker's event loop ep. The fcntl comes first: reading
+// /proc opens a file, which would take n while it is free.
 fn taken(n int, ep int) bool {
-	return C.fcntl(n, C.F_GETFD, 0) >= 0 && in_epoll(ep, n)
+	return C.fcntl(n, C.F_GETFD, 0) >= 0 && testkit.loop_has_fd(ep, n)
 }
 
 // closed_fd runs where the app closes fd n: it lets the test connect clients
@@ -166,15 +155,14 @@ fn old_run(ready_fd int) {
 }
 
 fn drain(fd int) int {
-	mut tmp := [8]u8{}
-	return C.vanilla_read(fd, &tmp[0], 8)
+	return testkit.signal_fd_drain(fd)
 }
 
 fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	if req.len > 9 && req[5] == `p` && req[6] == `o` { // GET /pooled
-		// A pooled connection that never answers (an eventfd nobody writes),
+		// A pooled connection that never answers (a signal fd nobody fires),
 		// parked on with a deadline.
-		pooled := C.eventfd(0, C.EFD_NONBLOCK | C.EFD_CLOEXEC)
+		pooled := testkit.signal_fd(false)
 		event_loop.watch_fd_persistent_deadline(pooled, .readable, on_pooled, unsafe { nil },
 			20)
 		return .suspend
@@ -183,7 +171,7 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 		mut p := unsafe { ss }
 		mut shared := int(stdatomic.load_i64(&ss.shared_fd))
 		if shared < 0 {
-			shared = C.eventfd(0, C.EFD_NONBLOCK | C.EFD_CLOEXEC)
+			shared = testkit.signal_fd(false)
 			stdatomic.store_i64(&p.shared_fd, shared)
 		}
 		parks := stdatomic.load_i64(&ss.parks)
@@ -224,30 +212,10 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 	return .done
 }
 
-// fd_numbered makes an eventfd numbered n, which must be free: the kernel
-// gives the lowest free number, so it holds the lower ones it gets on the
-// way, then closes them. -1 when n is not reached.
+// fd_numbered makes a signal fd numbered n, which must be free; -1 when n
+// is not reached.
 fn fd_numbered(n int) int {
-	mut extra := []int{}
-	mut got := -1
-	for _ in 0 .. 64 {
-		fd := C.eventfd(0, C.EFD_NONBLOCK | C.EFD_CLOEXEC)
-		if fd == n {
-			got = fd
-			break
-		}
-		if fd < 0 || fd > n {
-			if fd >= 0 {
-				C.close(fd)
-			}
-			break
-		}
-		extra << fd
-	}
-	for fd in extra {
-		C.close(fd)
-	}
-	return got
+	return testkit.signal_fd_numbered(n)
 }
 
 // on_pooled gives up on its pooled connection when its park times out: it
@@ -344,7 +312,8 @@ fn on_again(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidp
 }
 
 fn tcp_socket() int {
-	fd := C.socket(C.AF_INET, C.SOCK_STREAM | C.SOCK_CLOEXEC, 0)
+	fd := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
+	C.fcntl(fd, C.F_SETFD, C.FD_CLOEXEC)
 	mut t := [2]i64{}
 	t[0] = 3 // SO_RCVTIMEO: 3 s, where a response takes milliseconds
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVTIMEO, voidptr(&t[0]), 16)
@@ -367,8 +336,13 @@ fn close_all(socks []int) {
 
 fn tcp_connect(fd int, port int) {
 	mut a := [16]u8{}
-	unsafe {
-		*(&u16(&a[0])) = u16(C.AF_INET)
+	$if macos {
+		a[0] = 16 // sin_len
+		a[1] = u8(C.AF_INET)
+	} $else {
+		unsafe {
+			*(&u16(&a[0])) = u16(C.AF_INET)
+		}
 	}
 	a[2] = u8(port >> 8)
 	a[3] = u8(port & 0xff)
@@ -475,10 +449,10 @@ fn report(name string) {
 	eprintln("[${name}] freed fd=${freed()} went to another file: ${reused()}; runs of the closed fd's continuation: ${old_runs()} (last ready_fd=${stdatomic.load_i64(&ss.old_fd)})")
 }
 
-fn start(cfg server.ServerConfig) &vtest.Harness {
+fn start(backend server.IOBackend, cfg server.ServerConfig) &vtest.Harness {
 	return vtest.start(server.ServerConfig{
 		...cfg
-		io_multiplexing: .epoll
+		io_multiplexing: backend
 		workers:         1
 		handler:         handle
 	}) or { panic(err) }
@@ -487,9 +461,9 @@ fn start(cfg server.ServerConfig) &vtest.Harness {
 // The issue's repro: the timed-out continuation closes its caller-owned fd
 // and, before it returns, the accept thread registers a client under the
 // number. The tombstone then stays on the client's number.
-fn timed_out_close_case(name string, limits server.Limits) {
+fn timed_out_close_case(backend server.IOBackend, name string, limits server.Limits) {
 	ss_reset(true)
-	mut h := start(server.ServerConfig{
+	mut h := start(backend, server.ServerConfig{
 		limits: limits
 	})
 	defer {
@@ -514,14 +488,14 @@ fn timed_out_close_case(name string, limits server.Limits) {
 	assert old_runs() == 0, 'the tombstone of a closed fd ran on another file'
 }
 
-fn test_epoll_timed_out_continuation_closing_its_persistent_fd() {
-	timed_out_close_case('timed out, fd closed', server.Limits{})
+fn check_timed_out_continuation_closing_its_persistent_fd(backend server.IOBackend) {
+	timed_out_close_case(backend, 'timed out, fd closed', server.Limits{})
 }
 
 // The same with accept-time births on (a read timeout): the client is born
 // from the birth queue before its first event reaches the slot.
-fn test_epoll_timed_out_continuation_closing_its_persistent_fd_births_on() {
-	timed_out_close_case('timed out, fd closed, births on', server.Limits{
+fn check_timed_out_continuation_closing_its_persistent_fd_births_on(backend server.IOBackend) {
+	timed_out_close_case(backend, 'timed out, fd closed, births on', server.Limits{
 		read_timeout_ms: 5000
 	})
 }
@@ -529,9 +503,9 @@ fn test_epoll_timed_out_continuation_closing_its_persistent_fd_births_on() {
 // A pipelined queue: the head closes the shared fd and answers; the
 // tombstone behind it (its client left) re-arms on the same edge and waits.
 // The slot stays active, and a client gets the number afterwards.
-fn test_epoll_queue_whose_head_closes_the_fd() {
+fn check_queue_whose_head_closes_the_fd(backend server.IOBackend) {
 	ss_reset(false)
-	mut h := start(server.ServerConfig{})
+	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
 	}
@@ -553,8 +527,7 @@ fn test_epoll_queue_whose_head_closes_the_fd() {
 	// side, which tombstones its slot; cb keeps its number.
 	C.shutdown(cb, C.SHUT_WR)
 	assert wait_eof(cb), 'the server did not close the connection of a client that left'
-	one := u64(1)
-	C.vanilla_write(int(stdatomic.load_i64(&ss.shared_fd)), &one, 8) // the head's reply
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.shared_fd))) // the head's reply
 	ra := read_until(ca, closed_resp.len)
 	assert ra == closed_resp
 	assert wait_for(&ss.behind, 1), 'the tombstone behind the head did not run'
@@ -569,9 +542,9 @@ fn test_epoll_queue_whose_head_closes_the_fd() {
 // A request parked on a pooled fd that another request's handler closes
 // (and holds until a client gets the number): nothing can resume the parked
 // request any more, so its connection is closed, and the client is served.
-fn test_epoll_request_parked_on_an_fd_closed_under_it() {
+fn check_request_parked_on_an_fd_closed_under_it(backend server.IOBackend) {
 	ss_reset(true)
-	mut h := start(server.ServerConfig{})
+	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
 	}
@@ -604,9 +577,9 @@ fn test_epoll_request_parked_on_an_fd_closed_under_it() {
 // A later request watches a new fd that got the closed fd's number while
 // its tombstone still holds the slot: the new watch must get its own
 // readiness, not wait behind the tombstone, which would consume it.
-fn test_epoll_new_watch_on_the_number_of_a_closed_fd() {
+fn check_new_watch_on_the_number_of_a_closed_fd(backend server.IOBackend) {
 	ss_reset(false)
-	mut h := start(server.ServerConfig{})
+	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
 	}
@@ -623,8 +596,7 @@ fn test_epoll_new_watch_on_the_number_of_a_closed_fd() {
 	assert read_until(c1, timeout_resp.len) == timeout_resp
 	send_str(c2, 'GET /again HTTP/1.1\r\nHost: x\r\n\r\n')
 	assert wait_for(&ss.again_fd, 0), 'interleaving not reached: no new fd got the freed number ${freed()}'
-	one := u64(1)
-	C.vanilla_write(int(stdatomic.load_i64(&ss.again_fd)), &one, 8) // the new fd is ready
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.again_fd))) // the new fd is ready
 	r2 := read_until(c2, again_resp.len)
 	report('new watch on the number')
 	assert r2 == again_resp, 'the new watch was never woken: the tombstone consumed its readiness (${r2.len} bytes)'
@@ -639,9 +611,9 @@ fn test_epoll_new_watch_on_the_number_of_a_closed_fd() {
 // empty queue (array.delete panicked, which ends the process) and the request
 // queued behind was closed. Kept, that request waits on the new fd, answers
 // once it is ready, and the server stays up.
-fn test_epoll_head_reopening_its_fd_under_the_same_number() {
+fn check_head_reopening_its_fd_under_the_same_number(backend server.IOBackend) {
 	ss_reset(false)
-	mut h := start(server.ServerConfig{})
+	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
 	}
@@ -659,13 +631,12 @@ fn test_epoll_head_reopening_its_fd_under_the_same_number() {
 	tcp_connect(cb, h.port())
 	send_str(cb, 'GET /reopen HTTP/1.1\r\nHost: x\r\n\r\n')
 	assert wait_for(&ss.parks, 2), 'the second request did not park'
-	one := u64(1)
-	C.vanilla_write(int(stdatomic.load_i64(&ss.shared_fd)), &one, 8) // the head's reply
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.shared_fd))) // the head's reply
 	ra := read_until(ca, closed_resp.len)
 	report('head reopens its fd')
 	assert reused(), 'interleaving not reached: the head did not get the number back'
 	assert ra == closed_resp
-	C.vanilla_write(freed(), &one, 8) // the new fd under that number is ready
+	testkit.signal_fd_fire(freed()) // the new fd under that number is ready
 	rb := read_until(cb, kept_resp.len)
 	tcp_connect(cc, h.port())
 	send_str(cc, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
@@ -674,4 +645,82 @@ fn test_epoll_head_reopening_its_fd_under_the_same_number() {
 	assert rc == ok_resp
 	assert old_runs() == 0, "the head's rejected watch ran"
 	C.close(freed())
+}
+
+// --- kqueue (macOS) ----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on Linux, where the member does not exist.
+
+fn test_kqueue_timed_out_continuation_closing_its_persistent_fd() {
+	$if macos {
+		check_timed_out_continuation_closing_its_persistent_fd(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_timed_out_continuation_closing_its_persistent_fd_births_on() {
+	$if macos {
+		check_timed_out_continuation_closing_its_persistent_fd_births_on(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_queue_whose_head_closes_the_fd() {
+	$if macos {
+		check_queue_whose_head_closes_the_fd(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_request_parked_on_an_fd_closed_under_it() {
+	$if macos {
+		check_request_parked_on_an_fd_closed_under_it(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_new_watch_on_the_number_of_a_closed_fd() {
+	$if macos {
+		check_new_watch_on_the_number_of_a_closed_fd(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_head_reopening_its_fd_under_the_same_number() {
+	$if macos {
+		check_head_reopening_its_fd_under_the_same_number(unsafe { server.IOBackend(0) })
+	}
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_timed_out_continuation_closing_its_persistent_fd() {
+	$if linux {
+		check_timed_out_continuation_closing_its_persistent_fd(.epoll)
+	}
+}
+
+fn test_epoll_timed_out_continuation_closing_its_persistent_fd_births_on() {
+	$if linux {
+		check_timed_out_continuation_closing_its_persistent_fd_births_on(.epoll)
+	}
+}
+
+fn test_epoll_queue_whose_head_closes_the_fd() {
+	$if linux {
+		check_queue_whose_head_closes_the_fd(.epoll)
+	}
+}
+
+fn test_epoll_request_parked_on_an_fd_closed_under_it() {
+	$if linux {
+		check_request_parked_on_an_fd_closed_under_it(.epoll)
+	}
+}
+
+fn test_epoll_new_watch_on_the_number_of_a_closed_fd() {
+	$if linux {
+		check_new_watch_on_the_number_of_a_closed_fd(.epoll)
+	}
+}
+
+fn test_epoll_head_reopening_its_fd_under_the_same_number() {
+	$if linux {
+		check_head_reopening_its_fd_under_the_same_number(.epoll)
+	}
 }

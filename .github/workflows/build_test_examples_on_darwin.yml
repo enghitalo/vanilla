@@ -32,9 +32,12 @@ jobs:
       fail-fast: false # Continue other jobs if one fails
       matrix:
         folder:
-          # async_watch_hangup (on_worker_start) and efficient_date (a hard-coded
-          # `io_multiplexing: .epoll`) are Linux-only: they run in the Linux lane.
+          # efficient_date (a hard-coded `io_multiplexing: .epoll`) is Linux-only,
+          # and so are the async examples built on a timerfd (async_timer,
+          # async_time_limit, async_multi_watch, async_fan_out, async_date_timerfd)
+          # and async_incremental_read (pipe2, /proc): they run in the Linux lane.
           - examples/async_pipe/src
+          - examples/async_watch_hangup # a clientless watch armed in on_worker_start
           - examples/auth/src # its argon2-offload e2e test is Linux-only (vtest build: linux)
           - examples/chunked_streaming/src
           - examples/compression/src
@@ -151,12 +154,32 @@ jobs:
         run: |
           v test tests/watch_park_test.v
       # The watch runtime's own suites: park deadlines (the e2e checks, and
-      # the worker's deadline heap).
+      # the worker's deadline heap), tombstones, several requests parked on
+      # one fd (the queue's unit tests, then pg_async pipelining and cancel
+      # against the fake PostgreSQL, which needs python3: preinstalled), and
+      # the forced interleavings of a watched fd closed under its waiters.
       - name: Park deadlines on kqueue
         shell: bash
         run: |
           v test tests/park_deadline_test.v
           v test server/kqueue_park_timer_test.v
+      - name: Tombstones and queued waiters on kqueue
+        shell: bash
+        run: |
+          v test tests/orphaned_run_test.v
+          v test server/kqueue_watch_queue_test.v
+      - name: pg_async on kqueue
+        shell: bash
+        env:
+          VANILLA_REQUIRE_FAKE_PG: 1
+        run: |
+          v test tests/pg_async_e2e_test.v
+          v test tests/pg_async_cancel_test.v
+      - name: Closed watch fds on kqueue
+        shell: bash
+        run: |
+          v test tests/late_detach_test.v
+          v test tests/stale_watch_slot_test.v
       - name: Out of fds on kqueue
         shell: bash
         run: |

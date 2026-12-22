@@ -725,6 +725,12 @@ fn test_kqueue_rearm_on_timeout_keeps_waiting() ! {
 	}
 }
 
+fn test_kqueue_pipelined_slot_times_out_behind_the_head() ! {
+	$if macos {
+		check_pipelined_slot_times_out_behind_the_head(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_background_watch_from_a_tombstone_run() ! {
 	$if macos {
 		check_background_watch_from_a_tombstone_run(unsafe { server.IOBackend(0) })!
