@@ -32,8 +32,8 @@ const assets = static_assets.new(static_assets.Config{
 // immutable Cache-Control, and fall back to index.html for client routes.
 // respond_into appends the response to `out`; for a body >= sendfile_min_bytes
 // it hands the file to the worker to stream with sendfile(2) — no userspace
-// copy — and falls back to copying the bytes on backends that can't (TLS,
-// non-Linux). Use respond_into (not respond) to get that fast path.
+// copy — and falls back to copying the bytes on backends that can't (all but
+// epoll and kqueue). Use respond_into (not respond) to get that fast path.
 fn handle(req []u8, mut out []u8, _client_fd int, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
 	assets.respond_into(req, mut out) or {
 		out << response.tiny_bad_request_response

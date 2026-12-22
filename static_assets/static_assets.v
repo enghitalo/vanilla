@@ -106,9 +106,10 @@ pub:
 	// negotiate, in preference order (default: prefer `.br`, then `.gz`).
 	precompressed []Encoding = [Encoding.br, Encoding.gzip]
 	// sendfile_min_bytes: files at least this large are served straight from
-	// disk with sendfile(2) (Linux) instead of being preloaded into RAM, so the
-	// body is never copied through userspace. 0 disables it (preload everything).
-	// Only takes effect on Linux; other OSes always preload (no behavior change).
+	// disk with sendfile(2) (Linux, macOS) instead of being preloaded into RAM,
+	// so the body is never copied through userspace. 0 disables it (preload
+	// everything). Only takes effect on Linux and macOS; other OSes always
+	// preload (no behavior change).
 	// Use respond_into() (not respond()) to get the sendfile fast path.
 	sendfile_min_bytes i64 = 256 * 1024
 	// url_prefix mounts the bundle under a request-path prefix (e.g. '/static/').
@@ -927,10 +928,11 @@ fn append_body(mut out []u8, snap &Snap, off i64, length i64) {
 }
 
 // is_large reports whether a file of `size` bytes should be served from disk
-// with sendfile(2). Only Linux is disk-backed; other OSes always preload, so
-// their behavior is unchanged regardless of the threshold.
+// with sendfile(2). Only Linux and macOS are disk-backed (their epoll and
+// kqueue workers take core.queue_file); other OSes always preload, so their
+// behavior is unchanged regardless of the threshold.
 fn is_large(threshold i64, size i64) bool {
-	$if linux {
+	$if linux || macos {
 		return threshold > 0 && size >= threshold
 	}
 	return false

@@ -53,7 +53,9 @@ fn (mut w KqWorker) run_background(ext_fd int, ready_err bool) {
 	// The watch keeps its place while it runs: a watch on ext_fd from this
 	// run is its own (run_src).
 	w.run_src = ext_fd
+	core.set_queue_file_allowed(false) // no file from a continuation (resume)
 	step := call_wake(cont, mut w.scratch, ext_fd, ready_err, udata, w.state, mut bg_loop)
+	core.set_queue_file_allowed(true)
 	w.run_src = -1
 	if step == .suspend && bg_loop.last_watched == ext_fd {
 		return

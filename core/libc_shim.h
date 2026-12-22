@@ -13,6 +13,9 @@
 #define vanilla_write write
 #define vanilla_pread pread
 #define vanilla_sendfile sendfile
+// macOS's sendfile(2) takes other parameters than Linux's and returns an int: the kqueue worker
+// declares it under this name, so the two declarations never share one (check_c_fn_decls.sh).
+#define vanilla_sendfile_darwin sendfile
 #define vanilla_memset memset
 #define vanilla_memcpy memcpy
 #define vanilla_memmove memmove

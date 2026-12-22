@@ -14,7 +14,8 @@
  * Two gates, both checked by vanilla_sf_queue(): `enabled` is set once by a
  * worker that can send files at all, and `allowed` narrows it per call:
  * around a call whose region the worker never takes (the epoll worker's watch
- * continuations, wake fns and ConnHandlers). vanilla_sf_enable() opens both,
+ * continuations, wake fns and ConnHandlers; the kqueue worker's watch
+ * continuations). vanilla_sf_enable() opens both,
  * so a worker that never calls vanilla_sf_set_allowed() keeps every request
  * allowed.
  *
