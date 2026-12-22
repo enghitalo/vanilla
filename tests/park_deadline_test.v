@@ -725,6 +725,18 @@ fn test_kqueue_rearm_on_timeout_keeps_waiting() ! {
 	}
 }
 
+fn test_kqueue_background_watch_from_a_tombstone_run() ! {
+	$if macos {
+		check_background_watch_from_a_tombstone_run(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_background_watch_from_a_handler() ! {
+	$if macos {
+		check_background_watch_from_a_handler(unsafe { server.IOBackend(0) })!
+	}
+}
+
 // --- epoll (Linux) -----------------------------------------------------------
 
 fn test_epoll_park_timeout_answers_hung_park() ! {

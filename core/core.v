@@ -374,8 +374,8 @@ pub fn (event_loop &EventLoop) orphaned() bool {
 // .suspend to keep watching; .done/.close and the runtime detaches AND closes
 // the fd. Fire-and-forget I/O tied to the worker, e.g. pg_async's
 // CancelRequest. Returns false, arming nothing, where the worker cannot run
-// clientless watches (every backend but the epoll worker): the fd is
-// then still the caller's to close.
+// clientless watches (every backend but the epoll and kqueue workers): the
+// fd is then still the caller's to close.
 pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) bool {
 	mut bg := EventLoop{
 		...event_loop
@@ -423,14 +423,14 @@ pub fn reject_register(mut event_loop EventLoop, ext_fd int, interest WatchInter
 //     or .close (do NOT re-arm) — a re-armed watch on a dead level-triggered
 //     fd busy-spins. (A timerfd never hangs up, so a refresh watch can ignore it.)
 //
-// The background watch shares the worker's epoll loop with normal request
-// handling. epoll backend only.
+// The background watch shares the worker's event loop with normal request
+// handling. The epoll and kqueue workers only.
 pub type WorkerStartFn = fn (worker_state voidptr, mut event_loop EventLoop)
 
 // AfterStartFn runs ONCE, on the main thread, the moment the server is accepting
 // connections — every listener is bound + listening and the worker threads are
 // spawned — right before run() blocks in its accept/idle loop. Unlike
-// WorkerStartFn (which is per-worker, on the worker thread, epoll-only), this is a
+// WorkerStartFn (which is per-worker, on the worker thread, epoll and kqueue only), this is a
 // single process-level lifecycle hook and works on EVERY backend.
 //
 // It takes no arguments: it is the "server is up" signal. Use it to log

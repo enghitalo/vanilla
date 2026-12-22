@@ -25,7 +25,7 @@ per-request allocation.
 |---|---|---|---|
 | Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, TLS |
 | Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state` |
-| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, `make_state`, limits + timeouts |
+| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, park deadlines, `make_state`, `on_worker_start`, limits + timeouts |
 | Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.done`/`.close` only (`.suspend` closes), `make_state`, limits + timeouts |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, never a default |
 
@@ -68,7 +68,7 @@ per-request allocation.
   watch is a plain watch.
   `event_loop.watch_fd_background(...)` arms a clientless watch from a handler
   or continuation (fire-and-forget I/O on the worker, e.g. pg_async's
-  CancelRequest; epoll worker only, false elsewhere).
+  CancelRequest; the epoll and kqueue workers only, false elsewhere).
 - **Server push** — a taken-over connection (WebSocket, SSE, h2c) can
   `event_loop.subscribe(wake_fn, sub_state)`: it keeps reading its client,
   and its wake fn (a `core.WakeFn`, called on its own worker between client
@@ -109,7 +109,7 @@ per-request allocation.
 
 `on_worker_start` arms clientless background watches (e.g. a periodic timerfd that
 refreshes per-worker state with no extra thread). Linux/epoll, plain HTTP or
-HTTPS.
+HTTPS, and macOS/kqueue.
 
 ## Minimal server
 

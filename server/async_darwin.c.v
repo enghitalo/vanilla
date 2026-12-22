@@ -28,8 +28,8 @@
 // a mark in its table slot until the batch ends (KqWorker.dead).
 //
 // Not here (see server/README.md): TLS, core.queue_file, connection takeover,
-// clientless watches, and more than one request parked on one fd at a time.
-// Park deadlines are in park_deadline_darwin.c.v.
+// and more than one request parked on one fd at a time. Park deadlines are in
+// park_deadline_darwin.c.v, clientless watches in background_watch_darwin.c.v.
 
 module server
 
@@ -63,10 +63,13 @@ const kq_stream_body_above = 1024 * 1024
 // First length of the fd-indexed tables (KqWorker.conns, KqWorker.watches);
 // they double as needed.
 const kq_table_min = 1024
-// KqWatch.client_fd when nothing waits on the fd, and when a tombstone does
-// (drop_watch).
+// KqWatch.client_fd when nothing waits on the fd, when a tombstone does
+// (drop_watch), and when a clientless watch does (run_background).
+// kq_watch_orphaned is also the client_fd of a tombstone run's EventLoop,
+// which tells its watches from a clientless one's (-1).
 const kq_watch_free = -1
 const kq_watch_orphaned = -2
+const kq_watch_background = -3
 
 // KqConn is one connection's state, from its first event to its close. The
 // poll backend's PollConn is its twin; awaiting_fd and the three flags after
@@ -95,7 +98,7 @@ mut:
 // it, and how to resume it.
 struct KqWatch {
 mut:
-	client_fd  int = kq_watch_free // the parked connection, kq_watch_free or kq_watch_orphaned
+	client_fd  int = kq_watch_free // the parked connection, kq_watch_free, kq_watch_orphaned or kq_watch_background
 	gen        u64 // the udata its kqueue registration carries
 	cont       core.WakeFn = unsafe { nil }
 	udata      voidptr     = unsafe { nil }
@@ -129,9 +132,9 @@ mut:
 	state      voidptr // make_state's value for this worker
 	inflight   &core.Counter = unsafe { nil }
 	active     &core.Counter = unsafe { nil }
-	// A tombstone's continuation is running (run_orphan): its output goes to
-	// scratch, and a request-owned fd it watches (orphan_fd) is closed after it.
-	orphan    bool
+	// A continuation that answers no one (a tombstone's, run_orphan; a
+	// clientless watch's, run_background) appends to scratch. A request-owned
+	// fd that a tombstone's watches (orphan_fd) is closed after its run.
 	orphan_fd int = -1
 	scratch   []u8
 	// Park deadlines (park_deadline_darwin.c.v). timers is the heap of the
@@ -150,7 +153,7 @@ mut:
 // process_kqueue_worker is the worker loop (one per worker thread). Client
 // fds (registered by the accept loop) and watched fds share this kqueue.
 @[direct_array_access]
-fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, limits Limits, inflight &core.Counter, active_conns &core.Counter) {
+fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter) {
 	mut state := voidptr(unsafe { nil })
 	if make_state != unsafe { nil } {
 		state = make_state()
@@ -176,6 +179,11 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 	}
 	if limits.park_timeout_ms > 0 {
 		w.park_ns = u64(limits.park_timeout_ms) * 1_000_000
+	}
+	// Clientless background watches (ServerConfig.on_worker_start), armed on
+	// this worker's kqueue once, before it serves: background_watch_darwin.c.v.
+	if on_worker_start != unsafe { nil } {
+		w.start_background(on_worker_start)
 	}
 	// sweep_ms > 0 iff any timeout (read, write, idle) is on. With none set
 	// there are no clock reads, no sweep, and kevent() blocks without a timeout.
@@ -981,23 +989,26 @@ fn (mut w KqWorker) discard_while_closing(fd int, mut cs KqConn) {
 // the registration is gone once it has reported, so a fd the app keeps (a
 // pooled connection) reports nothing between two watches. last_watched stays
 // -1 when nothing was armed:
-//   • a clientless watch (watch_fd_background): this runtime resumes
-//     connections only;
 //   • a fd another request is parked on: one request per fd at a time here;
 //   • a fd kqueue refuses.
-// A watch on the client's own socket uses the connection's own filters.
+// A watch on the client's own socket uses the connection's own filters. A
+// watch with no client (ev.client_fd -1: on_worker_start,
+// watch_fd_background, a clientless continuation) is a background watch,
+// which run_background runs; a tombstone's (kq_watch_orphaned) is a tombstone.
 @[direct_array_access]
 fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchInterest, cont core.WakeFn, udata voidptr) {
 	mut w := unsafe { &KqWorker(ev.reactor) }
 	client_fd := ev.client_fd
 	earlier := ev.last_watched
 	ev.last_watched = -1
-	if ext_fd < 0 || (client_fd < 0 && !w.orphan) {
+	if ext_fd < 0 {
 		return
 	}
-	if earlier >= 0 && earlier != ext_fd && !w.orphan {
+	orphan := client_fd == kq_watch_orphaned // run_orphan's EventLoop
+	if earlier >= 0 && earlier != ext_fd && client_fd >= 0 {
 		// A second watch from one call: the request can park on one fd only,
-		// so the earlier watch ends like any watch its request does not wait on.
+		// so the earlier watch ends like any watch its request does not wait
+		// on. (A clientless call may arm as many as it likes.)
 		w.drop_watch(earlier, client_fd)
 	}
 	if ext_fd >= w.watches.len {
@@ -1039,7 +1050,7 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 		return
 	}
 	holder := w.watches[ext_fd].client_fd
-	if holder != kq_watch_free && holder != client_fd {
+	if holder != kq_watch_free && (holder != client_fd || client_fd < 0) {
 		// The number has a watch whose request has not resumed. If its
 		// registration is still in the kqueue the watch is real: refuse this
 		// one. If not, the app closed that fd under its watch and ext_fd is a
@@ -1049,7 +1060,7 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 			return
 		}
 	}
-	if w.orphan && !ev.persistent {
+	if orphan && !ev.persistent {
 		// A tombstone's continuation watching a request-owned fd (a backoff
 		// timer): its request is gone, so it is never resumed. The fd is
 		// closed once the continuation returns (run_orphan).
@@ -1073,7 +1084,7 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 		return
 	}
 	w.watches[ext_fd] = KqWatch{
-		client_fd:  if w.orphan { kq_watch_orphaned } else { client_fd }
+		client_fd:  if client_fd == -1 { kq_watch_background } else { client_fd }
 		gen:        w.watch_gen
 		cont:       cont
 		udata:      udata
@@ -1081,9 +1092,10 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 		persistent: ev.persistent
 	}
 	ev.last_watched = ext_fd
-	if !w.orphan {
+	if client_fd >= 0 {
 		// The deadline this watch asked for, for the park that follows (park).
-		// A tombstone's watch has none: its drain waits as long as its fd does.
+		// A tombstone's watch and a clientless one have none: they wait as
+		// long as their fd does.
 		w.park_fd = client_fd
 		w.park_ms = ev.timeout_ms
 	}
@@ -1125,6 +1137,10 @@ fn (mut w KqWorker) on_watch_event(ext_fd int, gen u64, ready_err bool) {
 	client_fd := w.watches[ext_fd].client_fd
 	if client_fd == kq_watch_orphaned {
 		w.run_orphan(ext_fd, ready_err)
+		return
+	}
+	if client_fd == kq_watch_background {
+		w.run_background(ext_fd, ready_err)
 		return
 	}
 	if client_fd < 0 {
@@ -1239,7 +1255,8 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 // on that fd has arrived (or the fd failed) and must be consumed, so the
 // connection stays in step for its next request. The run answers no one: it
 // is told so (event_loop.orphaned()), what it appends is discarded, and
-// event_loop.client_fd is -1. It may watch the fd again (the reply came in
+// event_loop.client_fd names no connection (kq_watch_orphaned, which marks
+// the run's own watches). It may watch the fd again (the reply came in
 // part), or step to another caller-owned fd, and stays a tombstone there.
 // Out of line: tombstones are rare.
 @[direct_array_access; noinline]
@@ -1250,14 +1267,13 @@ fn (mut w KqWorker) run_orphan(ext_fd int, ready_err bool) {
 		w.scratch.len = 0
 	}
 	mut event_loop := core.EventLoop{
-		loop_fd:  w.kq
-		reactor:  unsafe { voidptr(w) }
-		register: kqueue_async_register
-		reason:   .orphaned
+		client_fd: kq_watch_orphaned
+		loop_fd:   w.kq
+		reactor:   unsafe { voidptr(w) }
+		register:  kqueue_async_register
+		reason:    .orphaned
 	}
-	w.orphan = true
 	call_wake(watch.cont, mut w.scratch, ext_fd, ready_err, watch.udata, w.state, mut event_loop)
-	w.orphan = false
 	if w.orphan_fd >= 0 {
 		C.close(w.orphan_fd)
 		w.orphan_fd = -1
