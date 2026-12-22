@@ -279,6 +279,62 @@ fn test_watch_for_another_caller_from_the_heads_run() {
 	_ = wr
 }
 
+// qt_bg_same hands the fd it ran on to a clientless watch (payload 9).
+fn qt_bg_same(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	event_loop.watch_fd_background(ready_fd, .readable, qt_other, voidptr(u64(9)))
+	return .done
+}
+
+// A waiter behind the head whose park times out runs its continuation while
+// the head keeps the fd. It is not the head's run: a clientless watch it
+// makes on that fd queues, even when the head is a clientless watch itself,
+// whose continuation and payload stay as they were.
+fn test_timed_out_waiter_is_not_the_heads_run() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	mut bg := qt_loop(w, -1)
+	bg.watch_fd(r, .readable, qt_cont, voidptr(u64(1)))
+	c := qt_conn(mut w, r)
+	mut l := qt_loop(w, c)
+	l.watch_fd_persistent(r, .readable, qt_bg_same, voidptr(u64(2)))
+	assert w.watches[r].client_fd == kq_watch_background && qt_queue(w, r) == [c]
+	mut cs := w.conns[c]
+	w.timing_out = true
+	w.resume(c, mut cs, r, false)
+	assert w.watches[r].client_fd == kq_watch_background
+	assert w.watches[r].udata == voidptr(u64(1)), "the head lost its payload to the waiter's watch"
+	assert qt_queue(w, r) == [kq_watch_orphaned, kq_watch_background]
+	assert w.run_src == -1
+}
+
+// Whether a fd is its request's or its caller's is what the last watch of a
+// lone head says: a head that watches its number again with a plain watch_fd
+// (its continuation closed the pooled fd, and a fd of its own got the number)
+// has a request-owned fd, which is closed when its client leaves. The mark is
+// sticky only while others wait on the fd.
+fn test_lone_head_watching_again_takes_the_new_watchs_ownership() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	mut l := qt_loop(w, 100)
+	l.watch_fd_persistent(r, .readable, qt_cont, unsafe { nil })
+	assert w.watches[r].persistent
+	mut l2 := qt_loop(w, 100)
+	l2.watch_fd(r, .readable, qt_cont, unsafe { nil })
+	assert !w.watches[r].persistent
+	w.drop_watch(r, 100)
+	assert w.watches[r].client_fd == kq_watch_free && !qt_open(r)
+	// With a waiter behind it the fd stays caller-owned, whatever the head's
+	// next watch says.
+	r2, _ := qt_pipe()
+	mut a := qt_loop(w, 100)
+	a.watch_fd_persistent(r2, .readable, qt_cont, unsafe { nil })
+	mut b := qt_loop(w, 101)
+	b.watch_fd_persistent(r2, .readable, qt_cont, unsafe { nil })
+	mut a2 := qt_loop(w, 100)
+	a2.watch_fd(r2, .readable, qt_cont, unsafe { nil })
+	assert w.watches[r2].persistent && qt_queue(w, r2) == [101]
+}
+
 // A waiter whose client goes keeps its place as a tombstone: the head of a
 // caller-owned fd, the head of any fd others wait on, a waiter behind the
 // head. The fd stays open. Only a request-owned fd nobody else waits on is

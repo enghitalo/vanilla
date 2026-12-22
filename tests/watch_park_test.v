@@ -20,6 +20,8 @@
 //   - a .suspend that armed no watch sends what was appended, then closes;
 //   - unless it is a continuation's, with other requests parked behind it on
 //     its fd: it keeps its place there, and its reply stays its own;
+//   - but not when it tried to watch and was refused: it has read its reply
+//     and stepped away, so the next request's reply is not its own (kqueue);
 //   - a continuation that appends and parks again has that piece sent at once;
 //   - a clientless watch armed in on_worker_start runs when its fd is ready,
 //     as often as it watches again, and its fd is closed once it is done.
@@ -61,6 +63,7 @@ const wp_self_req = 'GET /self HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_nowatch_req = 'GET /nowatch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_stream_req = 'GET /stream HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_queued_req = 'GET /queued HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_refused_req = 'GET /refused HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 
 const wp_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'.bytes()
 const wp_waited = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nwaited'.bytes()
@@ -140,6 +143,9 @@ fn wp_target_is(req []u8, target string) bool {
 //              answers the byte its continuation read there; the first one's
 //              continuation suspends without a watch on its first run (a
 //              contract violation on purpose)
+//   /refused — parks on that fd too; its continuation reads its reply, then
+//              steps to a fd that is none (a watch the worker refuses) and
+//              suspends all the same
 //   /self    — parks on its own socket's writability, then answers wp_self
 //   /nowatch — appends wp_nowatch and suspends without a watch (a contract
 //              violation on purpose)
@@ -182,6 +188,12 @@ fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut 
 		first := stdatomic.load_i64(&s.parked) == 0
 		event_loop.watch_fd_persistent(int(stdatomic.load_i64(&s.pool_r)), .readable,
 			wp_queued_done, if first { voidptr(s) } else { unsafe { nil } })
+		stdatomic.add_i64(&s.parked, 1)
+		return .suspend
+	}
+	if wp_target_is(req, '/refused') {
+		event_loop.watch_fd_persistent(int(stdatomic.load_i64(&s.pool_r)), .readable,
+			wp_refused_step, unsafe { nil })
 		stdatomic.add_i64(&s.parked, 1)
 		return .suspend
 	}
@@ -256,6 +268,23 @@ fn wp_queued_done(mut res []u8, ready_fd int, _ready_fd_error bool, watch_payloa
 	res << wp_pool_head
 	res << b
 	return .done
+}
+
+// wp_refused_step reads its reply on the shared fd, then steps to a fd that
+// is none (a pipe or a dial that failed) and suspends all the same. A second
+// run would be on the next request's reply: it answers that byte, which the
+// check then finds on the wrong connection.
+fn wp_refused_step(mut res []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut s := unsafe { wp }
+	mut b := u8(0)
+	C.vanilla_read(ready_fd, &b, 1)
+	if stdatomic.add_i64(&s.lazy, 1) > 1 {
+		res << wp_pool_head
+		res << b
+		return .done
+	}
+	event_loop.watch_fd(-1, .readable, wp_refused_step, unsafe { nil })
+	return .suspend
 }
 
 fn wp_self_done(mut res []u8, _ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
@@ -669,6 +698,65 @@ fn check_queued_head_suspends_without_watch(backend server.IOBackend) ! {
 	assert c2.frames.len == 1 && c2.frames[0] == want, '${backend}: the request behind got ${c2.raw.bytestr()}'
 }
 
+// Two requests parked on one caller-owned fd. The first one's continuation
+// reads its reply, tries to step to another fd, is refused, and suspends: it
+// did not "watch nothing", it is done with the shared fd. Kept as the head
+// there, it would run again on the next reply, which is the second
+// request's. It ends as any request that suspends with no watch (closed),
+// and the second request gets its own reply.
+// On kqueue only: the epoll worker's drain_pipelined parks such a head again
+// (only a tombstone's refused step is told apart there), which is reported
+// and not changed with this check.
+fn check_queued_head_whose_step_was_refused(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { wp }
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	pool_r := int(fds[0])
+	pool_w := int(fds[1])
+	defer {
+		C.close(pool_r)
+		C.close(pool_w)
+	}
+	C.fcntl(pool_r, C.F_SETFL, C.fcntl(pool_r, C.F_GETFL, 0) | C.O_NONBLOCK)
+	stdatomic.store_i64(&s.pool_r, i64(pool_r))
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_refused_req
+				want: 0
+			}]
+		},
+	])!
+	wp_parked(backend, 1)!
+	o2 := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_queued_req
+				want: 0
+			}]
+		},
+	])!
+	wp_parked(backend, 2)!
+	a := u8(`A`)
+	assert C.vanilla_write(pool_w, &a, 1) == 1
+	assert wp_until(&s.lazy, 1), '${backend}: the head did not run'
+	b := u8(`B`)
+	assert C.vanilla_write(pool_w, &b, 1) == 1
+	second := h.wait(o2.group, vtest.frames(1))!
+	mut want := wp_pool_head.clone()
+	want << `B`
+	c2 := second.conns[0]
+	assert c2.frames.len == 1 && c2.frames[0] == want, '${backend}: the request behind got ${c2.raw.bytestr()}'
+	first := h.wait(o.group, vtest.frames(1))!
+	c := first.conns[0]
+	assert c.eof && c.frames.len == 0, '${backend}: the head, whose step was refused, got ${c.raw.bytestr()}'
+	assert stdatomic.load_i64(&s.lazy) == 1, '${backend}: the head ran again, on the next reply'
+}
+
 // A continuation that appends a piece of the response and parks again has
 // that piece sent at once (a streamed response), not held until .done; the
 // connection then serves the next request.
@@ -816,6 +904,12 @@ fn test_kqueue_suspend_without_watch() ! {
 fn test_kqueue_queued_head_suspends_without_watch() ! {
 	$if macos {
 		check_queued_head_suspends_without_watch(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_queued_head_whose_step_was_refused() ! {
+	$if macos {
+		check_queued_head_whose_step_was_refused(unsafe { server.IOBackend(0) })!
 	}
 }
 
