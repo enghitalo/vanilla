@@ -92,7 +92,11 @@ fn test_thread_hands_off() {
 	assert table.len == 1 && port_of(table[0]) == 2222
 }
 
-#include <malloc.h>
+// glibc's malloc statistics: <malloc.h> and mallinfo2 exist on Linux only.
+$if linux {
+	#include <malloc.h>
+}
+
 #include "@VMODROOT/core/libc_shim.h"
 
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
@@ -105,9 +109,15 @@ struct C.mallinfo2 {
 
 fn C.mallinfo2() C.mallinfo2
 
+// heap_bytes is how many bytes malloc has handed out and not had back; 0 where
+// there are no such statistics, and the check below then skips.
 fn heap_bytes() i64 {
-	mi := C.mallinfo2()
-	return i64(mi.uordblks) + i64(mi.hblkhd)
+	$if linux {
+		mi := C.mallinfo2()
+		return i64(mi.uordblks) + i64(mi.hblkhd)
+	} $else {
+		return 0
+	}
 }
 
 // A resolver update allocates nothing on either side: under -gc none (nothing

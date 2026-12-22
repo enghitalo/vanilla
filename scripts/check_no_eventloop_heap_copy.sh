@@ -11,7 +11,9 @@
 # whose parameter is the callback. A direct `slot.cont(..., mut event_loop)`
 # brings the copy back without failing any test.
 #
-# Two checks on the -prod C of examples/simple and examples/http2_cleartext:
+# Two checks on the -prod C of examples/simple and examples/http2_cleartext,
+# and of examples/simple as generated for macOS (`-os macos`: the kqueue
+# worker, server/async_darwin.c.v, which no Linux build compiles):
 #   - positive: each worker function below declares its EventLoop local by
 #     value (`core__EventLoop event_loop = `), and http2_cleartext's
 #     bridge_wake its WatchCapture. A copy in any shape V may emit (memdup,
@@ -47,15 +49,24 @@ eventloop_locals=(
     server__drain_pipelined_iou:event_loop
     server__iou_run_tombstone:dead_loop
 )
+# The kqueue worker's, in the C generated for macOS.
+kqueue_locals=(
+    server__KqWorker__drain_requests:event_loop
+    server__KqWorker__start_body_drain:event_loop
+    server__KqWorker__resume:event_loop
+    server__KqWorker__run_orphan:event_loop
+)
 
 status=0
 
-# gen <example>: writes $tmp/<example>.c, or fails the whole script.
+# gen <example> [os]: writes $tmp/<example>.c, or $tmp/<example>_<os>.c with
+# the C generated for that OS, or fails the whole script.
 gen() {
-    local c="$tmp/$1.c"
-    if ! "$V" -prod -o "$c" "examples/$1/src" >"$tmp/$1.log" 2>&1; then
-        cat "$tmp/$1.log"
-        echo "examples/$1: v -prod -o $1.c failed" >&2
+    local name="$1${2:+_$2}"
+    local c="$tmp/$name.c"
+    if ! "$V" ${2:+-os "$2"} -prod -o "$c" "examples/$1/src" >"$tmp/$name.log" 2>&1; then
+        cat "$tmp/$name.log"
+        echo "examples/$1: v ${2:+-os $2 }-prod -o $name.c failed" >&2
         exit 2
     fi
     if [ ! -s "$c" ]; then
@@ -136,7 +147,11 @@ by_value http2_cleartext core__EventLoop "${eventloop_locals[@]}"
 by_value http2_cleartext main__WatchCapture bridge_wake:capture
 no_memdup http2_cleartext 'core__EventLoop|main__WatchCapture'
 
+gen simple macos
+by_value simple_macos core__EventLoop "${kqueue_locals[@]}"
+no_memdup simple_macos 'core__EventLoop'
+
 if [ "$status" -eq 0 ]; then
-    echo "no EventLoop heap copy in the -prod C (${#eventloop_locals[@]} worker locals and bridge_wake's capture on the stack)"
+    echo "no EventLoop heap copy in the -prod C ($((${#eventloop_locals[@]} + ${#kqueue_locals[@]})) worker locals and bridge_wake's capture on the stack)"
 fi
 exit "$status"

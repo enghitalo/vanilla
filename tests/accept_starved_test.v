@@ -1,9 +1,15 @@
-// vtest build: linux
+// vtest build: !windows
 // Out of fds, accept() fails with EMFILE until one is freed. Every Linux
 // backend must then pause accepting rather than retry at once (issue #256).
 // Before, the epoll acceptor spun at 100% CPU and wrote two stderr lines per
 // attempt, io_uring spun the worker that owned the connection's listener, and
 // poll spun every worker, all until an fd was freed.
+//
+// kqueue (macOS, #154): there the kernel closes the connection an accept()
+// had no fd for, where Linux keeps it queued. The client that hit the limit
+// is lost, and every further accept() would cost another: the acceptor must
+// make none until an fd is free, so a client that connects meanwhile waits
+// and is served. Before, it dropped every client that came.
 //
 // Each check lowers RLIMIT_NOFILE, fills the fd table with /dev/null, and
 // asserts the server stays near idle in two states:
@@ -26,6 +32,7 @@ import transport
 import vtest
 
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <fcntl.h>
 
 struct C.rlimit {
@@ -39,6 +46,8 @@ fn C.setrlimit(resource int, rlim &C.rlimit) int
 fn C.clock() i64 // this process's CPU time, in CLOCKS_PER_SEC (1e6 on POSIX) units
 fn C.open(path &char, flags int) int
 fn C.close(fd int) int
+fn C.socket(domain int, typ int, protocol int) int
+fn C.connect(fd int, addr voidptr, len u32) int
 
 const as_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'
 const as_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'
@@ -64,6 +73,17 @@ fn lowest_free_fd() int {
 	fd := C.open(c'/dev/null', C.O_RDONLY)
 	C.close(fd)
 	return fd
+}
+
+// late_client is a socket made while there are fds, to connect once there are
+// none without freeing one for it. Only the kqueue check needs one: -1
+// elsewhere.
+fn late_client() int {
+	$if macos {
+		return C.socket(C.AF_INET, C.SOCK_STREAM, 0)
+	} $else {
+		return -1
+	}
 }
 
 // as_dial connects to the server; the connection completes from the listen
@@ -128,6 +148,10 @@ fn check_accept_pauses_when_out_of_fds(backend server.IOBackend) ! {
 		time.sleep(time.millisecond)
 	}
 	assert stdatomic.load_i64(&as_ready.n) == as_workers, '${backend}: the workers did not start'
+	late := late_client()
+	if late >= 0 {
+		clients << late
+	}
 	for {
 		fd := C.open(c'/dev/null', C.O_RDONLY)
 		if fd < 0 {
@@ -140,7 +164,7 @@ fn check_accept_pauses_when_out_of_fds(backend server.IOBackend) ! {
 	C.close(fillers.pop())
 	C.close(fillers.pop())
 	clients << as_dial(h.port())!
-	reply_a := round_trip(clients[0])
+	reply_a := round_trip(clients.last())
 	assert reply_a == as_ok, '${backend}: client A was not served: ${reply_a}'
 	assert lowest_free_fd() < 0, '${backend}: the fd table should be full'
 	cpu_full := cpu_us_while_idle(300)
@@ -152,9 +176,21 @@ fn check_accept_pauses_when_out_of_fds(backend server.IOBackend) ! {
 	cpu_waiting := cpu_us_while_idle(500)
 	assert cpu_waiting < 100_000, '${backend}: spun on EMFILE with a client waiting: ${cpu_waiting} us of CPU in 500 ms'
 
-	// One fd frees up: the paused accept takes B within a pause, and B is served.
+	// The client that waits for an fd is B, but on macOS: that accept cost B
+	// its connection, so `late` connects now and waits in its place. Four
+	// pauses pass: an acceptor that tried again would have cost `late` its own.
+	mut waiting := clients.last()
+	if late >= 0 {
+		addr := transport.ip_addr('127.0.0.1', h.port()) or { return error('no loopback address') }
+		assert C.connect(late, voidptr(&addr.data[0]), addr.len) == 0, '${backend}: the late client did not connect'
+		time.sleep(200 * time.millisecond)
+		waiting = late
+	}
+
+	// One fd frees up: the paused accept takes the waiting client within a
+	// pause, and it is served.
 	C.close(fillers.pop())
-	reply_b := round_trip(clients[1])
+	reply_b := round_trip(waiting)
 	assert reply_b == as_ok, '${backend}: the waiting client was not served once an fd was free: ${reply_b}'
 
 	// 3. Shut down while paused (client C waits, as B did): the pause must end
@@ -169,19 +205,34 @@ fn check_accept_pauses_when_out_of_fds(backend server.IOBackend) ! {
 }
 
 fn test_iouring_accept_pauses_when_out_of_fds() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+			return
+		}
+		check_accept_pauses_when_out_of_fds(.io_uring)!
 	}
-	check_accept_pauses_when_out_of_fds(.io_uring)!
 }
 
 fn test_poll_accept_pauses_when_out_of_fds() ! {
-	$if vanilla_poll ? {
-		check_accept_pauses_when_out_of_fds(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_accept_pauses_when_out_of_fds(.poll)!
+		}
 	}
 }
 
 fn test_epoll_accept_pauses_when_out_of_fds() ! {
-	check_accept_pauses_when_out_of_fds(.epoll)!
+	$if linux {
+		check_accept_pauses_when_out_of_fds(.epoll)!
+	}
+}
+
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the cast keeps
+// this file compiling on every OS (tests/backend_behaviors_test.v does the
+// same).
+fn test_kqueue_accept_pauses_when_out_of_fds() ! {
+	$if macos {
+		check_accept_pauses_when_out_of_fds(unsafe { server.IOBackend(0) })!
+	}
 }

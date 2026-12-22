@@ -15,7 +15,8 @@ fn C.vanilla_recv(__fd int, __buf voidptr, __n u64, __flags int) int
 // message is present yet — honoring Content-Length and Transfer-Encoding:
 // chunked. It drains until the message is framed or the socket reports EAGAIN.
 //
-// LIMITATIONS (tracked in CHECKLIST.md #19, issue #154):
+// LIMITATIONS (no server backend calls this any more: each keeps a
+// per-connection read buffer and runs the framer itself, CHECKLIST.md #19):
 //   - No per-fd buffer across readiness events: if a request is fragmented
 //     across network round-trips (EAGAIN mid-message), this returns an error
 //     instead of resuming on the next read event. Fine for requests that arrive
@@ -41,8 +42,8 @@ pub fn read_request(client_fd int, max_header_bytes int, max_body_bytes int, max
 	// throughput vs ~1% at cap:256 — so keep the per-request allocation small.
 	// (Note: `grow_cap` re-allocates via the SCAN variant, so requests that
 	// outgrow `cap` lose the noscan property — fine, they're off the hot path.)
-	// The zero-allocation fix is a reusable per-connection read buffer, as
-	// server/backend_poll has (CHECKLIST.md #19, issue #154).
+	// The backends avoid it with a reusable per-connection read buffer
+	// (CHECKLIST.md #19).
 	mut buf := []u8{len: 0, cap: 256}
 
 	for {

@@ -20,4 +20,8 @@
 // poll: vlib os declares nfds with a size type that differs per V and per OS, as nfds_t does;
 // vanilla declares it with u64 (#391). The caller includes <poll.h>.
 #define vanilla_poll poll
+// mkfifo: vlib os declares mode with a type that differs per OS, as mode_t does (u16 on macOS and
+// iOS, u32 elsewhere, since vlang/v 1c0a499); vanilla's tests declare it with u32. The caller
+// includes <sys/stat.h>.
+#define vanilla_mkfifo mkfifo
 #endif

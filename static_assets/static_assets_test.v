@@ -10,6 +10,7 @@ import sync.stdatomic
 import core
 import http1_1.request_parser
 
+#include <sys/stat.h>
 #include "@VMODROOT/core/libc_shim.h"
 
 // A small built bundle written to a temp dir for the suite to serve.
@@ -1167,12 +1168,14 @@ fn test_follow_replaced_file_is_not_a_version() {
 	assert by_path == 0
 }
 
-fn C.mkfifo(path &char, mode u32) int
+// mkfifo under vanilla's own name (core/libc_shim.h): vlib os declares C.mkfifo too, with a mode
+// type that differs per OS, and V refuses a second declaration with another signature.
+fn C.vanilla_mkfifo(path &char, mode u32) int
 
 fn make_fifo(path string) {
 	$if !windows {
 		// Not inside the assert: -prod builds drop asserts, call included.
-		rc := C.mkfifo(&char(path.str), 0o644)
+		rc := C.vanilla_mkfifo(&char(path.str), 0o644)
 		assert rc == 0
 	}
 }

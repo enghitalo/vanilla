@@ -185,8 +185,6 @@ A client over the cap is closed at once instead of waiting in the backlog.
 Always set `read_timeout_ms` and `write_timeout_ms` with `max_connections`.
 Without them, peers that never send, or never read, keep their slots forever
 (field-by-field rules: [server/README.md](../server/README.md#request-limits-serverconfiglimits)).
-macOS/kqueue enforces none of these four yet
-([#154](https://github.com/enghitalo/vanilla/issues/154)).
 
 **io_uring per-worker cap.** Each io_uring worker has a fixed table of 32768
 connection slots (`io_uring.max_conn_per_worker`). A connection accepted on a

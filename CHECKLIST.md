@@ -2,7 +2,7 @@
 
 > Comprehensive roadmap of improvements, features, and implementations
 >
-> **Last Updated:** 2026-10-11
+> **Last Updated:** 2026-12-21
 > **Project:** Vanilla HTTP Server v0.0.1
 
 Each item carries a status in its heading:
@@ -64,53 +64,18 @@ concatenates, interpolates or allocates per request. The
 - **Testing:** Covered by the backend behaviour suite
   (`tests/backend_behaviors_test.v`) running against IOCP on Windows.
 
-### 4. Kqueue Client Writes Have No Backpressure — 🔴 OPEN ([#154](https://github.com/enghitalo/vanilla/issues/154))
-- **Was:** "Empty kqueue write callback". The callback struct is gone (PR #102
-  unified the handler contract); `kqueue/kqueue_darwin.c.v` is now thin
-  wrappers and the worker is `process_kqueue_worker` in
-  `server/async_darwin.c.v`.
-- **Issue now:** client writes are synchronous — `kq_handle_request` and
-  `kq_run_cont` call `response.send_response`, which fails on `EAGAIN`, so a
-  response larger than the socket buffer closes the connection.
-  `EVFILT_WRITE` is only used for watches on external fds.
-- **Priority:** 🟡 MEDIUM (macOS only)
-- **Strategy:** keep unsent bytes per connection and resume them on
-  `EVFILT_WRITE`, as epoll (`park_write` / `flush_batch`) and poll
-  (`server/backend_poll/reactor_nix.c.v`) do. Sketch:
-  ```v
-  // server/async_darwin.c.v — one per connection, reused for its whole life
-  struct KqConn {
-  mut:
-  	read_buf    []u8 // framing loop: every complete request, split or pipelined (#19)
-  	out         []u8 // what the handler appended; reset, never reallocated
-  	write_off   int  // bytes of `out` already on the wire
-  	awaiting_fd int = -1
-  }
-
-  // Send what fits; park the rest on EVFILT_WRITE. false = close the connection.
-  fn kq_flush(kq int, fd int, mut c KqConn) bool {
-  	for c.write_off < c.out.len {
-  		n := C.vanilla_send(fd, unsafe { &c.out[c.write_off] }, c.out.len - c.write_off, 0)
-  		if n > 0 {
-  			c.write_off += int(n)
-  			continue
-  		}
-  		if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
-  			// resume on writable; read nothing more until `out` drains
-  			return kqueue.add_fd_to_kqueue(kq, fd, kqueue.evfilt_write) == 0
-  		}
-  		return false
-  	}
-  	unsafe {
-  		c.out.len = 0
-  	}
-  	c.write_off = 0
-  	return true
-  }
-  ```
-- **Dependencies:** none; lands together with #19 and #21's kqueue part.
-- **Testing:** add kqueue to `tests/backend_behaviors_test.v` (large
-  responses, slow readers, `write_timeout_ms`).
+### 4. Kqueue Client Writes Have No Backpressure — ✅ RESOLVED ([#154](https://github.com/enghitalo/vanilla/issues/154))
+- **Was:** "Empty kqueue write callback", then synchronous client writes: a
+  response larger than the socket buffer closed the connection.
+- **Resolution:** each connection keeps its unsent bytes (`KqConn.write_buf`,
+  `write_off` in `server/async_darwin.c.v`) and resumes them on a one-shot
+  `EVFILT_WRITE`, as epoll (`park_write` / `flush_batch`) and poll do. They
+  are bounded by `write_timeout_ms` and `core.max_pending_write_bytes`, and a
+  `.close` sends all of them before the connection goes.
+- **Testing:** the `test_kqueue_*` functions of
+  `tests/backend_behaviors_test.v` (`check_large_upload_drain`,
+  `check_idle_after_parked_write`) and `tests/watch_park_test.v`, run by
+  `build_test_examples_on_darwin.yml`.
 
 ---
 
@@ -247,15 +212,18 @@ concatenates, interpolates or allocates per request. The
   ([#88](https://github.com/enghitalo/vanilla/issues/88)); ConnState pool
   high-water mark ([#166](https://github.com/enghitalo/vanilla/issues/166)).
 
-### 19. Keep-Alive in the Kqueue Backend — 🟡 PARTIAL ([#154](https://github.com/enghitalo/vanilla/issues/154))
-- **Done:** the fd stays registered after `.done` (`server/async_darwin.c.v`),
-  and a half-close after a request is handled (#103, PR #108).
-- **Remains:** `http1_1/request/request.c.v` `read_request` reads one request
-  into a fresh buffer per request: bytes pipelined after it are dropped, a
-  request split across segments gets 444, and a request arriving while one is
-  parked overwrites `conn.out`. Needs the per-connection read buffer and
-  framing loop of `server/backend_poll/reactor_nix.c.v` (see #4's sketch).
-- **Testing:** kqueue is not in `tests/backend_behaviors_test.v` yet.
+### 19. Keep-Alive in the Kqueue Backend — ✅ RESOLVED ([#154](https://github.com/enghitalo/vanilla/issues/154))
+- **Resolution:** a per-connection read buffer and the other backends'
+  framing loop (`request_parser.frame_request_length_lim_idx`) in
+  `server/async_darwin.c.v`: every pipelined request is served, a request
+  split across segments is waited for, and one that arrives while another is
+  parked is kept and served after it. Connection state is pooled: nothing is
+  allocated per request. A half-close after a request is handled (#103,
+  PR #108).
+- **Testing:** `check_pipelining_and_framing`, `check_half_close_after_request`
+  and `check_keepalive_under_timeouts` run as `test_kqueue_*` in
+  `tests/backend_behaviors_test.v`; `tests/watch_park_test.v` covers requests
+  pipelined behind a parked one.
 
 ### 20. Complete IOCP Keep-Alive Implementation — ✅ RESOLVED
 - **File:** `server/server_windows.c.v`
@@ -273,7 +241,7 @@ concatenates, interpolates or allocates per request. The
   batch dequeue ([#116](https://github.com/enghitalo/vanilla/issues/116)),
   `TransmitFile` ([#114](https://github.com/enghitalo/vanilla/issues/114)).
 
-### 21. Add Timeout Support to Event Loops — ✅ RESOLVED (kqueue still open, [#154](https://github.com/enghitalo/vanilla/issues/154))
+### 21. Add Timeout Support to Event Loops — ✅ RESOLVED
 - **Files:** All backend files
 - **Issue:** Infinite waits in epoll_wait/kevent/etc
 - **Impact:** Connections can hang forever
@@ -294,13 +262,15 @@ concatenates, interpolates or allocates per request. The
   `http1_1.upstream` exchange ends at whichever passes first, its own deadline
   (the pool's maintenance timer) or `park_timeout_ms`, which bounds each wait,
   with `.timeout` either way (#322).
-- **Still open:** the kqueue (darwin) backend enforces none of these timeouts
-  (nor `max_connections`): `wait_kqueue(..., -1)` never wakes for a sweep, and
-  `accept` busy-spins on `EMFILE`.
+- **kqueue:** the same deadlines and sweep, and `max_connections`, since
+  [#154](https://github.com/enghitalo/vanilla/issues/154). Out of fds, its
+  acceptor makes no `accept()` until one is free: macOS closes the connection
+  a failed `accept()` had no fd for, so retrying emptied the backlog
+  (`tests/accept_starved_test.v`). Park deadlines stay the epoll worker's.
 - **Testing:** `tests/backend_behaviors_test.v` — `check_silent_conn_timeout`,
   `check_idle_keepalive_timeout`, `check_idle_opt_out`,
   `check_reaped_slots_free_max_connections`, `check_keepalive_under_timeouts`,
-  run as `test_{epoll,iouring,poll,iocp}_*`; `tests/tls_timeouts_test.v` for
+  run as `test_{epoll,iouring,poll,iocp,kqueue}_*`; `tests/tls_timeouts_test.v` for
   the HTTPS path (`-d vanilla_tls`, `.github/workflows/tls_backend.yml`);
   end to end through an example in `examples/request_limits/src/main_test.v`;
   `core/limits_test.v` for the `idle_ms()` / `sweep_interval_ms()` rules.
@@ -308,13 +278,11 @@ concatenates, interpolates or allocates per request. The
 ### 23. Handle Partial Send/Recv — 🟡 PARTIAL
 - **Done:** epoll (`park_write` / `flush_batch`, capped by
   `core.max_pending_write_bytes`), io_uring (partial-send remainder + write deadline),
-  poll (`write_off` + `POLLOUT`) and IOCP keep the unsent bytes and resume when
-  the socket is writable — never a busy retry on `EAGAIN`. Partial reads are
-  framed by `request_parser.frame_request_length_lim_idx` on every backend but
-  kqueue.
+  poll (`write_off` + `POLLOUT`), IOCP and kqueue (`write_off` + a one-shot
+  `EVFILT_WRITE`, #4) keep the unsent bytes and resume when the socket is
+  writable — never a busy retry on `EAGAIN`. Partial reads are framed by
+  `request_parser.frame_request_length_lim_idx` on every backend.
 - **Remains:**
-  - kqueue: `response.send_response` fails on `EAGAIN` and the connection is
-    closed (#4, [#154](https://github.com/enghitalo/vanilla/issues/154)).
   - Server push: a per-connection outbound queue
     ([#23](https://github.com/enghitalo/vanilla/issues/23)).
   - Close paths: the untransmitted tail is lost when the client keeps sending
@@ -352,7 +320,6 @@ concatenates, interpolates or allocates per request. The
   `Limits.max_request_bytes` is 0; also the h2 body cap) and
   `core.max_pending_write_bytes` (8 MiB, the write-side cap, which also bounds
   `push_watermark_bytes`).
-- **Note:** kqueue's sizes are named, not changed; its backpressure is #154.
 
 ### 28. Remove Dead Code — ✅ RESOLVED
 - **Resolution:** `examples/veb_like/main.v` and its commented-out blocks were
@@ -378,8 +345,7 @@ concatenates, interpolates or allocates per request. The
   ([#27](https://github.com/enghitalo/vanilla/issues/27)); ConnState pool
   high-water mark ([#166](https://github.com/enghitalo/vanilla/issues/166));
   h2c takeover state never freed under `-gc none`
-  ([#269](https://github.com/enghitalo/vanilla/issues/269)); kqueue allocates
-  per connection and per request (#154).
+  ([#269](https://github.com/enghitalo/vanilla/issues/269)).
 
 ---
 
@@ -469,19 +435,18 @@ concatenates, interpolates or allocates per request. The
 
 ### 39. Backend Stress Tests — 🟡 PARTIAL
 - **Done:** `tests/backend_behaviors_test.v` runs the same checks on epoll,
-  io_uring, poll and IOCP (pipelining, split framing, `max_connections`,
+  io_uring, poll, IOCP and kqueue (pipelining, split framing, `max_connections`,
   read/silent/idle timeouts, keep-alive under timeouts, large-upload drain,
   graceful shutdown); `tests/accept_starved_test.v` covers `EMFILE` at listen
   and accept (#256); `race_detector.yml` runs the epoll suites under `-race`.
 - **Remains:** a sustained high-concurrency soak (1000+ clients) and many
-  requests on one keep-alive connection; kqueue joins with
-  [#154](https://github.com/enghitalo/vanilla/issues/154).
+  requests on one keep-alive connection.
 
 ### 40. E2E Integration Tests — 🟡 PARTIAL
 - **Done:** the `vtest/` scripted client ([docs/VTEST.md](docs/VTEST.md),
   PR #113), the `tests/` e2e suites (TLS, UDS, shutdown drain, pg_async), and
   every example's tests in CI: `build_test_examples_on_linux.yml` runs all 50
-  examples, `build_test_examples_on_darwin.yml` the 28 that run on macOS.
+  examples, `build_test_examples_on_darwin.yml` the 29 that run on macOS.
   `async_watch_hangup`, `efficient_date`, `io_uring_demo` and `tiny` have
   tests ([#129](https://github.com/enghitalo/vanilla/issues/129)), and the
   `graceful_shutdown` and `request_limits` tests assert real behaviour on
@@ -531,7 +496,8 @@ concatenates, interpolates or allocates per request. The
   - [#297](https://github.com/enghitalo/vanilla/issues/297): `set_alpn`
     silently merges a 5th protocol into the 4th.
   - [#298](https://github.com/enghitalo/vanilla/issues/298): kqueue's `run()`
-    returns silently when a kqueue cannot be created.
+    returned silently when a kqueue could not be created. It now reports why
+    and exits with status 1.
 - **`pg_async/`** ([#360](https://github.com/enghitalo/vanilla/issues/360)):
   the same, checked against the code, its callers and its tests. `PgPool`
   says which backends run its reactor path (the epoll worker and io_uring;
@@ -551,9 +517,10 @@ concatenates, interpolates or allocates per request. The
   100% there (every declaration documented, as `doc_coverage.sh` counts) drops
   below it, or leaves a pub field undocumented when all of them had a comment.
 - **Next modules** (same style, outside this item), by undocumented
-  declarations: `io_uring` (32), `http2` (23), `websocket` (14), `socket`
-  (12) and `kqueue` (11); then `http1_1/response` (9) and `epoll` (7). The
-  style follows the parser's:
+  declarations: `io_uring` (32), `http2` (23), `websocket` (14) and `socket`
+  (12); then `http1_1/response` (9) and `epoll` (7). `kqueue` is at 100%
+  since [#154](https://github.com/enghitalo/vanilla/issues/154). The style
+  follows the parser's:
   ```v
   // frame_request_length_lim_idx returns the length of the first complete
   // request in buf, -1 if it is incomplete, or -400 / -413 / -431 when it must
@@ -620,7 +587,7 @@ Open and partial items only.
 | Priority | Count | Items |
 |----------|-------|-------|
 | 🔴 HIGH | 0 | — |
-| 🟡 MEDIUM | 7 | #4, #16, #19, #23, #39, #40, #44 |
+| 🟡 MEDIUM | 5 | #16, #23, #39, #40, #44 |
 | 🟢 LOW | 0 | — |
 
 ---
@@ -649,7 +616,7 @@ Open and partial items only.
 - [x] #11 - Case-insensitive headers
 - [x] #18 - Epoll keep-alive
 - [x] #20 - IOCP keep-alive
-- [ ] #4, #19, #21, #23 - kqueue parity (#154)
+- [x] #4, #19, #21 - kqueue parity (#154)
 - [ ] #23 - Push outbound queue and close-path gaps (#23, #270, #271, #272, #275)
 
 ### Phase 5: Quality & Testing
@@ -673,24 +640,24 @@ Open and partial items only.
 
 ## 📈 Progress Tracking
 
-### Resolved: 26/33 (79%)
-#2, #3, #5, #8, #10, #11, #15, #17, #18, #20, #21 (except kqueue), #25, #27,
+### Resolved: 28/33 (85%)
+#2, #3, #4, #5, #8, #10, #11, #15, #17, #18, #19, #20, #21, #25, #27,
 #28, #29, #33, #34, #35, #36, #37, #38, #41, #42, #43, #45, #46
 
-### Partial: 6/33 (18%)
-#16, #19, #23, #39, #40, #44
+### Partial: 5/33 (15%)
+#16, #23, #39, #40, #44
 
-### Open: 1/33 (3%)
-#4
+### Open: 0/33 (0%)
+None
 
 ---
 
 ## 🔗 Dependencies Graph
 
 ```
-kqueue parity (#154):
+kqueue parity (#154, done):
   #4 (write backpressure) + #19 (read buffer / pipelining) + #21 (timeouts, max_connections)
-    → kqueue joins tests/backend_behaviors_test.v (#39, #40)
+    → kqueue is in tests/backend_behaviors_test.v (#39, #40)
 
 TLS:
   #156 (reject tls_config where TLS isn't served, done) → #16 on more backends (#115, #142)
@@ -712,7 +679,7 @@ None left: every open item is a multi-hour change.
 For contributors wanting to learn:
 
 - **Intermediate:** #40
-- **Advanced:** #4/#19 (kqueue, #154), #16, #23
+- **Advanced:** #16, #23
 
 ---
 

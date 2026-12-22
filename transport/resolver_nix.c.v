@@ -52,7 +52,11 @@ pub const max_addrs = 16
 // the workers' startup lookups. Make it safe to call from several threads.
 // One that never returns keeps its lookup thread for good. The followers of
 // one host:port share each lookup of it, made with the first follower's
-// ResolveFn (Resolver.follow): give them all the same one.
+// ResolveFn (Resolver.follow): give them all the same one. On a lookup thread
+// it runs with SIGPIPE blocked, so a write to a peer that is gone fails with
+// EPIPE; macOS sends that signal to the process whatever the thread blocks,
+// so there the fd it writes to must raise none (SO_NOSIGPIPE,
+// F_SETNOSIGPIPE), as the sockets dial_addr opens do.
 pub type ResolveFn = fn (host string, port int) []Addr
 
 // refresh_gap_ms spaces the refreshes a host's followers ask for: while a
@@ -389,8 +393,9 @@ pub fn (mut f Feed) unfollow() {
 // It never waits for a lookup: a lookup thread wakes it when one ends.
 fn (mut r Resolver) run() {
 	// A write to the pipe of a follower that closed its end meets no reader:
-	// EPIPE, not a process-killing SIGPIPE (the signal goes to the writing
-	// thread).
+	// EPIPE, not a process-killing SIGPIPE (on Linux the signal goes to the
+	// writing thread, which blocks it here; on macOS the pipe raises none, see
+	// transport_pipe).
 	C.transport_block_sigpipe()
 	interval := u64(r.interval_ms) * u64(time.millisecond)
 	gap := u64(if r.interval_ms < refresh_gap_ms { r.interval_ms } else { refresh_gap_ms }) * u64(time.millisecond)
@@ -516,7 +521,8 @@ fn (mut r Resolver) start_lookup(mut n Name) bool {
 fn (mut r Resolver) look(mut t LookupThread) {
 	// A ResolveFn that writes to a peer gone away gets EPIPE, not a SIGPIPE
 	// that kills the process: this thread took start()'s caller's signal mask,
-	// which need not block it.
+	// which need not block it. (On macOS the signal goes to the process, not
+	// to this thread: see ResolveFn.)
 	C.transport_block_sigpipe()
 	for {
 		t.sem.wait()

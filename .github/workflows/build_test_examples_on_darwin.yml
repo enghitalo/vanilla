@@ -51,6 +51,7 @@ jobs:
           - examples/observability/src
           - examples/proxy_aware/src
           - examples/redirects/src
+          - examples/request_limits/src # max_connections and the timeouts, which kqueue enforces since #154
           - examples/router/src
           - examples/security_headers/src
           # - examples/simple/src
@@ -119,3 +120,43 @@ jobs:
         shell: bash
         run: |
           v test server/server_test.v
+
+  # The connection state machine on kqueue (#154): the backend-agnostic
+  # behaviour suite (its test_kqueue_* functions: pipelining, framing,
+  # max_connections, the read and idle timeouts, half-close, graceful
+  # shutdown), then requests parked on a watch, and the acceptor out of fds.
+  # vtest has no client-side timeouts, so a liveness regression hangs instead
+  # of failing: the time limit is the backstop.
+  backend-behaviors:
+    runs-on: macos-latest
+    name: tests/ (kqueue behaviours, watch/park)
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up V
+        uses: vlang/setup-v@v1.7
+        with:
+          version-file: .v-version
+          clean: false
+      - name: Remove Vlang folder to avoid conflicts
+        shell: bash
+        run: |
+          rm -rf -v ./vlang || true
+      - name: Behaviour suite on kqueue
+        shell: bash
+        run: |
+          v test tests/backend_behaviors_test.v
+      - name: Parked requests on kqueue
+        shell: bash
+        run: |
+          v test tests/watch_park_test.v
+      - name: Out of fds on kqueue
+        shell: bash
+        run: |
+          v test tests/accept_starved_test.v
+      # transport/ has macOS-only behaviour of its own: SIGPIPE goes to the
+      # process there, and inet_pton takes an IPv6 zone.
+      - name: Test transport/
+        shell: bash
+        run: |
+          v test transport/

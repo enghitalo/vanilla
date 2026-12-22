@@ -1,4 +1,5 @@
-// Darwin (macOS) implementation for kqueue-based HTTP server
+// Darwin (macOS) kqueue wrappers: the calls the kqueue backend makes
+// (server/server_darwin.c.v, server/async_darwin.c.v).
 
 module kqueue
 
@@ -13,29 +14,45 @@ fn C.kevent(kq int, changelist &C.kevent, nchanges int, eventlist &C.kevent, nev
 fn C.close(fd int) int
 fn C.perror(s &char)
 
-// Values from darwin <sys/event.h> (stable kernel ABI). NOTE: the previous
-// hand-written ev_eof was 0x0010, which is EV_ONESHOT — the real EV_EOF is
-// 0x8000, so EOF events were never matched and dead connections were only
-// reaped via the recv()==0 path.
-pub const evfilt_read = i16(-1) // EVFILT_READ
-pub const evfilt_write = i16(-2) // EVFILT_WRITE
-pub const ev_add = u16(0x0001) // EV_ADD
-pub const ev_delete = u16(0x0002) // EV_DELETE
-pub const ev_eof = u16(0x8000) // EV_EOF
-pub const ev_error = u16(0x4000) // EV_ERROR
+// The values below are darwin's <sys/event.h> (stable kernel ABI). NOTE: the
+// previous hand-written ev_eof was 0x0010, which is EV_ONESHOT — the real
+// EV_EOF is 0x8000, so EOF events were never matched and dead connections
+// were only reaped via the recv()==0 path.
 
-// V struct for kevent (mirrors C struct)
+// evfilt_read is EVFILT_READ: the fd has bytes to read, or its peer closed.
+pub const evfilt_read = i16(-1)
+// evfilt_write is EVFILT_WRITE: the fd has room to write.
+pub const evfilt_write = i16(-2)
+// ev_add is EV_ADD: add the filter, or replace its flags and udata.
+pub const ev_add = u16(0x0001)
+// ev_delete is EV_DELETE: remove the filter.
+pub const ev_delete = u16(0x0002)
+// ev_enable is EV_ENABLE: a disabled filter reports again.
+pub const ev_enable = u16(0x0004)
+// ev_disable is EV_DISABLE: the filter stays registered and reports nothing.
+pub const ev_disable = u16(0x0008)
+// ev_oneshot is EV_ONESHOT: the filter is deleted once it has reported.
+pub const ev_oneshot = u16(0x0010)
+// ev_receipt is EV_RECEIPT: each change's outcome comes back in the event list.
+pub const ev_receipt = u16(0x0040)
+// ev_eof is EV_EOF, in an event's flags: the peer closed, or shut down its
+// write side.
+pub const ev_eof = u16(0x8000)
+// ev_error is EV_ERROR, in an event's flags: the change failed (errno in data).
+pub const ev_error = u16(0x4000)
+
+// C.kevent is struct kevent: a change to make, or an event reported.
 pub struct C.kevent {
 pub mut:
-	ident  u64
-	filter i16
-	flags  u16
-	fflags u32
-	data   i64
-	udata  voidptr
+	ident  u64     // the fd
+	filter i16     // evfilt_read or evfilt_write
+	flags  u16     // ev_* bits
+	fflags u32     // filter-specific flags
+	data   i64     // filter-specific: the bytes ready, or an ev_error's errno
+	udata  voidptr // the caller's value, handed back with each event
 }
 
-// Create a new kqueue instance. Returns fd or <0 on error.
+// create_kqueue_fd creates a kqueue. Returns its fd, or <0 after perror.
 pub fn create_kqueue_fd() int {
 	kq := C.kqueue()
 	if kq < 0 {
@@ -44,7 +61,8 @@ pub fn create_kqueue_fd() int {
 	return kq
 }
 
-// Add a file descriptor to a kqueue instance with given filter (EVFILT_READ/EVFILT_WRITE).
+// add_fd_to_kqueue adds fd's `filter` (evfilt_read or evfilt_write) to kq,
+// level-triggered. Returns 0, or -1 after perror.
 pub fn add_fd_to_kqueue(kq int, fd int, filter i16) int {
 	mut kev := C.kevent{
 		ident:  u64(fd)
@@ -61,21 +79,67 @@ pub fn add_fd_to_kqueue(kq int, fd int, filter i16) int {
 	return 0
 }
 
-// Remove a file descriptor from a kqueue instance.
-pub fn remove_fd_from_kqueue(kq int, fd int) {
-	mut kev := C.kevent{
-		ident: u64(fd)
-		flags: ev_delete
+// add_conn_to_kqueue registers an accepted connection with a worker's kqueue,
+// from the accept thread: its EVFILT_READ (level-triggered) and, with `birth`,
+// a one-shot EVFILT_WRITE in the same call, which a new socket raises at
+// once, so the worker learns of a connection that never sends a byte.
+//
+// Returns 0 when the worker has the connection, and -1 when nothing is
+// registered: only then may the caller close fd, because a registered
+// connection may already be served, and closed, by its worker. With `birth`
+// each change asks for its receipt (EV_RECEIPT), so a failure says which
+// filter it was: the connection is served without its birth event when only
+// the EVFILT_WRITE failed, and left to its worker's deadlines when only the
+// EVFILT_READ did.
+pub fn add_conn_to_kqueue(kq int, fd int, birth bool) int {
+	if !birth {
+		return change_fd_in_kqueue(kq, fd, evfilt_read, ev_add, unsafe { nil })
 	}
-	// Remove both read and write filters
-	kev.filter = evfilt_read
-	C.kevent(kq, &kev, 1, C.NULL, 0, C.NULL)
-	kev.filter = evfilt_write
-	C.kevent(kq, &kev, 1, C.NULL, 0, C.NULL)
+	mut changes := [2]C.kevent{}
+	changes[0] = C.kevent{
+		ident:  u64(fd)
+		filter: evfilt_read
+		flags:  ev_add | ev_receipt
+	}
+	changes[1] = C.kevent{
+		ident:  u64(fd)
+		filter: evfilt_write
+		flags:  ev_add | ev_oneshot | ev_receipt
+	}
+	// A receipt is the change back with EV_ERROR set and its errno (0: done)
+	// in data; receipts fill the event list, so none of the worker's pending
+	// events is taken from it.
+	mut receipts := [2]C.kevent{}
+	if C.kevent(kq, &changes[0], 2, &receipts[0], 2, C.NULL) != 2 {
+		return -1
+	}
+	return if receipts[0].data == 0 || receipts[1].data == 0 { 0 } else { -1 }
+}
+
+// change_fd_in_kqueue applies one change to fd's `filter` in kq: `flags` is
+// ev_add (with ev_oneshot for a single report), ev_delete, ev_enable or
+// ev_disable. The events of a filter it adds carry `udata`; adding one that is
+// already there replaces its flags and its udata. Returns 0, or -1 with errno
+// set; nothing is printed, the caller knows which failures matter.
+pub fn change_fd_in_kqueue(kq int, fd int, filter i16, flags u16, udata voidptr) int {
+	mut kev := C.kevent{
+		ident:  u64(fd)
+		filter: filter
+		flags:  flags
+		udata:  udata
+	}
+	return C.kevent(kq, &kev, 1, C.NULL, 0, C.NULL)
+}
+
+// remove_fd_from_kqueue closes fd, which takes its filters out of every
+// kqueue: close(2) deletes them, so no EV_DELETE comes first. `kq` is unused.
+pub fn remove_fd_from_kqueue(kq int, fd int) {
 	C.close(fd)
 }
 
-// Wait for kqueue events (used by accept loop and workers)
+// wait_kqueue waits for events on kq and copies up to nevents of them to
+// `events`. `timeout` is in ms; negative waits without one. Returns how many
+// events were copied (0: the timeout passed), or -1 with errno set.
 pub fn wait_kqueue(kq int, events &C.kevent, nevents int, timeout int) int {
 	mut ts := C.timespec{}
 	mut tsp := &ts

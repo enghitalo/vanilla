@@ -25,7 +25,7 @@ per-request allocation.
 |---|---|---|---|
 | Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, TLS |
 | Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state` |
-| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, `make_state` |
+| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, `make_state`, limits + timeouts |
 | Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.done`/`.close` only (`.suspend` closes), `make_state`, limits + timeouts |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, never a default |
 
@@ -47,12 +47,13 @@ per-request allocation.
   all in the worker's own event loop. An fd the app owns and reuses across
   requests (a pooled DB or upstream connection) parks with
   `event_loop.watch_fd_persistent(...)` instead, so a client that disconnects
-  mid-wait does not close it (epoll and io_uring; the kqueue runtime does not
-  honor it yet). On epoll the continuation still runs when that fd is ready,
-  with `event_loop.orphaned()` true, to drain the reply (its answer is
-  discarded). Linux epoll (plain HTTP and HTTPS) + io_uring and
+  mid-wait does not close it. On epoll and kqueue the continuation still runs
+  when that fd is ready, with `event_loop.orphaned()` true, to drain the reply
+  (its answer is discarded). Linux epoll (plain HTTP and HTTPS) + io_uring and
   macOS/kqueue; on Windows/IOCP a `.suspend` closes the connection (no watch
-  reactor there yet).
+  reactor there yet). kqueue parks one request per watched fd: a second one
+  parking on an fd that already has a parked request is not armed, and its
+  connection is closed.
 - **Bounding a wait** — a park lasts as long as its fd takes, unless it has a
   deadline: `Limits.park_timeout_ms` for every park, or one per watch with
   `event_loop.watch_fd_deadline(..., timeout_ms)` /
@@ -155,7 +156,7 @@ alone also reaps idle keep-alive connections. With both at 0 nothing is armed.
 | `max_body_bytes` | **413** from the declared `Content-Length`, before buffering the body |
 | `max_request_bytes` | ceiling on a single buffered request (headers + body) |
 | `max_connections` | refuse new connections past this many concurrent (checked at accept). Pair it with `read_timeout_ms` and `write_timeout_ms`: without a deadline, connections that never send (or peers that vanish without a FIN) hold their slots forever and the server stops accepting. `idle_timeout_ms` alone is not enough — it only bounds the wait for a request's first byte, so a peer that sends one byte and stalls is bounded by `read_timeout_ms` alone, and a peer that stops reading a response by `write_timeout_ms` alone |
-| `read_timeout_ms` | a request (head + body) must arrive complete within this long, else close. The **first** request's clock starts at **accept**, so it also bounds a connection that never sends a byte and the TLS handshake; a later request's clock starts at its first byte. Not refreshed on progress (the slowloris bound) — size it for your largest upload. **408** only if part of the request arrived and no earlier response is still being sent (plaintext epoll / poll / iocp); otherwise — and always on TLS / io_uring — the connection is closed silently |
+| `read_timeout_ms` | a request (head + body) must arrive complete within this long, else close. The **first** request's clock starts at **accept**, so it also bounds a connection that never sends a byte and the TLS handshake; a later request's clock starts at its first byte. Not refreshed on progress (the slowloris bound) — size it for your largest upload. **408** only if part of the request arrived and no earlier response is still being sent (plaintext epoll / poll / iocp / kqueue); otherwise — and always on TLS / io_uring — the connection is closed silently |
 | `write_timeout_ms` | close a connection whose parked response can't drain in time |
 | `idle_timeout_ms` | keep-alive: once a response is fully sent, how long to wait for the first byte of the next request before closing **silently** (no 408). `0` ⇒ `read_timeout_ms`; `-1` (any negative) ⇒ never. With no read timeout it also bounds a new connection's wait for its first byte (over TLS, its first decrypted byte, so the handshake too). Never applies to a request parked on a watch, a parked write, or a taken-over connection (WebSocket, h2c) |
 | `park_timeout_ms` | the default deadline of a request parked on a watch (`.suspend`): past it, the continuation runs once with `event_loop.timed_out()` true and answers (504). Per park — a re-arm gets a fresh one — and overridden per watch by `watch_fd_deadline` (< 0 exempts a watch). The only bound on a parked request: none of the above applies to one. Epoll worker only |
@@ -177,10 +178,8 @@ Behind a load balancer that pools upstream connections, keep `idle_timeout_ms`
 longer than the balancer's own idle timeout, or it will reuse a connection the
 server is closing and answer 502.
 
-**kqueue (macOS) enforces none of `max_connections`, `read_timeout_ms`,
-`write_timeout_ms`, `idle_timeout_ms` or `park_timeout_ms` yet** — only the
-header/body size limits. Do not rely on it to reap connections. io_uring
-enforces every timeout but the park deadlines.
+io_uring and kqueue (macOS) enforce every limit and timeout but the park
+deadlines.
 
 ### Running out of file descriptors
 
@@ -188,12 +187,14 @@ Every connection holds an fd, as do the server's own listeners and epoll/ring
 fds and whatever handlers open (database and upstream pools, files). Once the
 process reaches `RLIMIT_NOFILE` (`ulimit -n`; systemd gives services a soft
 limit of 1024 unless `LimitNOFILE=` says otherwise), `accept()` fails with
-`EMFILE` until an fd is freed. The epoll, io_uring and poll acceptors then stop
-accepting for `socket.accept_pause` (50 ms) at a time rather than retrying at
-once: new clients wait in the listen backlog and are accepted once a
-connection closes, and stderr gets one notice per acceptor at most every
-10 s. `ENFILE`, `ENOBUFS` and `ENOMEM` are handled the same way. (kqueue still
-retries at once: [#154](https://github.com/enghitalo/vanilla/issues/154).)
+`EMFILE` until an fd is freed. The epoll, io_uring, poll and kqueue acceptors
+then stop accepting for `socket.accept_pause` (50 ms) at a time rather than
+retrying at once: new clients wait in the listen backlog and are accepted once
+a connection closes, and stderr gets one notice per acceptor at most every
+10 s. `ENFILE`, `ENOBUFS` and `ENOMEM` are handled the same way. On macOS the
+kernel closes the connection an `accept()` had no fd for, so the client that
+hit the limit is lost; the kqueue acceptor then makes no `accept()` until an
+fd is free, and the clients behind it wait in the backlog.
 
 Raise the limit to fit the connections you expect, and set `max_connections`
 below it: a client over that cap gets a prompt close instead of a wait in the

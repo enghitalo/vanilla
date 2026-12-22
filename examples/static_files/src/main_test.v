@@ -12,7 +12,12 @@ import core
 import os
 import hash as wyhash
 
-fn C.mkfifo(path &char, mode u32) int
+#include <sys/stat.h>
+#include "@VMODROOT/core/libc_shim.h"
+
+// mkfifo under vanilla's own name (core/libc_shim.h): vlib os declares C.mkfifo too, with a mode
+// type that differs per OS, and V refuses a second declaration with another signature.
+fn C.vanilla_mkfifo(path &char, mode u32) int
 
 const fixture_body = '<h1>hello</h1>' // 14 bytes
 const secret_body = 'SECRET-OUTSIDE-WEB-ROOT'
@@ -31,7 +36,7 @@ fn testsuite_begin() {
 	os.chdir(test_root) or { panic(err) }
 	os.symlink('../public2/secret.txt', os.join_path('public', 'escape.txt')) or { panic(err) }
 	os.symlink('index.html', os.join_path('public', 'alias.html')) or { panic(err) }
-	assert C.mkfifo(c'public/pipe', 0o600) == 0
+	assert C.vanilla_mkfifo(c'public/pipe', 0o600) == 0
 }
 
 fn testsuite_end() {

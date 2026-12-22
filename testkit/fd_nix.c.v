@@ -49,7 +49,9 @@ pub fn fd_wait_writable(fd int, deadline_ms int) bool {
 
 // fd_write_all writes the whole buffer to a (possibly non-blocking) fd,
 // polling for writability between short writes; false when the deadline
-// elapses (or the peer dies) with bytes still unwritten.
+// elapses (or the peer dies) with bytes still unwritten. A socket whose
+// non-blocking connect is still in flight is not ready yet either: Linux
+// answers a write there with EAGAIN, macOS with ENOTCONN.
 pub fn fd_write_all(fd int, data []u8, deadline_ms int) bool {
 	mut off := 0
 	sw := time.new_stopwatch()
@@ -62,7 +64,7 @@ pub fn fd_write_all(fd int, data []u8, deadline_ms int) bool {
 			off += n
 			continue
 		}
-		if n < 0 && C.errno != C.EAGAIN && C.errno != C.EINTR {
+		if n < 0 && C.errno != C.EAGAIN && C.errno != C.EINTR && C.errno != C.ENOTCONN {
 			return false
 		}
 		mut pfd := C.testkit_pollfd{

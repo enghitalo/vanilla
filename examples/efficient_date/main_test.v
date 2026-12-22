@@ -1,3 +1,6 @@
+// vtest build: linux
+// main.v selects `io_multiplexing: .epoll`, a member the IOBackend enum has
+// on Linux only.
 module main
 
 import core

@@ -4,7 +4,12 @@ import core
 import http1_1.request_parser
 import os
 
-fn C.mkfifo(path &char, mode u32) int
+#include <sys/stat.h>
+#include "@VMODROOT/core/libc_shim.h"
+
+// mkfifo under vanilla's own name (core/libc_shim.h): vlib os declares C.mkfifo too, with a mode
+// type that differs per OS, and V refuses a second declaration with another signature.
+fn C.vanilla_mkfifo(path &char, mode u32) int
 
 // serve adapts the unified handler contract (writes into a caller-owned
 // buffer) to the return-a-string shape the assertions expect. Callers pass
@@ -319,7 +324,7 @@ fn test_video_not_a_regular_file_is_missing() {
 	assert video(missing, '') == video_missing
 	assert video(os.temp_dir(), 'bytes=0-1') == video_missing
 	fifo := os.join_path(os.temp_dir(), 'vanilla_video_${os.getpid()}_fifo')
-	assert C.mkfifo(&char(fifo.str), 0o600) == 0
+	assert C.vanilla_mkfifo(&char(fifo.str), 0o600) == 0
 	defer {
 		os.rm(fifo) or {}
 	}

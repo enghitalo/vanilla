@@ -673,7 +673,10 @@ fn test_tls_partial_record_writes_resume_with_the_same_length() {
 	}
 }
 
-#include <malloc.h>
+// <malloc.h> and mallinfo2 are glibc's: Linux only.
+$if linux {
+	#include <malloc.h>
+}
 
 // glibc's malloc statistics: only the fields heap_bytes reads.
 struct C.mallinfo2 {
@@ -686,10 +689,15 @@ fn C.mallinfo2() C.mallinfo2
 // heap_bytes is how many bytes malloc has handed out and not had back. Under
 // -gc none every V allocation is a malloc that is never freed; Mbed TLS's
 // own (its PSA core copies buffers and sets up a cipher context per record)
-// are freed before each call returns.
+// are freed before each call returns. 0 where there are no such statistics,
+// and the check below then skips.
 fn heap_bytes() i64 {
-	mi := C.mallinfo2()
-	return i64(mi.uordblks) + i64(mi.hblkhd)
+	$if linux {
+		mi := C.mallinfo2()
+		return i64(mi.uordblks) + i64(mi.hblkhd)
+	} $else {
+		return 0
+	}
 }
 
 // No allocation per query over TLS: under -gc none (nothing is ever freed)
