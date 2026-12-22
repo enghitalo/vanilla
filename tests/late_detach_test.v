@@ -156,12 +156,6 @@ fn choreograph(n int, ep int) {
 				return
 			}
 		} else if stdatomic.load_i64(&p.c2_sent) == 1 {
-			if before < 0 {
-				// A kqueue's registrations cannot be counted: the accept thread
-				// registers the client well within this.
-				time.sleep(5 * time.millisecond)
-				return
-			}
 			if testkit.loop_fd_count(ep) > before {
 				return
 			}

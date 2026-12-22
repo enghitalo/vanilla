@@ -17,6 +17,7 @@ import sync.stdatomic
 
 fn C.testkit_eventfd(ready int) int
 fn C.testkit_kq_reads(kq int, fd int) int
+fn C.testkit_kq_conns(kq int, limit int) int
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.fcntl(fd int, cmd int, arg int) int
 fn C.close(fd int) int
@@ -164,8 +165,11 @@ pub fn loop_has_fd(loop_fd int, fd int) bool {
 	}
 }
 
-// loop_fd_count is how many fds an epoll instance has registered, from
-// /proc/self/fdinfo; -1 where that cannot be read (kqueue).
+// loop_fd_count is how many fds a worker's event loop has registered: all of
+// an epoll instance's, from /proc/self/fdinfo. A kqueue's registrations
+// cannot be listed, so there it is how many TCP connections the kqueue reads
+// among the first 1024 fds (testkit_kq_conns): enough to see one more arrive,
+// as long as no watched fd is a TCP socket.
 pub fn loop_fd_count(loop_fd int) int {
 	$if linux {
 		s := os.read_file('/proc/self/fdinfo/${loop_fd}') or { return 0 }
@@ -177,6 +181,6 @@ pub fn loop_fd_count(loop_fd int) int {
 		}
 		return c
 	} $else {
-		return -1
+		return C.testkit_kq_conns(loop_fd, 1024)
 	}
 }
