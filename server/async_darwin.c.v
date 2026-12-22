@@ -1136,17 +1136,18 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 	if client_fd >= 0 {
 		w.watch_tried = true
 	}
+	if earlier >= 0 && earlier != ext_fd && client_fd >= 0 {
+		// A second watch from one call: the request can park on one fd only,
+		// so the earlier watch ends like any watch its request does not wait
+		// on. (A clientless call may arm as many as it likes.) Before the
+		// refusals below: a watch that is refused ends the earlier one too.
+		w.drop_watch(earlier, client_fd)
+	}
 	if ext_fd < 0 {
 		if orphan {
 			w.orphan_refused = true
 		}
 		return
-	}
-	if earlier >= 0 && earlier != ext_fd && client_fd >= 0 {
-		// A second watch from one call: the request can park on one fd only,
-		// so the earlier watch ends like any watch its request does not wait
-		// on. (A clientless call may arm as many as it likes.)
-		w.drop_watch(earlier, client_fd)
 	}
 	if ext_fd >= w.watches.len {
 		mut new_len := if w.watches.len == 0 { kq_table_min } else { w.watches.len }
@@ -1233,8 +1234,8 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 		kqueue.evfilt_read
 	}, kqueue.ev_add | kqueue.ev_oneshot, unsafe { voidptr(w.watch_gen) }) < 0 {
 		// It could not be armed (a bad fd): the watch is absent, not silently
-		// dead.
-		if holder != kq_watch_free {
+		// dead. A clientless head's place is run_background's to give.
+		if holder != kq_watch_free && client_fd >= 0 {
 			w.next_head(ext_fd)
 		}
 		return

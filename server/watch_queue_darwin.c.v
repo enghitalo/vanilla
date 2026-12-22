@@ -291,7 +291,11 @@ fn (mut w KqWorker) close_stranded(fd int, c int) {
 // its watches is a request's:
 //   • the fd it is draining: the tombstone stays the head there, with the new
 //     continuation and payload (the reply came in part, or the exchange has
-//     more steps), and the fd is armed again;
+//     more steps), and the fd is armed again. By its number: a run that
+//     closed that fd and watches a fd of its own that got the number (plain
+//     watch_fd) cannot be told from that re-arm, so the new fd is the
+//     tombstone's, resumed when ready and not closed by the runtime as
+//     another request-owned fd is. The continuation closes it;
 //   • another caller-owned fd (watch_fd_persistent: a retry on a second
 //     pooled connection): a tombstone there too, behind whoever waits on it.
 //     A second watch on it in the same run is that tombstone's, with the

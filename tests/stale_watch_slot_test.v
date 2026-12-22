@@ -835,7 +835,6 @@ fn check_request_owned_fd_on_the_number_of_a_pooled_one(backend server.IOBackend
 	report("request-owned fd on a pooled one's number")
 	assert swapped, 'interleaving not reached: the new fd did not get the number'
 	assert closed, "the fd of a request whose client left stayed open: its slot kept the pooled fd's mark"
-	assert old_runs() == 0
 }
 
 // --- kqueue (macOS) ----------------------------------------------------------
