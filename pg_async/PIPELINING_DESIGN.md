@@ -55,8 +55,9 @@ Chosen shape after reading the reactor (`backend_epoll/async_linux.c.v`):
 - **Why async_serve, not just flush_batch, on `.done`**: client sockets are
   edge-triggered; an HTTP request pipelined behind the DB call already fired its
   edge while parked, so we MUST read it on resume or it hangs.
-- macOS/kqueue (`async_darwin.c.v`) keeps one-watch-per-fd; pipelining-on-multi is
-  Linux-epoll-only for now (the arena is Linux).
+- macOS/kqueue keeps the same per-fd FIFO (`server/watch_queue_darwin.c.v`): the
+  first waiter in the watch slot, the others queued behind it, one kqueue
+  registration per fd.
 
 ## Framework layer (increment 3)
 `park()` stops shedding when a conn is merely busy: pick the conn with the shortest queue (or round-robin) and enqueue; shed only when ALL conns are at the N cap. Add a per-conn 1-entry prepared-statement cache (async-db/fortunes use one fixed SQL → drop the per-request Parse) once pipelining lands.

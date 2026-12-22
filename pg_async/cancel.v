@@ -45,9 +45,10 @@ fn C.pg_async_peer_addr(fd int, out voidptr, family &i32) u32
 // has its protocol version.
 const cancel_request_code = u32(80877102)
 
-// cancel_user_timeout_ms bounds a CancelRequest connection (TCP_USER_TIMEOUT,
-// which on Linux covers the connect too): a server that does not take the
-// request in this long is given up on.
+// cancel_user_timeout_ms bounds a CancelRequest connection, the connect
+// included (transport.TcpOpts.user_timeout_ms: TCP_USER_TIMEOUT on Linux,
+// TCP_CONNECTIONTIMEOUT and TCP_RXT_CONNDROPTIME on macOS): a server that
+// does not take the request in this long is given up on.
 const cancel_user_timeout_ms = 10_000
 
 // CancelPhase is where a connection's CancelRequest is.
@@ -100,7 +101,7 @@ fn (mut c PgConn) set_backend_key(payload []u8) {
 // or its tombstone after a park deadline — sees `err is PgError &&
 // err.sqlstate == '57014'`. event_loop is the worker's, as handed to a handler
 // or a continuation: the exchange runs as a background watch on it, which the
-// epoll worker runs (elsewhere cancel fails and sends nothing). A cancel
+// epoll and kqueue workers run (elsewhere cancel fails and sends nothing). A cancel
 // already in flight on this connection makes this a no-op.
 pub fn (mut c PgConn) cancel(mut event_loop core.EventLoop) ! {
 	if c.state != .ready || c.fd < 0 {
@@ -149,7 +150,7 @@ pub fn (mut c PgConn) cancel(mut event_loop core.EventLoop) ! {
 	if !event_loop.watch_fd_background(fd, c.cancel_interest(), cancel_ready, voidptr(c)) {
 		c.cancel_finish()
 		C.close(fd)
-		return error('pg: cancel needs a worker that runs background watches (the epoll worker)')
+		return error('pg: cancel needs a worker that runs background watches (epoll or kqueue)')
 	}
 }
 

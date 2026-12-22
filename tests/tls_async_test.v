@@ -6,6 +6,11 @@
 //   * .suspend: a request parked on a watch is answered by its continuation,
 //     and the requests pipelined behind it after it, in order;
 //   * park deadlines: Limits.park_timeout_ms answers a hung park with 504;
+//   * several requests parked on one fd (a pooled connection) are answered
+//     in the order they parked, each with its own reply;
+//   * a file body (core.queue_file, or the bytes where the worker refuses
+//     the hand-off) pipelined behind a parked request goes out whole after
+//     the continuation's answer, whether the park completed or timed out;
 //   * a parked request's client leaving cleanly (close_notify, then FIN) is
 //     noticed at once, while one that pipelined a request and then a FIN is
 //     answered when the park ends;
@@ -26,10 +31,11 @@
 // `tls` kernel module is loaded, over kTLS.
 //
 // kqueue runs the cases its worker has the features for (test_kqueue_*):
-// .suspend, a parked request's client, a .close, streamed uploads and
-// Expect: 100-continue. Park deadlines, on_worker_start, takeover and push,
-// file regions (core.queue_file) and conn_id are the epoll worker's only, so
-// their cases are test_epoll_* alone.
+// .suspend, park deadlines, several requests on one fd, a parked request's
+// client, on_worker_start, a .close, streamed uploads and Expect:
+// 100-continue. Takeover and push, file
+// regions (core.queue_file) and conn_id are the epoll worker's only, so their
+// cases are test_epoll_* alone.
 //
 //   v -cc gcc -d vanilla_tls test tests/tls_async_test.v
 //
@@ -51,6 +57,7 @@ $if linux {
 	#include <sys/timerfd.h>
 }
 
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/tcp.h>
 #include <unistd.h>
@@ -62,6 +69,7 @@ fn C.timerfd_settime(fd int, flags int, new_value voidptr, old_value voidptr) in
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.close(fd int) int
 fn C.pipe(fds &i32) int
+fn C.fcntl(fd int, cmd int, arg int) int
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.shutdown(fd int, how int) int
@@ -71,6 +79,7 @@ const ta_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\
 const ta_parked = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nparked'
 const ta_waited = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nwaited'
 const ta_504 = 'HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n'
+const ta_pooled_head = 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n'
 const ta_up = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nup'
 const ta_100 = 'HTTP/1.1 100 Continue\r\n\r\n'
 const ta_101 = 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: lines\r\nConnection: Upgrade\r\n\r\n'
@@ -85,6 +94,10 @@ const ta_upload_len = 3 * 1024 * 1024
 // larger than the 8 MiB pending-write cap.
 const ta_file_len = 12 << 20
 const ta_file_head = 'HTTP/1.1 200 OK\r\nContent-Length: 12582912\r\nConnection: keep-alive\r\n\r\n'
+// GET /part: the first 4 MiB of GET /file's file, under the pending-write cap
+// (8 MiB) for the worker that is handed the bytes instead of the region.
+const ta_part_len = 4 << 20
+const ta_part_head = 'HTTP/1.1 200 OK\r\nContent-Length: 4194304\r\nConnection: keep-alive\r\n\r\n'
 const ta_expect_head = 'POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n'
 // How long a client that stops reading waits for the worker to park (only
 // reaching the park depends on it).
@@ -105,6 +118,9 @@ mut:
 	hang_r   i64 = -1 // the read end of a pipe nobody writes: GET /hang parks on it
 	hang_w   i64 = -1
 	wait_w   i64 = -1 // the write end of the pipe the last GET /wait parks on: the test's to write and close
+	pool_r   i64 = -1 // the read end of the pipe every GET /pooled parks on, as on a pooled connection
+	pooled   i64 // GET /pooled requests that parked
+	tick_w   i64 = -1 // off Linux: the write end of the pipe on_worker_start's watch reads (ta_send_ticks)
 	file_fd  i64 = -1 // GET /file's sparse file (ta_file)
 	resumes  i64 // continuation runs of GET /park
 	timeouts i64 // continuation runs of GET /hang with event_loop.timed_out()
@@ -190,12 +206,30 @@ fn ta_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			unsafe { nil })
 		return .suspend
 	}
+	if ta_prefix(req, 'GET /pooled ') {
+		// Parks on the one fd every such request shares: the app's, kept open
+		// across requests (a pooled connection that carries pipelined queries).
+		mut s := unsafe { ta }
+		stdatomic.add_i64(&s.pooled, 1)
+		event_loop.watch_fd_persistent(int(stdatomic.load_i64(&s.pool_r)), .readable,
+			ta_pooled_done, unsafe { nil })
+		return .suspend
+	}
 	if ta_prefix(req, 'GET /file ') {
 		s := unsafe { ta }
 		fd := int(stdatomic.load_i64(&s.file_fd))
 		core.append_str(mut out, ta_file_head)
 		if !core.queue_file(fd, 0, ta_file_len) {
 			core.append_file_region(mut out, fd, 0, ta_file_len) // a tcc build
+		}
+		return .done
+	}
+	if ta_prefix(req, 'GET /part ') {
+		s := unsafe { ta }
+		fd := int(stdatomic.load_i64(&s.file_fd))
+		core.append_str(mut out, ta_part_head)
+		if !core.queue_file(fd, 0, ta_part_len) {
+			core.append_file_region(mut out, fd, 0, ta_part_len) // kqueue over TLS, or a tcc build
 		}
 		return .done
 	}
@@ -360,6 +394,24 @@ fn ta_active(mut h vtest.Harness) i64 {
 	return stdatomic.load_i64(&srv.active_conns.n)
 }
 
+// ta_pooled_done reads its reply off the shared fd, one byte, and answers
+// with it. With no reply there yet (the one before it took the readiness) it
+// keeps waiting, as a pooled query's continuation does.
+fn ta_pooled_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut b := [1]u8{}
+	if C.vanilla_read(ready_fd, &b[0], 1) != 1 {
+		if ready_fd_error {
+			core.append_str(mut out, ta_504)
+			return .done
+		}
+		event_loop.watch_fd_persistent(ready_fd, .readable, ta_pooled_done, unsafe { nil })
+		return .suspend
+	}
+	core.append_str(mut out, ta_pooled_head)
+	out << b[0]
+	return .done
+}
+
 fn ta_hang_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	if event_loop.timed_out() {
 		mut s := unsafe { ta }
@@ -428,8 +480,10 @@ fn ta_tick(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 	return .suspend
 }
 
-// ta_on_worker_start arms a 10 ms periodic timerfd on the worker's loop
-// (Linux: the epoll worker is the one that runs on_worker_start).
+// ta_on_worker_start arms the worker's clientless watch: on Linux a 10 ms
+// periodic timerfd. Elsewhere there is no timerfd: the watch is on the read
+// end of a pipe, and the check writes the ticks itself (ta_send_ticks), one
+// 8-byte count each, as a timerfd's read gives.
 fn ta_on_worker_start(worker_state voidptr, mut el core.EventLoop) {
 	$if linux {
 		tfd := C.timerfd_create(C.CLOCK_MONOTONIC, C.TFD_CLOEXEC | C.TFD_NONBLOCK)
@@ -438,6 +492,35 @@ fn ta_on_worker_start(worker_state voidptr, mut el core.EventLoop) {
 		spec[3] = 10_000_000 // it_value: first tick in 10 ms
 		C.timerfd_settime(tfd, 0, unsafe { voidptr(&spec[0]) }, unsafe { nil })
 		el.watch_fd(tfd, .readable, ta_tick, unsafe { nil })
+	} $else {
+		mut fds := [2]i32{}
+		if C.pipe(&fds[0]) != 0 {
+			return
+		}
+		C.fcntl(int(fds[0]), C.F_SETFL, C.fcntl(int(fds[0]), C.F_GETFL, 0) | C.O_NONBLOCK)
+		mut s := unsafe { ta }
+		stdatomic.store_i64(&s.tick_w, i64(fds[1]))
+		el.watch_fd(int(fds[0]), .readable, ta_tick, unsafe { nil })
+	}
+}
+
+// ta_send_ticks is the timer off Linux: n ticks written to the pipe the one
+// worker's on_worker_start watch reads, once that worker has armed it (it
+// starts on its own thread, after ta_start returns).
+fn ta_send_ticks(n int) {
+	$if !linux {
+		s := unsafe { ta }
+		for _ in 0 .. 2000 {
+			if stdatomic.load_i64(&s.tick_w) >= 0 {
+				break
+			}
+			time.sleep(time.millisecond)
+		}
+		one := u64(1)
+		for _ in 0 .. n {
+			C.vanilla_write(int(stdatomic.load_i64(&s.tick_w)), &one, 8)
+			time.sleep(time.millisecond)
+		}
 	}
 }
 
@@ -447,9 +530,9 @@ fn ta_ktls_runs() []bool {
 	return if os.exists('/proc/net/tls_stat') { [false, true] } else { [false] }
 }
 
-// ta_start serves ta_handler over HTTPS on `workers` workers of `backend`.
-// The epoll worker also gets its on_worker_start timer and a push mailbox,
-// which new_server refuses elsewhere.
+// ta_start serves ta_handler over HTTPS on `workers` workers of `backend`,
+// each with its on_worker_start watch. The epoll worker also gets a push
+// mailbox, which new_server refuses elsewhere.
 fn ta_start(backend server.IOBackend, ktls bool, workers int, limits server.Limits) !&vtest.Harness {
 	// The openssl client writes without MSG_NOSIGNAL: a write to a connection
 	// the server already closed must fail that call, not end the test binary.
@@ -462,6 +545,7 @@ fn ta_start(backend server.IOBackend, ktls bool, workers int, limits server.Limi
 	stdatomic.store_i64(&s.resumes, 0)
 	stdatomic.store_i64(&s.timeouts, 0)
 	stdatomic.store_i64(&s.closed, 0)
+	stdatomic.store_i64(&s.tick_w, -1)
 	$if linux {
 		return vtest.start(server.ServerConfig{
 			io_multiplexing:    backend
@@ -480,6 +564,7 @@ fn ta_start(backend server.IOBackend, ktls bool, workers int, limits server.Limi
 			tls_config:      cfg
 			handler:         ta_handler
 			make_state:      ta_state
+			on_worker_start: ta_on_worker_start
 			limits:          limits
 		})
 	}
@@ -577,6 +662,98 @@ fn check_tls_park_deadline_answers_504(backend server.IOBackend) ! {
 		assert elapsed >= 140 && elapsed < 2000, 'ktls=${ktls}: the 504 came after ${elapsed}ms (deadline 150ms)'
 		assert next == ta_ok, 'ktls=${ktls}: after the 504 got ${next}'
 		assert timeouts == 1, 'ktls=${ktls}: timed out ${timeouts} times'
+	}
+}
+
+// Several HTTPS requests park on one fd the app owns (a pooled connection):
+// each is answered with its own reply, in the order they parked, whether the
+// replies come one by one or two in one readiness, and every connection is
+// back at a request boundary afterwards.
+fn check_tls_requests_parked_on_one_fd(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut fds := [2]i32{}
+		assert C.pipe(&fds[0]) == 0
+		C.fcntl(int(fds[0]), C.F_SETFL, C.fcntl(int(fds[0]), C.F_GETFL, 0) | C.O_NONBLOCK)
+		mut s := unsafe { ta }
+		stdatomic.store_i64(&s.pool_r, i64(fds[0]))
+		stdatomic.store_i64(&s.pooled, 0)
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut conns := []&openssl.SSLConn{}
+		for i in 0 .. 3 {
+			mut c := ta_dial(h.port())!
+			c.write_string('GET /pooled HTTP/1.1\r\nHost: x\r\n\r\n')!
+			// Parked before the next one asks: that is the order of the line.
+			for _ in 0 .. 3000 {
+				if stdatomic.load_i64(&s.pooled) > i {
+					break
+				}
+				time.sleep(time.millisecond)
+			}
+			conns << c
+		}
+		parked := stdatomic.load_i64(&s.pooled)
+		mut got := []string{}
+		C.vanilla_write(int(fds[1]), c'A', 1) // the head's reply, alone
+		mut c0 := conns[0]
+		got << ta_read_n(mut c0, ta_pooled_head.len + 1)
+		C.vanilla_write(int(fds[1]), c'BC', 2) // two replies, one readiness
+		mut c1 := conns[1]
+		got << ta_read_n(mut c1, ta_pooled_head.len + 1)
+		mut c2 := conns[2]
+		got << ta_read_n(mut c2, ta_pooled_head.len + 1)
+		mut after := []string{}
+		for i in 0 .. 3 {
+			mut c := conns[i]
+			c.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+			after << ta_read_n(mut c, ta_ok.len)
+			c.shutdown() or {}
+		}
+		h.stop()
+		C.close(fds[0])
+		C.close(fds[1])
+		assert parked == 3, 'ktls=${ktls}: ${parked} of 3 requests parked'
+		assert got == [ta_pooled_head + 'A', ta_pooled_head + 'B', ta_pooled_head + 'C'], 'ktls=${ktls}: got ${got}'
+		assert after == [ta_ok, ta_ok, ta_ok], 'ktls=${ktls}: after their replies got ${after}'
+	}
+}
+
+// A file body pipelined behind a parked request, in the same write: the
+// resume that answers the park serves it too, and all 4 MiB follow the
+// continuation's answer. Once behind a park that completes, once behind one
+// whose deadline passes, on one connection, which then serves on.
+fn check_tls_file_body_behind_a_resumed_request(backend server.IOBackend) ! {
+	ta_file()!
+	for ktls in ta_ktls_runs() {
+		mut fds := [2]i32{}
+		assert C.pipe(&fds[0]) == 0
+		mut s := unsafe { ta }
+		stdatomic.store_i64(&s.hang_r, i64(fds[0]))
+		stdatomic.store_i64(&s.hang_w, i64(fds[1]))
+		mut h := ta_start(backend, ktls, 1, server.Limits{ park_timeout_ms: 150 })!
+		mut c := ta_dial(h.port())!
+		mut wrong := []string{}
+		for first in ['GET /park', 'GET /hang'] {
+			before := if first == 'GET /park' { ta_parked } else { ta_504 }
+			c.write_string(first + ' HTTP/1.1\r\nHost: x\r\n\r\nGET /part HTTP/1.1\r\nHost: x\r\n\r\n')!
+			want_len := before.len + ta_part_head.len + ta_part_len
+			got := ta_read_bytes(mut c, want_len)
+			head_len := before.len + ta_part_head.len
+			if got.len != want_len {
+				wrong << '${first}: ${got.len} bytes of ${want_len}'
+			} else if got[..head_len].bytestr() != before + ta_part_head {
+				wrong << '${first}: starts with ${got[..head_len].bytestr()}'
+			} else if !got[head_len..].all(it == 0) {
+				wrong << '${first}: foreign bytes inside the file body'
+			}
+		}
+		c.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		next := ta_read_n(mut c, ta_ok.len)
+		c.shutdown() or {}
+		h.stop()
+		C.close(fds[0])
+		C.close(fds[1])
+		assert wrong == [], 'ktls=${ktls}: ${wrong}'
+		assert next == ta_ok, 'ktls=${ktls}: after the file bodies got ${next}'
 	}
 }
 
@@ -785,6 +962,7 @@ fn check_tls_expect_100_after_park(backend server.IOBackend) ! {
 // refused with TLS): its 10 ms timer ticks while the worker serves HTTPS.
 fn check_tls_on_worker_start_timer_ticks(backend server.IOBackend) ! {
 	mut h := ta_start(backend, false, 1, server.Limits{})!
+	ta_send_ticks(10) // off Linux, where no timerfd ticks by itself
 	time.sleep(150 * time.millisecond)
 	mut c := ta_dial(h.port())!
 	c.write_string('GET /ticks HTTP/1.1\r\nHost: x\r\n\r\n')!
@@ -947,9 +1125,33 @@ fn test_kqueue_tls_suspend_answers_and_pipelined_requests_follow() ! {
 	}
 }
 
+fn test_kqueue_tls_park_deadline_answers_504() ! {
+	$if macos {
+		check_tls_park_deadline_answers_504(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_requests_parked_on_one_fd() ! {
+	$if macos {
+		check_tls_requests_parked_on_one_fd(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_file_body_behind_a_resumed_request() ! {
+	$if macos {
+		check_tls_file_body_behind_a_resumed_request(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_tls_parked_client_close_is_noticed() ! {
 	$if macos {
 		check_tls_parked_client_close_is_noticed(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_on_worker_start_timer_ticks() ! {
+	$if macos {
+		check_tls_on_worker_start_timer_ticks(unsafe { server.IOBackend(0) })!
 	}
 }
 
@@ -988,6 +1190,18 @@ fn test_epoll_tls_suspend_answers_and_pipelined_requests_follow() ! {
 fn test_epoll_tls_park_deadline_answers_504() ! {
 	$if linux {
 		check_tls_park_deadline_answers_504(.epoll)!
+	}
+}
+
+fn test_epoll_tls_requests_parked_on_one_fd() ! {
+	$if linux {
+		check_tls_requests_parked_on_one_fd(.epoll)!
+	}
+}
+
+fn test_epoll_tls_file_body_behind_a_resumed_request() ! {
+	$if linux {
+		check_tls_file_body_behind_a_resumed_request(.epoll)!
 	}
 }
 

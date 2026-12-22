@@ -3230,8 +3230,6 @@ fn test_poll_stalled_expect_upload_408() ! {
 // this file compiling on every OS. Not here:
 //   - takeover_not_idle_reaped, takeover_quiet_after_partial_frame: no
 //     connection takeover on kqueue;
-//   - pipelined_head_flush_failure, pipelined_head_steps_to_new_fd: several
-//     requests parked on one fd, where kqueue parks one;
 //   - tombstone_timer_step_no_leak, tombstone_hold_released_once: they are
 //     about the dead client's number, which a tombstone's run is given on
 //     epoll (event_loop.client_fd) and not on kqueue (-1 there), and they
@@ -3459,5 +3457,19 @@ fn test_kqueue_tombstone_steps_to_pooled_fd_on_its_number() ! {
 		kq := unsafe { server.IOBackend(0) }
 		check_tombstone_steps_to_pooled_fd_on_its_number(kq, server.Limits{})!
 		check_tombstone_steps_to_pooled_fd_on_its_number(kq, et_births_on)!
+	}
+}
+
+fn test_kqueue_pipelined_head_flush_failure() ! {
+	$if macos {
+		check_pipelined_head_flush_failure(et_births_on)!
+		check_pipelined_head_flush_failure(server.Limits{})!
+	}
+}
+
+fn test_kqueue_pipelined_head_steps_to_new_fd() ! {
+	$if macos {
+		check_pipelined_head_steps_to_new_fd(server.Limits{})!
+		check_pipelined_head_steps_to_new_fd(et_births_on)!
 	}
 }

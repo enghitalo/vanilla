@@ -55,6 +55,8 @@ kqueue_locals=(
     server__KqWorker__start_body_drain:event_loop
     server__KqWorker__resume:event_loop
     server__KqWorker__run_orphan:event_loop
+    server__KqWorker__run_background:bg_loop
+    server__KqWorker__start_background:startup_loop
 )
 
 status=0

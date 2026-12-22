@@ -1,6 +1,7 @@
-// vtest build: linux
+// vtest build: !windows
 // A watch slot that stays active after the app closed its fd must never get
-// a later file's events (vanilla#342). The epoll worker sends an event on a
+// a later file's events (vanilla#342), on the epoll and on the kqueue worker.
+// The epoll worker sends an event on a
 // number with an active watch slot to that watch before anything else, and a
 // slot can outlive its fd: a caller-owned watch whose park timed out becomes
 // a tombstone once its continuation returns (retire_watch), and the requests
@@ -26,25 +27,34 @@
 //     own run, then answers. That watch is the run's re-arm of the slot it
 //     runs from, which must stay in place: drain_pipelined pops it after the
 //     run. Retired there, the pop found an empty queue and the worker
-//     panicked, and the request queued behind was closed.
+//     panicked, and the request queued behind was closed;
+//   * a continuation done with its fd closes it, opens a socket that gets the
+//     number and hands that one to a clientless watch
+//     (watch_fd_background: pg_async's CancelRequest), after a readiness,
+//     after a park deadline, and as a tombstone. The watch it runs from must
+//     not keep the number: the new watch is a watch of its own, which waits
+//     for its own file.
 // Every client must be served, the closed fd's continuations must never run
 // again, and a request still parked on the closed fd is closed: nothing can
 // resume it (except in the guard's case, where its slot stays as it was).
+//
+// Each case is a check_*(backend) function with a test_kqueue_* and a
+// test_epoll_* wrapper. The fds the requests park on are testkit signal fds
+// (an eventfd on Linux, one end of a socketpair on macOS: one number each),
+// and "registered in the worker's event loop" is testkit.loop_has_fd.
 module main
 
-import os
 import core
 import server
 import sync.stdatomic
+import testkit
 import time
 import vtest
 
 #include <fcntl.h>
-#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
-fn C.eventfd(initval u32, flags int) int
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.close(fd int) int
@@ -82,6 +92,8 @@ mut:
 	again_fd  i64 = -1 // /again: the new fd that got the freed number
 	old_runs  i64 // runs of a closed fd's continuation after the close
 	old_fd    i64 = -1 // the ready_fd of the last such run
+	bg_runs   i64 // /give-*: runs of the clientless watch on the new fd
+	bg_got    i64 = -2 // what its last run read there: 8 when the fd was ready, -9 on ready_fd_error
 }
 
 const ss = &Ss{}
@@ -89,9 +101,10 @@ const ss = &Ss{}
 fn ss_reset(hold bool) {
 	mut p := unsafe { ss }
 	stdatomic.store_i64(&p.hold, if hold { 1 } else { 0 })
-	for f in [&p.go, &p.reused, &p.parks, &p.behind, &p.old_runs] {
+	for f in [&p.go, &p.reused, &p.parks, &p.behind, &p.old_runs, &p.bg_runs] {
 		stdatomic.store_i64(f, 0)
 	}
+	stdatomic.store_i64(&p.bg_got, -2)
 	for f in [&p.freed, &p.loop_fd, &p.shared_fd, &p.again_fd, &p.old_fd] {
 		stdatomic.store_i64(f, -1)
 	}
@@ -113,26 +126,11 @@ fn old_runs() int {
 	return int(stdatomic.load_i64(&ss.old_runs))
 }
 
-// in_epoll reports whether fd n is registered in epoll instance ep, from
-// /proc/self/fdinfo/<ep> ("tfd: %8d events: ..." per registration).
-fn in_epoll(ep int, n int) bool {
-	s := os.read_file('/proc/self/fdinfo/${ep}') or { return false }
-	for line in s.split_into_lines() {
-		if line.starts_with('tfd:') {
-			f := line.fields()
-			if f.len > 1 && f[1].int() == n {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // taken reports whether the accept thread gave number n to a client and
-// registered it in epoll instance ep. The fcntl comes first: reading /proc
-// opens a file, which would take n while it is free.
+// registered it in the worker's event loop ep. The fcntl comes first: reading
+// /proc opens a file, which would take n while it is free.
 fn taken(n int, ep int) bool {
-	return C.fcntl(n, C.F_GETFD, 0) >= 0 && in_epoll(ep, n)
+	return C.fcntl(n, C.F_GETFD, 0) >= 0 && testkit.loop_has_fd(ep, n)
 }
 
 // closed_fd runs where the app closes fd n: it lets the test connect clients
@@ -166,15 +164,14 @@ fn old_run(ready_fd int) {
 }
 
 fn drain(fd int) int {
-	mut tmp := [8]u8{}
-	return C.vanilla_read(fd, &tmp[0], 8)
+	return testkit.signal_fd_drain(fd)
 }
 
 fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	if req.len > 9 && req[5] == `p` && req[6] == `o` { // GET /pooled
-		// A pooled connection that never answers (an eventfd nobody writes),
+		// A pooled connection that never answers (a signal fd nobody fires),
 		// parked on with a deadline.
-		pooled := C.eventfd(0, C.EFD_NONBLOCK | C.EFD_CLOEXEC)
+		pooled := testkit.signal_fd(false)
 		event_loop.watch_fd_persistent_deadline(pooled, .readable, on_pooled, unsafe { nil },
 			20)
 		return .suspend
@@ -183,7 +180,7 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 		mut p := unsafe { ss }
 		mut shared := int(stdatomic.load_i64(&ss.shared_fd))
 		if shared < 0 {
-			shared = C.eventfd(0, C.EFD_NONBLOCK | C.EFD_CLOEXEC)
+			shared = testkit.signal_fd(false)
 			stdatomic.store_i64(&p.shared_fd, shared)
 		}
 		parks := stdatomic.load_i64(&ss.parks)
@@ -200,6 +197,25 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 		}
 		event_loop.watch_fd_persistent(shared, .readable, cont, unsafe { nil })
 		stdatomic.store_i64(&p.parks, parks + 1)
+		return .suspend
+	}
+	if req.len > 12 && req[5] == `g` { // GET /give-ready, /give-late, /give-pool, /give-swap
+		// A fd of the request's own, or a pooled one (a payload marks it),
+		// that its continuation gives up.
+		fd := testkit.signal_fd(false)
+		mut p := unsafe { ss }
+		stdatomic.store_i64(&p.shared_fd, fd)
+		if req[10] == `r` {
+			event_loop.watch_fd(fd, .readable, give_up, unsafe { nil })
+		} else if req[10] == `l` {
+			event_loop.watch_fd_deadline(fd, .readable, give_up, unsafe { nil }, 20)
+		} else if req[10] == `s` {
+			event_loop.watch_fd_persistent(fd, .readable, swap, unsafe { nil })
+		} else {
+			event_loop.watch_fd_persistent_deadline(fd, .readable, give_up, voidptr(ss),
+				20)
+		}
+		stdatomic.store_i64(&p.parks, 1)
 		return .suspend
 	}
 	if req.len > 9 && req[5] == `k` { // GET /kill: close the shared fd under its parked request
@@ -224,30 +240,10 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 	return .done
 }
 
-// fd_numbered makes an eventfd numbered n, which must be free: the kernel
-// gives the lowest free number, so it holds the lower ones it gets on the
-// way, then closes them. -1 when n is not reached.
+// fd_numbered makes a signal fd numbered n, which must be free; -1 when n
+// is not reached.
 fn fd_numbered(n int) int {
-	mut extra := []int{}
-	mut got := -1
-	for _ in 0 .. 64 {
-		fd := C.eventfd(0, C.EFD_NONBLOCK | C.EFD_CLOEXEC)
-		if fd == n {
-			got = fd
-			break
-		}
-		if fd < 0 || fd > n {
-			if fd >= 0 {
-				C.close(fd)
-			}
-			break
-		}
-		extra << fd
-	}
-	for fd in extra {
-		C.close(fd)
-	}
-	return got
+	return testkit.signal_fd_numbered(n)
 }
 
 // on_pooled gives up on its pooled connection when its park times out: it
@@ -323,6 +319,68 @@ fn kept(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, 
 	return .done
 }
 
+// give_up is done with the fd it waited on: it closes it, opens a socket
+// that gets the number (a cancel connection, a re-dial) and hands that one to
+// a clientless watch, then answers. On its request's own fd it does so at
+// once, ready or timed out. On a pooled fd (a payload) its timed-out run only
+// answers 504, and the run that consumes the late reply, a tombstone's, does
+// it. Any run after that is on the new file.
+fn give_up(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	if stdatomic.load_i64(&ss.again_fd) >= 0 {
+		old_run(ready_fd)
+		return .done
+	}
+	timed_out := event_loop.timed_out()
+	if timed_out {
+		core.append_str(mut out, timeout_resp)
+		if watch_payload != unsafe { nil } {
+			return .done // the reply is still due: a tombstone waits for it
+		}
+	} else {
+		drain(ready_fd)
+		core.append_str(mut out, closed_resp)
+	}
+	C.close(ready_fd)
+	fd := fd_numbered(ready_fd)
+	if fd >= 0 {
+		if event_loop.watch_fd_background(fd, .readable, in_background, unsafe { nil }) {
+			mut p := unsafe { ss }
+			stdatomic.store_i64(&p.reused, 1)
+			stdatomic.store_i64(&p.again_fd, fd)
+		} else {
+			C.close(fd)
+		}
+	}
+	return .done
+}
+
+// swap is done with the pooled fd it waited on: it closes it, opens a fd of
+// its request's own, which gets the number (a backoff timer, a pipe), and
+// parks on that one with a plain watch_fd.
+fn swap(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	drain(ready_fd)
+	C.close(ready_fd)
+	fd := fd_numbered(ready_fd)
+	if fd < 0 {
+		core.append_str(mut out, ok_resp) // the number is taken: the test reports it
+		return .done
+	}
+	event_loop.watch_fd(fd, .readable, on_again, unsafe { nil })
+	mut p := unsafe { ss }
+	stdatomic.store_i64(&p.reused, 1)
+	stdatomic.store_i64(&p.again_fd, fd)
+	return .suspend
+}
+
+// in_background is the clientless watch on the fd give_up opened: it runs
+// once, when that fd is ready. Its .done has the runtime close the fd.
+fn in_background(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut p := unsafe { ss }
+	stdatomic.store_i64(&p.bg_got, if ready_fd_error { -9 } else { drain(ready_fd) })
+	stdatomic.add_i64(&p.bg_runs, 1)
+	return .done
+}
+
 // parked is a live request's continuation on the shared fd that /kill
 // closes: any run of it comes after the close.
 fn parked(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
@@ -344,7 +402,8 @@ fn on_again(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidp
 }
 
 fn tcp_socket() int {
-	fd := C.socket(C.AF_INET, C.SOCK_STREAM | C.SOCK_CLOEXEC, 0)
+	fd := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
+	C.fcntl(fd, C.F_SETFD, C.FD_CLOEXEC)
 	mut t := [2]i64{}
 	t[0] = 3 // SO_RCVTIMEO: 3 s, where a response takes milliseconds
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVTIMEO, voidptr(&t[0]), 16)
@@ -367,8 +426,13 @@ fn close_all(socks []int) {
 
 fn tcp_connect(fd int, port int) {
 	mut a := [16]u8{}
-	unsafe {
-		*(&u16(&a[0])) = u16(C.AF_INET)
+	$if macos {
+		a[0] = 16 // sin_len
+		a[1] = u8(C.AF_INET)
+	} $else {
+		unsafe {
+			*(&u16(&a[0])) = u16(C.AF_INET)
+		}
 	}
 	a[2] = u8(port >> 8)
 	a[3] = u8(port & 0xff)
@@ -475,10 +539,10 @@ fn report(name string) {
 	eprintln("[${name}] freed fd=${freed()} went to another file: ${reused()}; runs of the closed fd's continuation: ${old_runs()} (last ready_fd=${stdatomic.load_i64(&ss.old_fd)})")
 }
 
-fn start(cfg server.ServerConfig) &vtest.Harness {
+fn start(backend server.IOBackend, cfg server.ServerConfig) &vtest.Harness {
 	return vtest.start(server.ServerConfig{
 		...cfg
-		io_multiplexing: .epoll
+		io_multiplexing: backend
 		workers:         1
 		handler:         handle
 	}) or { panic(err) }
@@ -487,9 +551,9 @@ fn start(cfg server.ServerConfig) &vtest.Harness {
 // The issue's repro: the timed-out continuation closes its caller-owned fd
 // and, before it returns, the accept thread registers a client under the
 // number. The tombstone then stays on the client's number.
-fn timed_out_close_case(name string, limits server.Limits) {
+fn timed_out_close_case(backend server.IOBackend, name string, limits server.Limits) {
 	ss_reset(true)
-	mut h := start(server.ServerConfig{
+	mut h := start(backend, server.ServerConfig{
 		limits: limits
 	})
 	defer {
@@ -514,14 +578,14 @@ fn timed_out_close_case(name string, limits server.Limits) {
 	assert old_runs() == 0, 'the tombstone of a closed fd ran on another file'
 }
 
-fn test_epoll_timed_out_continuation_closing_its_persistent_fd() {
-	timed_out_close_case('timed out, fd closed', server.Limits{})
+fn check_timed_out_continuation_closing_its_persistent_fd(backend server.IOBackend) {
+	timed_out_close_case(backend, 'timed out, fd closed', server.Limits{})
 }
 
 // The same with accept-time births on (a read timeout): the client is born
 // from the birth queue before its first event reaches the slot.
-fn test_epoll_timed_out_continuation_closing_its_persistent_fd_births_on() {
-	timed_out_close_case('timed out, fd closed, births on', server.Limits{
+fn check_timed_out_continuation_closing_its_persistent_fd_births_on(backend server.IOBackend) {
+	timed_out_close_case(backend, 'timed out, fd closed, births on', server.Limits{
 		read_timeout_ms: 5000
 	})
 }
@@ -529,9 +593,9 @@ fn test_epoll_timed_out_continuation_closing_its_persistent_fd_births_on() {
 // A pipelined queue: the head closes the shared fd and answers; the
 // tombstone behind it (its client left) re-arms on the same edge and waits.
 // The slot stays active, and a client gets the number afterwards.
-fn test_epoll_queue_whose_head_closes_the_fd() {
+fn check_queue_whose_head_closes_the_fd(backend server.IOBackend) {
 	ss_reset(false)
-	mut h := start(server.ServerConfig{})
+	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
 	}
@@ -553,8 +617,7 @@ fn test_epoll_queue_whose_head_closes_the_fd() {
 	// side, which tombstones its slot; cb keeps its number.
 	C.shutdown(cb, C.SHUT_WR)
 	assert wait_eof(cb), 'the server did not close the connection of a client that left'
-	one := u64(1)
-	C.vanilla_write(int(stdatomic.load_i64(&ss.shared_fd)), &one, 8) // the head's reply
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.shared_fd))) // the head's reply
 	ra := read_until(ca, closed_resp.len)
 	assert ra == closed_resp
 	assert wait_for(&ss.behind, 1), 'the tombstone behind the head did not run'
@@ -569,9 +632,9 @@ fn test_epoll_queue_whose_head_closes_the_fd() {
 // A request parked on a pooled fd that another request's handler closes
 // (and holds until a client gets the number): nothing can resume the parked
 // request any more, so its connection is closed, and the client is served.
-fn test_epoll_request_parked_on_an_fd_closed_under_it() {
+fn check_request_parked_on_an_fd_closed_under_it(backend server.IOBackend) {
 	ss_reset(true)
-	mut h := start(server.ServerConfig{})
+	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
 	}
@@ -604,9 +667,9 @@ fn test_epoll_request_parked_on_an_fd_closed_under_it() {
 // A later request watches a new fd that got the closed fd's number while
 // its tombstone still holds the slot: the new watch must get its own
 // readiness, not wait behind the tombstone, which would consume it.
-fn test_epoll_new_watch_on_the_number_of_a_closed_fd() {
+fn check_new_watch_on_the_number_of_a_closed_fd(backend server.IOBackend) {
 	ss_reset(false)
-	mut h := start(server.ServerConfig{})
+	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
 	}
@@ -623,8 +686,7 @@ fn test_epoll_new_watch_on_the_number_of_a_closed_fd() {
 	assert read_until(c1, timeout_resp.len) == timeout_resp
 	send_str(c2, 'GET /again HTTP/1.1\r\nHost: x\r\n\r\n')
 	assert wait_for(&ss.again_fd, 0), 'interleaving not reached: no new fd got the freed number ${freed()}'
-	one := u64(1)
-	C.vanilla_write(int(stdatomic.load_i64(&ss.again_fd)), &one, 8) // the new fd is ready
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.again_fd))) // the new fd is ready
 	r2 := read_until(c2, again_resp.len)
 	report('new watch on the number')
 	assert r2 == again_resp, 'the new watch was never woken: the tombstone consumed its readiness (${r2.len} bytes)'
@@ -639,9 +701,9 @@ fn test_epoll_new_watch_on_the_number_of_a_closed_fd() {
 // empty queue (array.delete panicked, which ends the process) and the request
 // queued behind was closed. Kept, that request waits on the new fd, answers
 // once it is ready, and the server stays up.
-fn test_epoll_head_reopening_its_fd_under_the_same_number() {
+fn check_head_reopening_its_fd_under_the_same_number(backend server.IOBackend) {
 	ss_reset(false)
-	mut h := start(server.ServerConfig{})
+	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
 	}
@@ -659,13 +721,12 @@ fn test_epoll_head_reopening_its_fd_under_the_same_number() {
 	tcp_connect(cb, h.port())
 	send_str(cb, 'GET /reopen HTTP/1.1\r\nHost: x\r\n\r\n')
 	assert wait_for(&ss.parks, 2), 'the second request did not park'
-	one := u64(1)
-	C.vanilla_write(int(stdatomic.load_i64(&ss.shared_fd)), &one, 8) // the head's reply
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.shared_fd))) // the head's reply
 	ra := read_until(ca, closed_resp.len)
 	report('head reopens its fd')
 	assert reused(), 'interleaving not reached: the head did not get the number back'
 	assert ra == closed_resp
-	C.vanilla_write(freed(), &one, 8) // the new fd under that number is ready
+	testkit.signal_fd_fire(freed()) // the new fd under that number is ready
 	rb := read_until(cb, kept_resp.len)
 	tcp_connect(cc, h.port())
 	send_str(cc, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
@@ -674,4 +735,224 @@ fn test_epoll_head_reopening_its_fd_under_the_same_number() {
 	assert rc == ok_resp
 	assert old_runs() == 0, "the head's rejected watch ran"
 	C.close(freed())
+}
+
+// A continuation done with its fd closes it and hands a new socket, which got
+// the number, to a clientless watch, then answers. The watch it runs from
+// keeps its place while it runs, so the worker must see that the new watch is
+// another file's: queued behind the old one, it ran at once on the old fd's
+// event, with nothing to read (and on a hangup's ready_fd_error its .done
+// closed a healthy socket), or left the old continuation in place as a
+// tombstone that ran again when the new fd reported. `route` is the watch the
+// continuation runs from: a request-owned fd that is ready ('ready'), one
+// whose park timed out ('late'), or a pooled fd's tombstone ('pool').
+fn handed_over_case(backend server.IOBackend, route string) {
+	ss_reset(false)
+	mut h := start(backend, server.ServerConfig{})
+	defer {
+		h.stop()
+	}
+	c := tcp_socket()
+	defer {
+		C.close(c)
+	}
+	tcp_connect(c, h.port())
+	send_str(c, 'GET /give-${route} HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert wait_for(&ss.parks, 1), 'the request did not park'
+	given := int(stdatomic.load_i64(&ss.shared_fd))
+	if route == 'ready' {
+		testkit.signal_fd_fire(given)
+	}
+	want := if route == 'ready' { closed_resp } else { timeout_resp }
+	r := read_until(c, want.len)
+	assert r == want
+	if route == 'pool' {
+		testkit.signal_fd_fire(given) // the late reply: the tombstone runs
+	}
+	assert wait_for(&ss.again_fd, 0), 'interleaving not reached: the new socket did not get number ${given}'
+	// A request served after that run: the worker is past it, and past
+	// whatever it ran with it.
+	send_str(c, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert read_until(c, ok_resp.len) == ok_resp
+	early := stdatomic.load_i64(&ss.bg_runs)
+	early_got := stdatomic.load_i64(&ss.bg_got)
+	if early == 0 {
+		testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.again_fd))) // the new socket is ready
+	}
+	ran := wait_for(&ss.bg_runs, 1)
+	send_str(c, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert read_until(c, ok_resp.len) == ok_resp
+	report('fd handed over, ${route}')
+	assert early == 0, 'the clientless watch ran before its socket reported anything (it read ${early_got}: -1 is nothing there, -9 ready_fd_error)'
+	assert ran, 'the clientless watch on the new socket never ran'
+	assert stdatomic.load_i64(&ss.bg_got) == 8, 'the clientless watch did not find its own readiness'
+	assert stdatomic.load_i64(&ss.bg_runs) == 1
+	assert old_runs() == 0, 'the continuation that gave the fd up ran again, on the new socket'
+}
+
+fn check_background_watch_on_the_number_a_resumed_request_closed(backend server.IOBackend) {
+	handed_over_case(backend, 'ready')
+}
+
+fn check_background_watch_on_the_number_a_timed_out_request_closed(backend server.IOBackend) {
+	handed_over_case(backend, 'late')
+}
+
+// On kqueue only: the epoll worker fails this one (the new watch runs at once,
+// on the tombstone's event), which is reported and not fixed with this check.
+fn check_background_watch_on_the_number_a_tombstone_closed(backend server.IOBackend) {
+	handed_over_case(backend, 'pool')
+}
+
+// A request parked on a pooled fd (watch_fd_persistent) whose continuation
+// closes it, opens a fd of its own that gets the number, and parks on that
+// one with a plain watch_fd. The watch is the request's own now: when its
+// client leaves, the runtime closes the fd, as for any request-owned fd. A
+// slot that kept the pooled fd's mark left it open, as a tombstone.
+fn check_request_owned_fd_on_the_number_of_a_pooled_one(backend server.IOBackend) {
+	ss_reset(false)
+	mut h := start(backend, server.ServerConfig{})
+	defer {
+		h.stop()
+	}
+	c := tcp_socket()
+	tcp_connect(c, h.port())
+	send_str(c, 'GET /give-swap HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert wait_for(&ss.parks, 1), 'the request did not park'
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.shared_fd)))
+	swapped := wait_for(&ss.again_fd, 0)
+	own := int(stdatomic.load_i64(&ss.again_fd))
+	C.close(c) // the client leaves while its request is parked on its own fd
+	mut closed := false
+	deadline := time.sys_mono_now() + 3_000_000_000
+	for swapped && time.sys_mono_now() < deadline {
+		if C.fcntl(own, C.F_GETFD, 0) < 0 {
+			closed = true
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	report("request-owned fd on a pooled one's number")
+	assert swapped, 'interleaving not reached: the new fd did not get the number'
+	assert closed, "the fd of a request whose client left stayed open: its slot kept the pooled fd's mark"
+}
+
+// --- kqueue (macOS) ----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on Linux, where the member does not exist.
+
+fn test_kqueue_timed_out_continuation_closing_its_persistent_fd() {
+	$if macos {
+		check_timed_out_continuation_closing_its_persistent_fd(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_timed_out_continuation_closing_its_persistent_fd_births_on() {
+	$if macos {
+		check_timed_out_continuation_closing_its_persistent_fd_births_on(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_queue_whose_head_closes_the_fd() {
+	$if macos {
+		check_queue_whose_head_closes_the_fd(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_request_parked_on_an_fd_closed_under_it() {
+	$if macos {
+		check_request_parked_on_an_fd_closed_under_it(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_new_watch_on_the_number_of_a_closed_fd() {
+	$if macos {
+		check_new_watch_on_the_number_of_a_closed_fd(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_head_reopening_its_fd_under_the_same_number() {
+	$if macos {
+		check_head_reopening_its_fd_under_the_same_number(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_background_watch_on_the_number_a_resumed_request_closed() {
+	$if macos {
+		check_background_watch_on_the_number_a_resumed_request_closed(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_background_watch_on_the_number_a_timed_out_request_closed() {
+	$if macos {
+		check_background_watch_on_the_number_a_timed_out_request_closed(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_background_watch_on_the_number_a_tombstone_closed() {
+	$if macos {
+		check_background_watch_on_the_number_a_tombstone_closed(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_request_owned_fd_on_the_number_of_a_pooled_one() {
+	$if macos {
+		check_request_owned_fd_on_the_number_of_a_pooled_one(unsafe { server.IOBackend(0) })
+	}
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_timed_out_continuation_closing_its_persistent_fd() {
+	$if linux {
+		check_timed_out_continuation_closing_its_persistent_fd(.epoll)
+	}
+}
+
+fn test_epoll_timed_out_continuation_closing_its_persistent_fd_births_on() {
+	$if linux {
+		check_timed_out_continuation_closing_its_persistent_fd_births_on(.epoll)
+	}
+}
+
+fn test_epoll_queue_whose_head_closes_the_fd() {
+	$if linux {
+		check_queue_whose_head_closes_the_fd(.epoll)
+	}
+}
+
+fn test_epoll_request_parked_on_an_fd_closed_under_it() {
+	$if linux {
+		check_request_parked_on_an_fd_closed_under_it(.epoll)
+	}
+}
+
+fn test_epoll_new_watch_on_the_number_of_a_closed_fd() {
+	$if linux {
+		check_new_watch_on_the_number_of_a_closed_fd(.epoll)
+	}
+}
+
+fn test_epoll_head_reopening_its_fd_under_the_same_number() {
+	$if linux {
+		check_head_reopening_its_fd_under_the_same_number(.epoll)
+	}
+}
+
+fn test_epoll_background_watch_on_the_number_a_resumed_request_closed() {
+	$if linux {
+		check_background_watch_on_the_number_a_resumed_request_closed(.epoll)
+	}
+}
+
+fn test_epoll_background_watch_on_the_number_a_timed_out_request_closed() {
+	$if linux {
+		check_background_watch_on_the_number_a_timed_out_request_closed(.epoll)
+	}
+}
+
+fn test_epoll_request_owned_fd_on_the_number_of_a_pooled_one() {
+	$if linux {
+		check_request_owned_fd_on_the_number_of_a_pooled_one(.epoll)
+	}
 }

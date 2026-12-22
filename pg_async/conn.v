@@ -287,9 +287,11 @@ pub:
 	// connection (0 = the OS default). On Linux tcp_user_timeout_ms overrides
 	// it unless that is 0 (tcp(7)).
 	tcp_keepalive_count int = 3
-	// tcp_user_timeout_ms (Linux): how long sent data may stay unacknowledged
-	// before the kernel drops the connection. 0 = the OS default (~15 min of
-	// retransmissions). With keepalive on, it also decides when unanswered
+	// tcp_user_timeout_ms: how long sent data may stay unacknowledged before
+	// the kernel drops the connection (Linux TCP_USER_TIMEOUT; macOS
+	// TCP_RXT_CONNDROPTIME and, for the connect, TCP_CONNECTIONTIMEOUT, in
+	// whole seconds). 0 = the OS default (~15 min of retransmissions on
+	// Linux). On Linux with keepalive on, it also decides when unanswered
 	// probes drop an idle connection: once this long has passed without
 	// traffic and a probe went unanswered, whatever tcp_keepalive_count says.
 	tcp_user_timeout_ms int = 30_000

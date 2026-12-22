@@ -978,8 +978,7 @@ fn test_poll_half_closed_peer_sleeps_while_parked() ! {
 
 // --- kqueue (macOS) ----------------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
-// this file compiling on every OS. Not here: the two pipelined checks (the
-// kqueue worker parks one request per watched fd) and the takeover one.
+// this file compiling on every OS. Not here: the takeover check.
 
 fn test_kqueue_resume_close() ! {
 	$if macos {
@@ -1062,5 +1061,17 @@ fn test_kqueue_close_with_partial_behind() ! {
 fn test_kqueue_half_closed_peer_sleeps_while_parked() ! {
 	$if macos {
 		check_half_closed_peer_sleeps_while_parked(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_pipelined_resume_close() ! {
+	$if macos {
+		check_pipelined_resume_close(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_pipelined_resume_close_backpressure() ! {
+	$if macos {
+		check_pipelined_resume_close_backpressure(unsafe { server.IOBackend(0) })!
 	}
 }

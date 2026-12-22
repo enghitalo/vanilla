@@ -160,8 +160,10 @@ pub:
 	keepalive_idle_s  int = 30
 	keepalive_intvl_s int = 10
 	keepalive_cnt     int = 3
-	// user_timeout_ms sets TCP_USER_TIMEOUT (Linux): how long sent data may
-	// stay unacknowledged before the kernel drops the connection.
+	// user_timeout_ms is how long sent data, the connect included, may stay
+	// unacknowledged before the kernel drops the connection: TCP_USER_TIMEOUT
+	// on Linux; on macOS TCP_CONNECTIONTIMEOUT and TCP_RXT_CONNDROPTIME,
+	// rounded up to whole seconds.
 	user_timeout_ms int = 30_000
 }
 
