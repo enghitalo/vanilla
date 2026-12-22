@@ -1,4 +1,4 @@
-// vtest build: linux
+// vtest build: !windows
 // Connection-reaping edge cases on the plain epoll worker that
 // backend_behaviors_test.v does not cover: what the read/idle deadlines must
 // NOT reap (a taken-over connection, also once a frame split across bursts
@@ -29,6 +29,11 @@
 // refused.
 // The checks that need no watch reactor or takeover also run on the poll
 // backend (`-d vanilla_poll`), which shares the 408 / fresh-deadline rules.
+// The kqueue worker (macOS) runs all of them but the ones that take a
+// connection over, park several requests on one fd, or look at a Linux-only
+// detail (see "kqueue (macOS)" at the end): its timers are testkit.timer_fd,
+// and the choreographed checks order their events in one kevent batch the way
+// they do in one epoll_wait batch.
 //
 // vtest contract (docs/VTEST.md): the only clocks are the server's Limits. A
 // "pause longer than idle" is produced by a WITNESS connection the server
@@ -40,17 +45,18 @@ import server
 import core
 import socket
 import sync.stdatomic
+import testkit
 import time
 import transport
 import vtest
 
 #include "@VMODROOT/core/libc_shim.h"
 
+#include <sys/socket.h>
+#include <sys/resource.h>
+#include <fcntl.h>
+
 $if linux {
-	#include <sys/timerfd.h>
-	#include <sys/socket.h>
-	#include <sys/resource.h>
-	#include <fcntl.h>
 	#include <sys/syscall.h>
 }
 
@@ -63,8 +69,6 @@ mut:
 fn C.getrlimit(resource int, rlim &C.rlimit) int
 fn C.setrlimit(resource int, rlim &C.rlimit) int
 
-fn C.timerfd_create(clockid int, flags int) int
-fn C.timerfd_settime(fd int, flags int, new_value voidptr, old_value voidptr) int
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.close(fd int) int
@@ -93,6 +97,17 @@ fn et_fd_room(n int) bool {
 	return C.setrlimit(C.RLIMIT_NOFILE, &rl) == 0
 }
 
+// et_many_fds makes room for a check that opens some hundreds of connections
+// with both ends in this process: a macOS shell allows 256 fds by default
+// (and a timer is two fds there), Linux 1024, which those checks fit in.
+fn et_many_fds() bool {
+	$if macos {
+		return et_fd_room(2048)
+	} $else {
+		return true
+	}
+}
+
 // et_pinned_tombstone_step runs check_tombstone_steps_to_new_fd pinned to fd
 // 4000 (past the watch table) when the fd limit allows it.
 fn et_pinned_tombstone_step(backend server.IOBackend, limits server.Limits) ! {
@@ -114,6 +129,10 @@ const et_delayed = 'HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: keep-ali
 // et_tick_ms — several idle budgets — before the response completes.
 const et_ticks = 6
 const et_tick_ms = 150
+
+// How long et_await_parks waits for a request to park: far more than a loaded
+// runner needs to schedule the accept thread, and only a failing run pays it.
+const et_park_wait = 10 * time.second
 const et_stream_req = 'GET /stream HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const et_stream_head = 'HTTP/1.1 200 OK\r\nContent-Length: 30\r\nConnection: keep-alive\r\n\r\n'.bytes() // 30 = et_ticks * et_tick.len
 const et_tick = 'tick\n'.bytes()
@@ -223,6 +242,30 @@ fn et_ch_close(p &i64) {
 	}
 }
 
+// et_stop ends a check that goes on to close fds of the choreography from its
+// own thread: two round trips on a fresh connection, then Harness.stop.
+// Server.shutdown does not stop the workers, and a watch that finished leaves
+// its fd registered: if the fd is still ready (a .writable watch always is),
+// the epoll worker detaches it (epoll_ctl) in the batch after the one that ran
+// the continuation. A check that has just seen the continuation's effect and
+// closes that fd at once closes it under that epoll_ctl: harmless to the
+// kernel, but two threads on one fd with no order between them, which the
+// race detector reports. The first round trip is served in that batch at the
+// earliest and the second in a later one, so the worker is done with the fd;
+// its reply is also the order the race detector sees.
+fn et_stop(mut h vtest.Harness) {
+	h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: et_req
+			}, vtest.Round{
+				send: et_req
+			}]
+		},
+	]) or {}
+	h.stop()
+}
+
 // et_ch_write writes b into the fd kept in *p (a peer or a client end).
 fn et_ch_write(p &i64, b []u8) {
 	fd := stdatomic.load_i64(p)
@@ -240,14 +283,57 @@ fn et_uds(tag string) string {
 fn et_dial(path string, req []u8) !int {
 	fd := transport.dial_unix(path)!
 	socket.set_blocking(fd, true)
+	socket.set_nosigpipe(fd)
 	et_write_all(fd, req)
 	return fd
 }
 
+// MSG_NOSIGNAL is Linux's: macOS has SO_NOSIGPIPE, set on each fd instead
+// (socket.set_nosigpipe, a no-op on Linux).
+const et_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
+
+// et_pair opens a socketpair with both ends non-blocking and, on macOS,
+// SO_NOSIGPIPE (SOCK_NONBLOCK and MSG_NOSIGNAL are Linux's). Returns 0, or -1.
+fn et_pair(mut sv [2]i32) int {
+	if C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) != 0 {
+		return -1
+	}
+	for fd in sv {
+		socket.set_blocking(int(fd), false)
+		socket.set_nosigpipe(int(fd))
+	}
+	return 0
+}
+
+// et_reactor is the readiness worker of this OS, which the choreographed
+// checks are written against: epoll on Linux, kqueue on macOS (where
+// `IOBackend` has that single member, = 0).
+fn et_reactor() server.IOBackend {
+	$if linux {
+		return .epoll
+	} $else {
+		return unsafe { server.IOBackend(0) }
+	}
+}
+
+// et_is_reactor reports whether `backend` is a readiness worker (epoll,
+// kqueue): one that sees a parked client hang up at once, and counts every
+// connection in active_conns.
+fn et_is_reactor(backend server.IOBackend) bool {
+	$if linux {
+		return backend == .epoll
+	} $else {
+		return true
+	}
+}
+
+// Where the open fds of this process are listed, one entry per number.
+const et_fd_dir = $if linux { '/proc/self/fd' } $else { '/dev/fd' }
+
 fn et_write_all(fd int, b []u8) {
 	mut off := 0
 	for off < b.len {
-		n := C.vanilla_send(fd, unsafe { &b[off] }, u64(b.len - off), C.MSG_NOSIGNAL)
+		n := C.vanilla_send(fd, unsafe { &b[off] }, u64(b.len - off), et_msg_nosignal)
 		if n <= 0 {
 			return
 		}
@@ -430,20 +516,11 @@ const et_forever_prefix = 'GET /forever'.bytes()
 const et_self_prefix = 'GET /self'.bytes()
 const et_pool_prefix = 'GET /pool'.bytes()
 
-// et_timerfd arms a CLOCK_MONOTONIC timerfd that first fires after `ms`, then
-// every `interval_ms` (0 = one-shot). itimerspec = {it_interval, it_value}.
+// et_timerfd arms a timer fd that first fires after `ms`, then every
+// `interval_ms` (0 = one-shot): a CLOCK_MONOTONIC timerfd on Linux, testkit's
+// stand-in elsewhere.
 fn et_timerfd(ms int, interval_ms int) int {
-	tfd := C.timerfd_create(1, 0) // 1 = CLOCK_MONOTONIC
-	if tfd < 0 {
-		return tfd
-	}
-	mut spec := [4]i64{}
-	spec[0] = i64(interval_ms / 1000)
-	spec[1] = i64(interval_ms % 1000) * 1_000_000
-	spec[2] = i64(ms / 1000)
-	spec[3] = i64(ms % 1000) * 1_000_000
-	C.timerfd_settime(tfd, 0, unsafe { voidptr(&spec[0]) }, unsafe { nil })
-	return tfd
+	return testkit.timer_fd(ms, interval_ms, false)
 }
 
 fn et_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
@@ -595,7 +672,7 @@ fn et_choreo_handler(req []u8, mut out []u8, mut event_loop core.EventLoop) core
 	if et_has_prefix(req, et_pq_prefix) {
 		if stdatomic.load_i64(&c.up0) < 0 {
 			mut sv := [2]i32{}
-			if C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) != 0 {
+			if et_pair(mut sv) != 0 {
 				return .close
 			}
 			stdatomic.store_i64(&c.up1, i64(sv[1]))
@@ -620,7 +697,7 @@ fn et_choreo_handler(req []u8, mut out []u8, mut event_loop core.EventLoop) core
 	if et_has_prefix(req, et_tpark_prefix) || et_has_prefix(req, et_trej_prefix) {
 		if stdatomic.load_i64(&c.up0) < 0 {
 			mut sv := [2]i32{}
-			if C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) != 0 {
+			if et_pair(mut sv) != 0 {
 				return .close
 			}
 			stdatomic.store_i64(&c.up1, i64(sv[1]))
@@ -638,7 +715,7 @@ fn et_choreo_handler(req []u8, mut out []u8, mut event_loop core.EventLoop) core
 	if et_has_prefix(req, et_tstep_prefix) {
 		if stdatomic.load_i64(&c.up0) < 0 {
 			mut sv := [2]i32{}
-			if C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) != 0 {
+			if et_pair(mut sv) != 0 {
 				return .close
 			}
 			stdatomic.store_i64(&c.up1, i64(sv[1]))
@@ -695,7 +772,7 @@ fn et_choreo_handler(req []u8, mut out []u8, mut event_loop core.EventLoop) core
 	}
 	if et_has_prefix(req, et_stepr_prefix) {
 		mut sv := [2]i32{}
-		if C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) != 0 {
+		if et_pair(mut sv) != 0 {
 			return .close
 		}
 		et_write_all(int(sv[1]), et_req) // a whole request waits in sv[0]
@@ -747,15 +824,7 @@ fn et_h6_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voi
 // et_timerfd_nonblock is a one-shot, non-blocking et_timerfd: a read before
 // it expires fails (EAGAIN) instead of blocking the worker.
 fn et_timerfd_nonblock(ms int) int {
-	tfd := C.timerfd_create(1, C.TFD_NONBLOCK) // 1 = CLOCK_MONOTONIC
-	if tfd < 0 {
-		return tfd
-	}
-	mut spec := [4]i64{}
-	spec[2] = i64(ms / 1000)
-	spec[3] = i64(ms % 1000) * 1_000_000
-	C.timerfd_settime(tfd, 0, unsafe { voidptr(&spec[0]) }, unsafe { nil })
-	return tfd
+	return testkit.timer_fd(ms, 0, true)
 }
 
 // et_pq_done takes the next result off the mock upstream, in order: `.`
@@ -791,7 +860,7 @@ fn et_tup_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 	step := stdatomic.load_i64(&c.step)
 	if step == 1 {
 		mut sv := [2]i32{}
-		if C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) != 0 {
+		if et_pair(mut sv) != 0 {
 			return .close
 		}
 		mut fd := int(sv[0])
@@ -855,7 +924,7 @@ fn et_tup_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 // when it is free. `pinned` records that it was. Never armed: it never fires.
 fn et_step_timer(mut event_loop core.EventLoop) core.Step {
 	mut c := unsafe { et_ch }
-	mut fd := C.timerfd_create(1, C.TFD_NONBLOCK | C.TFD_CLOEXEC) // 1 = CLOCK_MONOTONIC
+	mut fd := testkit.timer_fd(0, 0, true) // never armed
 	dead := event_loop.client_fd
 	if fd >= 0 && dead >= 0 && fd != dead {
 		moved := C.fcntl(fd, C.F_DUPFD_CLOEXEC, dead)
@@ -878,7 +947,7 @@ fn et_step_timer(mut event_loop core.EventLoop) core.Step {
 fn et_pair_at(n int) int {
 	mut c := unsafe { et_ch }
 	mut sv := [2]i32{}
-	if C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) != 0 {
+	if et_pair(mut sv) != 0 {
 		return -1
 	}
 	mut fd := int(sv[0])
@@ -914,7 +983,7 @@ fn et_never_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload 
 fn et_step_twice(mut event_loop core.EventLoop) core.Step {
 	mut c := unsafe { et_ch }
 	mut sv := [2]i32{}
-	if C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) != 0 {
+	if et_pair(mut sv) != 0 {
 		return .close
 	}
 	stdatomic.store_i64(&c.peer, i64(sv[1]))
@@ -1068,7 +1137,7 @@ fn et_pool_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 
 // et_fd_inode is the inode of what fd refers to now (0 if it is closed).
 fn et_fd_inode(fd int) u64 {
-	st := os.stat('/proc/self/fd/${fd}') or { return 0 }
+	st := os.stat('${et_fd_dir}/${fd}') or { return 0 }
 	return st.inode
 }
 
@@ -1561,6 +1630,10 @@ fn check_streamed_upload_under_timeouts(backend server.IOBackend) ! {
 // EPOLLIN; under EPOLLET the EPOLLIN half must be served in that same event,
 // or the request is never reported again and the client waits forever.
 fn check_connect_storm_served(backend server.IOBackend, limits server.Limits) ! {
+	if !et_many_fds() {
+		eprintln('[test] RLIMIT_NOFILE hard limit <= 2048: skipping the connect storm')
+		return
+	}
 	out := vtest.drive(server.ServerConfig{
 		io_multiplexing: backend
 		handler:         et_handler
@@ -1590,6 +1663,10 @@ fn check_connect_storm_served(backend server.IOBackend, limits server.Limits) ! 
 // too, including when a tick's flush is the first to see the peer gone (the
 // re-armed watch is torn down there).
 fn check_vanished_streams_released(backend server.IOBackend) ! {
+	if !et_many_fds() {
+		eprintln('[test] RLIMIT_NOFILE hard limit <= 2048: skipping the vanished streams')
+		return
+	}
 	before := et_open_fds()
 	out := vtest.drive(server.ServerConfig{
 		io_multiplexing: backend
@@ -1629,7 +1706,7 @@ fn check_vanished_streams_released(backend server.IOBackend) ! {
 }
 
 fn et_open_fds() int {
-	fds := os.ls('/proc/self/fd') or { return 0 }
+	fds := os.ls(et_fd_dir) or { return 0 }
 	return fds.len
 }
 
@@ -1991,7 +2068,7 @@ fn et_births(limits server.Limits) string {
 
 fn et_uds_server(path string, limits server.Limits) server.ServerConfig {
 	return server.ServerConfig{
-		io_multiplexing:  .epoll
+		io_multiplexing:  et_reactor()
 		handler:          et_handler
 		workers:          1
 		unix_socket_path: path
@@ -2044,7 +2121,7 @@ fn check_pipelined_head_flush_failure(limits server.Limits) ! {
 	mut c := unsafe { et_ch }
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 	}
@@ -2085,7 +2162,7 @@ fn check_pipelined_head_flush_failure(limits server.Limits) ! {
 // response back into it.
 fn check_stepped_away_watch(limits server.Limits) ! {
 	mut h := vtest.start(server.ServerConfig{
-		io_multiplexing: .epoll
+		io_multiplexing: et_reactor()
 		handler:         et_handler
 		workers:         1
 		limits:          limits
@@ -2119,7 +2196,7 @@ fn check_stale_event_after_close(limits server.Limits, orch []u8) ! {
 	mut c := unsafe { et_ch }
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.peer)
 	}
 	label := '${et_births(limits)} ${orch.bytestr().all_before(' HTTP')}'
@@ -2143,7 +2220,7 @@ fn check_stale_event_not_routed_to_new_watch(limits server.Limits) ! {
 	mut c := unsafe { et_ch }
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.peer)
 		et_ch_close(&c.b)
 	}
@@ -2158,15 +2235,22 @@ fn check_stale_event_not_routed_to_new_watch(limits server.Limits) ! {
 	assert resp == et_ok, '${label}: /h6new answered ${resp.bytestr()}'
 }
 
-// et_await_parks makes barrier round trips (up to 8) until `want` requests
-// have parked (et_ch.tparked), and returns the frames the barrier has seen
-// (it had seen `n`). A request on a connection opened just before is not
-// always served before a barrier request sent after it on an open
-// connection: with births on, the worker sees the new connection only once
-// the accept thread has queued it, and the open one's request can come first.
+// et_await_parks makes barrier round trips until `want` requests have parked
+// (et_ch.tparked), for at most et_park_wait, and returns the frames the
+// barrier has seen (it had seen `n`). A request on a connection opened just
+// before is not always served before a barrier request sent after it on an
+// open connection: the worker sees the new connection only once the accept
+// thread has handed it over, and the open one's request can come first.
+// How many round trips that takes depends on when the accept thread next
+// runs, so the bound is a time, not a count: under load 8 round trips went
+// by before it did. The first few are back to back; then one per millisecond.
 fn et_await_parks(mut h vtest.Harness, barrier vtest.Group, n int, want i64) !int {
 	mut seen := n
-	for i := 0; i < 8 && stdatomic.load_i64(unsafe { &et_ch.tparked }) < want; i++ {
+	waited := time.new_stopwatch()
+	for stdatomic.load_i64(unsafe { &et_ch.tparked }) < want && waited.elapsed() < et_park_wait {
+		if seen - n >= 8 {
+			time.sleep(time.millisecond)
+		}
 		seen++
 		h.send(barrier, et_req, vtest.frames(seen))!
 	}
@@ -2196,7 +2280,7 @@ fn check_tombstone_steps_to_new_fd(backend server.IOBackend, limits server.Limit
 		io_multiplexing: backend
 	})!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)
@@ -2246,7 +2330,7 @@ fn check_tombstone_steps_to_new_fd(backend server.IOBackend, limits server.Limit
 	assert !r.unmet && r.frames.len == 1 && r.frames[0] == et_ok, "${label}: the live client was not answered (A's tombstone took its reply): ${r.raw.bytestr()}"
 	// The barrier, the orchestrator and the live client stay open; A is gone.
 	// (io_uring counts active connections only under max_connections.)
-	if backend == .epoll {
+	if et_is_reactor(backend) {
 		assert out.active_after == 3, '${label}: active_conns drifted to ${out.active_after}'
 	}
 }
@@ -2264,7 +2348,7 @@ fn check_pipelined_head_steps_to_new_fd(limits server.Limits) ! {
 	stdatomic.store_i64(&c.step, 1)
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)
@@ -2317,7 +2401,7 @@ fn check_tombstone_multi_step_same_fd(limits server.Limits) ! {
 	mut c := unsafe { et_ch }
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 	}
@@ -2364,7 +2448,7 @@ fn et_open_timerfds() int {
 // opened after, it could take A's number.
 fn et_strand_a(backend server.IOBackend, path string, mut h vtest.Harness, label string) !(vtest.Group, int) {
 	mut c := unsafe { et_ch }
-	if backend == .epoll {
+	if et_is_reactor(backend) {
 		stdatomic.store_i64(&c.a, i64(et_dial(path, et_tpark_req)!))
 		barrier := h.fire([et_one(et_req)])!
 		assert stdatomic.load_i64(&c.tparked) == 1, '${label}: precondition: A did not park'
@@ -2409,7 +2493,7 @@ fn check_tombstone_timer_step_no_leak(backend server.IOBackend, limits server.Li
 	stdatomic.store_i64(&c.step, 2)
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 	}
@@ -2436,7 +2520,7 @@ fn check_tombstone_repeat_step_one_slot(backend server.IOBackend, limits server.
 	stdatomic.store_i64(&c.step, 3)
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)
@@ -2494,7 +2578,7 @@ fn check_tombstone_refused_step_pops(backend server.IOBackend, limits server.Lim
 	stdatomic.store_i64(&c.bad, i64(null.fd))
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		null.close()
@@ -2548,7 +2632,7 @@ fn check_tombstone_steps_to_pooled_fd_on_its_number(backend server.IOBackend, li
 	stdatomic.store_i64(&c.step, 6)
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)
@@ -2557,7 +2641,7 @@ fn check_tombstone_steps_to_pooled_fd_on_its_number(backend server.IOBackend, li
 	label := '${backend} ${et_births(limits)}'
 	mut barrier := vtest.Group([]int{})
 	mut n := 0
-	if backend == .epoll {
+	if et_is_reactor(backend) {
 		stdatomic.store_i64(&c.a, i64(et_dial(path, et_tpark_req)!))
 		b := h.fire([et_one(et_req)])!
 		barrier = b.group
@@ -2625,8 +2709,11 @@ fn et_kcmp_available() bool {
 		return false
 	}
 	d := C.fcntl(int(sv[0]), C.F_DUPFD_CLOEXEC, 0)
-	pid := C.getpid()
-	same := unsafe { C.syscall(C.SYS_kcmp, pid, pid, 0, int(sv[0]), d) } // 0 = KCMP_FILE
+	mut same := -1
+	$if linux {
+		pid := C.getpid()
+		same = unsafe { C.syscall(C.SYS_kcmp, pid, pid, 0, int(sv[0]), d) } // 0 = KCMP_FILE
+	}
 	C.close(d)
 	C.close(int(sv[0]))
 	C.close(int(sv[1]))
@@ -2649,7 +2736,7 @@ fn check_tombstone_hold_released_once(backend server.IOBackend, limits server.Li
 	stdatomic.store_i64(&c.step, 7)
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		h.stop()
+		et_stop(mut h)
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)
@@ -2670,7 +2757,7 @@ fn check_tombstone_hold_released_once(backend server.IOBackend, limits server.Li
 // window is a /delay request (900 ms), with the worker blocked in epoll_wait.
 fn check_pooled_fd_eof_births_off(uds string) ! {
 	mut h := vtest.start(server.ServerConfig{
-		io_multiplexing:  .epoll
+		io_multiplexing:  et_reactor()
 		handler:          et_handler
 		workers:          1
 		unix_socket_path: uds
@@ -3135,5 +3222,242 @@ fn test_poll_stalled_expect_upload_408() ! {
 		$if vanilla_poll ? {
 			check_poll_stalled_expect_upload_408(.poll)!
 		}
+	}
+}
+
+// --- kqueue (macOS) -----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on every OS. Not here:
+//   - takeover_not_idle_reaped, takeover_quiet_after_partial_frame: no
+//     connection takeover on kqueue;
+//   - pipelined_head_flush_failure, pipelined_head_steps_to_new_fd: several
+//     requests parked on one fd, where kqueue parks one;
+//   - tombstone_timer_step_no_leak, tombstone_hold_released_once: they are
+//     about the dead client's number, which a tombstone's run is given on
+//     epoll (event_loop.client_fd) and not on kqueue (-1 there), and they
+//     count timerfds in /proc and compare files with kcmp(2);
+//   - tombstone_refused_step_pops, step 4: /dev/null is an fd epoll refuses
+//     (EPERM); kqueue watches it.
+
+fn test_kqueue_reaped_under_gc_signals() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_reaped_under_gc_signals(kq)!
+	}
+}
+
+fn test_kqueue_pipelined_expect_gets_its_100() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_pipelined_expect_gets_its_100(kq)!
+	}
+}
+
+fn test_kqueue_streamed_expect_uploads_get_their_100() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_streamed_expect_uploads_get_their_100(kq)!
+	}
+}
+
+fn test_kqueue_unwatched_suspend_closed() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_unwatched_suspend_closed(kq)!
+	}
+}
+
+fn test_kqueue_expect_100_under_timeouts() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_expect_100_under_timeouts(kq)!
+	}
+}
+
+fn test_kqueue_streamed_upload_under_timeouts() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_streamed_upload_under_timeouts(kq)!
+	}
+}
+
+fn test_kqueue_connect_storm_served() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_connect_storm_served(kq, server.Limits{
+			read_timeout_ms: 2000
+		})!
+		check_connect_storm_served(kq, server.Limits{
+			idle_timeout_ms: 2000
+		})!
+	}
+}
+
+fn test_kqueue_pipelined_partial_fresh_deadline() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_pipelined_partial_fresh_deadline(kq, 'GET / HTTP/1.1\r\nHost: x\r\n'.bytes(),
+			'\r\nGET / HTTP/1.1\r\nHo'.bytes(), 'st: x\r\n\r\n'.bytes())!
+		head := 'POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: ${et_upload_body_len}\r\n\r\n'.bytes()
+		chunk := []u8{len: et_upload_chunk_len, init: u8(0x61)}
+		rest := []u8{len: et_upload_body_len - et_upload_chunk_len, init: u8(0x61)}
+		check_pipelined_partial_fresh_deadline(kq, et_concat(head, chunk), et_concat(rest,
+			'GET / HTTP/1.1\r\nHo'.bytes()), 'st: x\r\n\r\n'.bytes())!
+	}
+}
+
+fn test_kqueue_no_408_inside_pending_response() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_no_408_inside_pending_response(kq)!
+	}
+}
+
+fn test_kqueue_stalled_upload_408() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_stalled_upload_408(kq)!
+	}
+}
+
+fn test_kqueue_stalled_upload_408_after_expect() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_stalled_upload_408_after_expect(kq)!
+	}
+}
+
+fn test_kqueue_self_watch_keepalive() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_self_watch_keepalive(kq)!
+	}
+}
+
+fn test_kqueue_parked_request_not_reaped() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_parked_request_not_reaped(kq, server.Limits{
+			read_timeout_ms: 300
+		})!
+		check_parked_request_not_reaped(kq, server.Limits{
+			idle_timeout_ms: 300
+		})!
+	}
+}
+
+fn test_kqueue_streaming_watch_not_idle_reaped() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_streaming_watch_not_idle_reaped(kq, server.Limits{
+			read_timeout_ms: 300
+		})!
+	}
+}
+
+fn test_kqueue_lost_resume_closed() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_lost_resume_closed(kq)!
+	}
+}
+
+fn test_kqueue_vanished_streams_released() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_vanished_streams_released(kq)!
+	}
+}
+
+fn test_kqueue_stepped_away_watch_not_adopted() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_stepped_away_watch_not_adopted(kq, '')!
+		check_stepped_away_watch_not_adopted(kq, et_uds('sock'))!
+	}
+}
+
+fn test_kqueue_pooled_fd_eof_no_spin() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_pooled_fd_eof_no_spin(kq, '')!
+		check_pooled_fd_eof_no_spin(kq, et_uds('pool'))!
+	}
+}
+
+fn test_kqueue_pooled_fd_eof_births_off() ! {
+	$if macos {
+		check_pooled_fd_eof_births_off('')!
+		check_pooled_fd_eof_births_off(et_uds('pool_off'))!
+	}
+}
+
+fn test_kqueue_stepped_away_watch() ! {
+	$if macos {
+		check_stepped_away_watch(server.Limits{})!
+		check_stepped_away_watch(et_births_on)!
+	}
+}
+
+fn test_kqueue_408_to_vanished_peer_no_sigpipe() ! {
+	$if macos {
+		check_408_to_vanished_peer_no_sigpipe()!
+	}
+}
+
+fn test_kqueue_stale_event_after_close() ! {
+	$if macos {
+		for limits in [server.Limits{}, et_births_on] {
+			check_stale_event_after_close(limits, et_hupfirst_req)!
+			check_stale_event_after_close(limits, et_readyfirst_req)!
+		}
+	}
+}
+
+fn test_kqueue_stale_event_not_routed_to_new_watch() ! {
+	$if macos {
+		check_stale_event_not_routed_to_new_watch(server.Limits{})!
+		check_stale_event_not_routed_to_new_watch(et_births_on)!
+	}
+}
+
+fn test_kqueue_tombstone_steps_to_new_fd() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		for limits in [server.Limits{}, et_births_on] {
+			et_pinned_tombstone_step(kq, limits)!
+			check_tombstone_steps_to_new_fd(kq, limits, 0)!
+		}
+	}
+}
+
+fn test_kqueue_tombstone_multi_step_same_fd() ! {
+	$if macos {
+		check_tombstone_multi_step_same_fd(server.Limits{})!
+		check_tombstone_multi_step_same_fd(et_births_on)!
+	}
+}
+
+fn test_kqueue_tombstone_repeat_step_one_slot() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_tombstone_repeat_step_one_slot(kq, server.Limits{})!
+		check_tombstone_repeat_step_one_slot(kq, et_births_on)!
+	}
+}
+
+fn test_kqueue_tombstone_refused_step_pops() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_tombstone_refused_step_pops(kq, server.Limits{}, 5)!
+		check_tombstone_refused_step_pops(kq, et_births_on, 5)!
+	}
+}
+
+fn test_kqueue_tombstone_steps_to_pooled_fd_on_its_number() ! {
+	$if macos {
+		kq := unsafe { server.IOBackend(0) }
+		check_tombstone_steps_to_pooled_fd_on_its_number(kq, server.Limits{})!
+		check_tombstone_steps_to_pooled_fd_on_its_number(kq, et_births_on)!
 	}
 }

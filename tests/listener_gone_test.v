@@ -1,4 +1,4 @@
-// vtest build: linux
+// vtest build: !windows
 // Once its listener is gone, an acceptor must stop, not retry (#163).
 // Server.shutdown() shuts the listener down, then closes it, from another
 // thread. The epoll acceptor retried every accept() error at once except
@@ -21,9 +21,23 @@
 // can poll readable for good, and its accept() fails the same way. io_uring
 // stopped re-arming its accept only once Server.shutdown() had set the
 // draining flag: a listener shut down without it spun the worker.
+//
+// kqueue (macOS) has neither state. shutdown(2) on a listening socket fails
+// there with ENOTCONN and the socket goes on accepting, so Server.shutdown()
+// stops a kqueue server with the close alone. And a kqueue watches the number:
+// closing it (dup2 onto it closes it too) drops the filter even while the
+// socket lives on under another number, so no client wakes the acceptor
+// afterwards. What is left of #163 there is the acceptor that is already
+// inside its accept() burst when the close lands, and one check builds that:
+//   - Server.shutdown() while a burst of connections is being accepted.
+// (An epoll acceptor is woken by the socket, so the checks that lose the
+// number already put it there every time.) Those run on kqueue as well, where
+// they hold for the reason above.
 import os
 import server
 import core
+import socket
+import sync.stdatomic
 import testkit
 import time
 import transport
@@ -43,6 +57,7 @@ fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.connect(fd int, addr voidptr, len u32) int
 
 const lg_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'
+const lg_burst = 64 // connections queued at once; under the listen backlog
 const lg_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'
 
 fn lg_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
@@ -150,39 +165,107 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	assert cpu < 60_000, '${backend}, ${lost}: spun once the listener number was lost: ${cpu} us of CPU in 300 ms'
 }
 
+// check_listener_closed_mid_burst has Server.shutdown() close the listener
+// under an acceptor that is busy accepting: its next accept() then fails with
+// EBADF. Each round queues `lg_burst` connections at once and closes the
+// listener as soon as the first of them is counted, with the rest still in
+// the backlog. Whether the close lands before the acceptor is through is up
+// to the scheduler (about every other round, measured on the kqueue worker),
+// hence the rounds. Each one is measured on its own: an acceptor that retries
+// spins only until the next server's listener takes the number.
+fn check_listener_closed_mid_burst(backend server.IOBackend) ! {
+	for round in 0 .. 8 {
+		mut h := lg_start(backend, '')!
+		lg_serves(h, '')!
+		addr := transport.ip_addr('127.0.0.1', h.port()) or { return error('no address') }
+		mut fds := []int{cap: lg_burst}
+		for _ in 0 .. lg_burst {
+			fd := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
+			assert fd >= 0
+			socket.set_blocking(fd, false) // connect() only queues the connection
+			fds << fd
+		}
+		srv := h.server_ref()
+		// lg_serves' connection is closed: wait for the worker to count it out.
+		mut sw := time.new_stopwatch()
+		for stdatomic.load_i64(&srv.active_conns.n) != 0 && sw.elapsed().milliseconds() < 2000 {
+			time.sleep(time.millisecond)
+		}
+		for fd in fds {
+			C.connect(fd, voidptr(&addr.data[0]), addr.len)
+		}
+		sw = time.new_stopwatch()
+		for stdatomic.load_i64(&srv.active_conns.n) == 0 && sw.elapsed().milliseconds() < 2000 {
+		}
+		h.stop() // Server.shutdown(): the close, from this thread
+		for fd in fds {
+			C.close(fd)
+		}
+		time.sleep(50 * time.millisecond) // the workers drop what was accepted
+		cpu := cpu_us_while_idle(150)
+		assert cpu < 60_000, '${backend}, round ${round}: spun once the listener was closed under a burst: ${cpu} us of CPU in 150 ms'
+	}
+}
+
 fn test_epoll_acceptor_stops_on_shut_down_listener() ! {
-	check_listener_shut_down(.epoll, false)!
-	check_listener_shut_down(.epoll, true)!
+	$if linux {
+		check_listener_shut_down(.epoll, false)!
+		check_listener_shut_down(.epoll, true)!
+	}
 }
 
 fn test_epoll_acceptor_stops_when_listener_number_is_lost() ! {
-	check_listener_number_lost(.epoll, .closed)!
-	check_listener_number_lost(.epoll, .file)!
-	check_listener_number_lost(.epoll, .socket)!
+	$if linux {
+		check_listener_number_lost(.epoll, .closed)!
+		check_listener_number_lost(.epoll, .file)!
+		check_listener_number_lost(.epoll, .socket)!
+	}
+}
+
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on every OS.
+fn test_kqueue_acceptor_stops_when_listener_number_is_lost() ! {
+	$if macos {
+		check_listener_number_lost(unsafe { server.IOBackend(0) }, .closed)!
+		check_listener_number_lost(unsafe { server.IOBackend(0) }, .file)!
+		check_listener_number_lost(unsafe { server.IOBackend(0) }, .socket)!
+	}
+}
+
+fn test_kqueue_acceptor_stops_when_listener_closes_mid_burst() ! {
+	$if macos {
+		check_listener_closed_mid_burst(unsafe { server.IOBackend(0) })!
+	}
 }
 
 // TCP only, one server (an io_uring server's rings outlive it, #153): the
 // AF_UNIX shutdown(2) completes no accept on io_uring (see Server.shutdown),
 // and an armed accept holds the listening socket itself, not its number.
 fn test_iouring_acceptor_stops_on_shut_down_listener() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+			return
+		}
+		check_listener_shut_down(.io_uring, false)!
 	}
-	check_listener_shut_down(.io_uring, false)!
 }
 
 fn test_poll_acceptor_stops_on_shut_down_listener() ! {
-	$if vanilla_poll ? {
-		check_listener_shut_down(.poll, false)!
-		check_listener_shut_down(.poll, true)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_listener_shut_down(.poll, false)!
+			check_listener_shut_down(.poll, true)!
+		}
 	}
 }
 
 fn test_poll_acceptor_stops_when_listener_number_is_lost() ! {
-	$if vanilla_poll ? {
-		check_listener_number_lost(.poll, .closed)!
-		check_listener_number_lost(.poll, .file)!
-		check_listener_number_lost(.poll, .socket)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_listener_number_lost(.poll, .closed)!
+			check_listener_number_lost(.poll, .file)!
+			check_listener_number_lost(.poll, .socket)!
+		}
 	}
 }
