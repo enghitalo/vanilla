@@ -30,6 +30,10 @@ mut:
 	rearm  int = -1 // a run with this payload watches its fd again and suspends
 	reason []core.WakeReason
 	held   bool // qt_hold_clients ran
+	// qt_no_fd: what its run watches besides the fd that is none, and returns.
+	bad_only bool
+	again    bool
+	step     core.Step = .suspend
 }
 
 const qt_runs = &QtRuns{}
@@ -39,6 +43,9 @@ fn qt_reset() {
 	r.order.clear()
 	r.reason.clear()
 	r.rearm = -1
+	r.bad_only = false
+	r.again = false
+	r.step = .suspend
 }
 
 fn qt_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
@@ -329,54 +336,162 @@ fn test_timed_out_waiter_is_not_the_heads_run() {
 	assert w.run_src == -1
 }
 
-// qt_rewatch_then_bad watches its fd again (its reply came in part), then a
-// second fd that is none (a timer that failed to open), and suspends.
-fn qt_rewatch_then_bad(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
-	event_loop.watch_fd_persistent(ready_fd, .readable, qt_cont, watch_payload)
+// qt_no_fd is a continuation one of whose watches is on a fd that is none (a
+// timer or a pipe that failed to open): it watches its own fd again (unless
+// QtRuns.bad_only), then that one, then (QtRuns.again) its own fd once more,
+// and returns QtRuns.step.
+fn qt_no_fd(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut r := unsafe { qt_runs }
+	r.order << int(u64(watch_payload))
+	if !r.bad_only {
+		event_loop.watch_fd_persistent(ready_fd, .readable, qt_no_fd, watch_payload)
+	}
 	event_loop.watch_fd(-1, .readable, qt_other, unsafe { nil })
-	return .suspend
+	if r.again {
+		event_loop.watch_fd_persistent(ready_fd, .readable, qt_no_fd, watch_payload)
+	}
+	return r.step
 }
 
-// A second watch from one call ends the first, also when it is refused for
-// being no fd at all. The head of a pooled fd that watched it again and then
-// had such a watch refused is not waited for any more, but the rest of its
-// reply is still due there: its watch stays in its place as a tombstone, as
-// after a second watch on a fd kqueue rejects. Given to the next waiter, the
-// place would hand it that reply.
-fn test_refused_watch_after_a_rearm_leaves_a_tombstone() {
+// qt_serve_no_fd parks two connections of w on a pooled fd, x at its head
+// (payload 1, qt_no_fd) and y behind it (payload 2, qt_cont, which watches
+// the fd again when it runs), and serves the fd's one event.
+fn qt_serve_no_fd(mut w KqWorker) (int, int, int) {
+	r, wr := qt_pipe()
+	x := qt_conn(mut w, r)
+	mut lx := qt_loop(w, x)
+	lx.watch_fd_persistent(r, .readable, qt_no_fd, voidptr(u64(1)))
+	y := qt_conn(mut w, r)
+	mut ly := qt_loop(w, y)
+	ly.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(2)))
+	mut runs := unsafe { qt_runs }
+	runs.rearm = 2
+	b := u8(`x`)
+	assert C.write(wr, &b, 1) == 1
+	mut events := [8]C.kevent{}
+	assert qt_wait(mut w, mut events) == 1
+	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
+	return r, x, y
+}
+
+// A watch on a fd that is none is no watch: it arms nothing and ends nothing,
+// and the call keeps the watch it made before it. The head of a pooled fd
+// that watched it again, then tried a timer that failed to open, and
+// suspends, is parked on the pooled fd as if the second call had not been
+// made: its reply is still due there.
+fn test_no_fd_after_a_rearm_keeps_the_head_parked() {
+	qt_reset()
+	mut w := qt_worker()
+	r, x, y := qt_serve_no_fd(mut w)
+	assert w.watches[r].client_fd == x, 'the head lost its place: ${w.watches[r].client_fd}'
+	assert w.watches[r].udata == voidptr(u64(1)) && w.watches[r].armed
+	assert qt_queue(w, r) == [y]
+	assert w.conns[x].awaiting_fd == r
+	assert qt_runs.order == [1] // nobody else ran on its event
+}
+
+// The same call from a head that is done: it watched its fd again, yet
+// returns .done, so it read its own reply and the next one is the next
+// waiter's. It gives its place up; no tombstone stays to take that reply.
+fn test_no_fd_after_a_rearm_then_done_gives_the_place_up() {
+	qt_reset()
+	mut runs := unsafe { qt_runs }
+	runs.step = .done
+	mut w := qt_worker()
+	r, _, y := qt_serve_no_fd(mut w)
+	assert w.watches[r].client_fd == y, 'the head that is done kept its place: ${w.watches[r].client_fd}'
+	assert w.watches[r].udata == voidptr(u64(2))
+	assert qt_queue(w, r) == []
+	assert qt_runs.order == [1]
+}
+
+// Its fd, a fd that is none, its fd again (the timer failed: keep waiting
+// where it was): a plain re-arm. The head does not queue behind a tombstone
+// of its own, which would take its reply first.
+fn test_rearm_no_fd_rearm_is_a_plain_rearm() {
+	qt_reset()
+	mut runs := unsafe { qt_runs }
+	runs.again = true
+	mut w := qt_worker()
+	r, x, y := qt_serve_no_fd(mut w)
+	assert w.watches[r].client_fd == x, 'not a re-arm: the head is ${w.watches[r].client_fd}'
+	assert w.watches[r].armed
+	assert qt_queue(w, r) == [y], 'not a re-arm: the queue is ${qt_queue(w, r)}'
+	assert w.conns[x].awaiting_fd == r
+	assert qt_runs.order == [1]
+}
+
+// A fd that is none as the call's only watch is a step that was refused: the
+// head read its reply and tried to step away. It ends (a request that
+// suspends with nothing to resume it), and the next waiter takes its place
+// and runs.
+fn test_no_fd_alone_is_a_refused_step() {
+	qt_reset()
+	mut runs := unsafe { qt_runs }
+	runs.bad_only = true
+	mut w := qt_worker()
+	r, x, y := qt_serve_no_fd(mut w)
+	assert w.watches[r].client_fd == y, 'the head whose step was refused kept its place'
+	assert w.watches[r].udata == voidptr(u64(2)) && w.watches[r].armed
+	assert qt_queue(w, r) == []
+	assert qt_runs.order == [1, 2]
+	assert w.queued_slot(r, x) == -1
+}
+
+// A handler's call: a fd of the request's own, then a fd that is none. The
+// first watch is the call's watch still, so the request parks on it (or, if
+// the handler does not suspend, it is ended as any watch its request does not
+// park on). It is not left armed in a slot nobody answers for.
+fn test_no_fd_after_a_handlers_watch_keeps_that_watch() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	mut l := qt_loop(w, 100)
+	l.watch_fd(r, .readable, qt_cont, unsafe { nil })
+	l.watch_fd(-1, .readable, qt_cont, unsafe { nil })
+	assert l.last_watched == r, 'the call lost its watch: last_watched ${l.last_watched}'
+	assert w.watches[r].client_fd == 100 && w.watches[r].armed
+	assert qt_open(r)
+}
+
+// A tombstone's run that watches its fd again, then a fd that is none, and
+// suspends: it stays the head there, its fd armed for the rest of its reply.
+fn test_no_fd_after_a_tombstones_rearm_keeps_its_place() {
 	qt_reset()
 	mut w := qt_worker()
 	r, wr := qt_pipe()
-	c := qt_conn(mut w, r)
-	mut l := qt_loop(w, c)
-	l.watch_fd_persistent(r, .readable, qt_rewatch_then_bad, voidptr(u64(1)))
+	mut a := qt_loop(w, 100)
+	a.watch_fd_persistent(r, .readable, qt_no_fd, voidptr(u64(1)))
 	mut b := qt_loop(w, 101)
 	b.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(2)))
+	w.drop_watch(r, 100) // its client left
+	assert w.watches[r].client_fd == kq_watch_orphaned
 	x := u8(`x`)
 	assert C.write(wr, &x, 1) == 1
 	mut events := [8]C.kevent{}
 	assert qt_wait(mut w, mut events) == 1
 	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
-	assert w.watches[r].client_fd == kq_watch_orphaned, 'the next waiter took the place of a head whose reply is still due'
+	assert w.watches[r].client_fd == kq_watch_orphaned, 'the tombstone gave its place away: ${w.watches[r].client_fd}'
 	assert w.watches[r].udata == voidptr(u64(1)) && w.watches[r].armed
 	assert qt_queue(w, r) == [101]
-	assert qt_runs.order.len == 0 // nobody ran on the head's event
+	assert qt_runs.order == [1]
 }
 
-// The same for a request-owned fd nobody else waits on: the watch a refused
-// one follows is ended, and its fd closed, as the fd of any watch its request
-// does not park on. Left as it was, the fd stayed open and armed, in a slot
-// naming a connection that is about to close.
-fn test_refused_second_watch_ends_the_first() {
+// A clientless watch's run that watches its fd again, then a fd that is none,
+// and suspends: it keeps its watch.
+fn test_no_fd_after_a_clientless_rearm_keeps_the_watch() {
+	qt_reset()
 	mut w := qt_worker()
-	r, _ := qt_pipe()
-	mut l := qt_loop(w, 100)
-	l.watch_fd(r, .readable, qt_cont, unsafe { nil })
-	assert w.watches[r].client_fd == 100
-	l.watch_fd(-1, .readable, qt_cont, unsafe { nil })
-	assert l.last_watched == -1
-	assert w.watches[r].client_fd == kq_watch_free, 'the first watch outlived the refused one'
-	assert !qt_open(r)
+	r, wr := qt_pipe()
+	mut bg := qt_loop(w, -1)
+	bg.watch_fd(r, .readable, qt_no_fd, voidptr(u64(1)))
+	x := u8(`x`)
+	assert C.write(wr, &x, 1) == 1
+	mut events := [8]C.kevent{}
+	assert qt_wait(mut w, mut events) == 1
+	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
+	assert w.watches[r].client_fd == kq_watch_background, 'the clientless watch is gone: ${w.watches[r].client_fd}'
+	assert w.watches[r].armed && qt_open(r)
+	assert qt_runs.order == [1]
 }
 
 // qt_closed_rewatch closes its fd and watches the number again, which kqueue
