@@ -65,9 +65,11 @@ const tp_snd_req = 'GET /snd HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const tp_nap_req = 'GET /nap HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const tp_nap = time.Duration(300 * time.millisecond)
 // check_tls_short_record_parked_then_more: bursts of small requests, each
-// answered in one TLS record of a few KiB (well under the 16 KiB a record
-// holds), and enough of them to fill the pinned socket buffers several times.
-const tp_short_bursts = 60
+// answered in one TLS record of a few KiB (several read together still fit
+// the 16 KiB a record holds), and as many bytes of answers as /big has, far
+// more than the socket buffers hold: macOS's loopback took about 580 KiB of
+// them before the first record stayed parked, with both buffers pinned.
+const tp_short_bursts = 600
 const tp_short_burst_reqs = 50
 // Hang backstop for the openssl client only (see the header).
 const tp_backstop = time.Duration(5 * time.second)
@@ -400,7 +402,7 @@ fn check_tls_short_record_parked_then_more(backend server.IOBackend) ! {
 			want << tp_resp(n)
 		}
 		c.write(burst)!
-		time.sleep(2 * time.millisecond) // one burst read at a time: short records
+		time.sleep(time.millisecond) // a burst or two per read: short records
 	}
 	time.sleep(tp_park_wait) // not reading: a record is parked, the rest behind it
 	sw := time.new_stopwatch()
