@@ -16,8 +16,8 @@ module core
 // encrypted a chunk at a time.
 //
 // A worker closes the hand-off with set_queue_file_allowed() around a call
-// whose region it would never take: a watch continuation and, on epoll, a
-// wake fn or a ConnHandler.
+// whose region it would never take: a watch continuation, a wake fn or a
+// ConnHandler.
 
 #include "@VMODROOT/core/sendfile_slot.h"
 #include "@VMODROOT/core/libc_shim.h"
@@ -46,10 +46,9 @@ pub fn enable_sendfile() {
 
 // set_queue_file_allowed gates queue_file for the call about to run, on a
 // worker that called enable_sendfile: false around a call whose queued region
-// the worker never takes (the epoll worker's watch continuations, wake fns
-// and ConnHandlers; the kqueue worker's watch continuations), then true
-// again. A no-op on a worker that never enabled
-// sendfile, and under tcc.
+// the worker never takes (watch continuations, wake fns and ConnHandlers,
+// on the epoll worker and on the kqueue one), then true again. A no-op on a
+// worker that never enabled sendfile, and under tcc.
 @[inline]
 pub fn set_queue_file_allowed(allowed bool) {
 	C.vanilla_sf_set_allowed(allowed)

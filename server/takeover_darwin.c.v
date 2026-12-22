@@ -31,7 +31,11 @@
 //     request that arrived with its FIN, the answers to the frames before it;
 //   • a ConnHandler cannot hand anything off: core.queue_file is refused
 //     while it runs, and a takeover it queues is dropped after the call
-//     (both slots are the thread's, and nothing takes them for it).
+//     (both slots are the thread's, and nothing takes them for it);
+//   • it never has a file region pending (sendfile_darwin.c.v): one that the
+//     upgrade response itself handed off is read into the write buffer when
+//     the connection is taken over (kq_takeover_file), so what the
+//     ConnHandler and the wake fns append always follows it.
 
 module server
 
@@ -59,6 +63,19 @@ fn (mut w KqWorker) take_takeover(mut cs KqConn, step core.Step) {
 			cs.takeover_state = qt.state
 		}
 	}
+}
+
+// kq_takeover_file is for the request that handed the connection over and a
+// file region off (core.queue_file) at once: the region is read into the
+// write buffer (kq_materialise_file), behind the switching response. From
+// here on a ConnHandler and wake fns append to that buffer, and none of
+// their bytes may go out ahead of the file's or in the middle of them; they
+// cannot queue a region themselves (the gate is closed around their calls),
+// so a taken-over connection never has one pending. False on a short read:
+// the caller sends what is there and closes.
+@[inline]
+fn kq_takeover_file(mut cs KqConn) bool {
+	return cs.takeover == unsafe { nil } || cs.file_remaining <= 0 || kq_materialise_file(mut cs)
 }
 
 // takeover_eof ends a taken-over connection whose peer sent its EOF: the

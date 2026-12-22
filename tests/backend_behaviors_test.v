@@ -2096,7 +2096,8 @@ fn test_kqueue_expect_100_continue() ! {
 }
 
 // The kqueue worker consumes core.queue_file too (sendfile(2),
-// server/sendfile_darwin.c.v). Its takeover check comes with takeover.
+// server/sendfile_darwin.c.v). Its takeover check is
+// test_kqueue_queue_file_refused_in_conn_handler, with the epoll one above.
 fn test_kqueue_queue_file_cleared_after_close() ! {
 	$if macos {
 		check_queue_file_cleared_after_close(unsafe { server.IOBackend(0) })!

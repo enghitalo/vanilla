@@ -829,6 +829,10 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		// appended; a request that suspends has not answered yet.
 		kq_take_file(mut cs, step != .suspend)
 		w.take_takeover(mut cs, step)
+		if !kq_takeover_file(mut cs) {
+			alive = false // the upgrade's file came short: send what is there, close
+			break
+		}
 		if step == .suspend {
 			if armed >= 0 {
 				w.park(mut cs, armed) // the leftover stays buffered for the resume
