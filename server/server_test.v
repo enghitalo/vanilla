@@ -99,18 +99,17 @@ fn lowest_free_fd() !int {
 	return fd
 }
 
-// tls_config is served by the Linux epoll backend only. new_server must refuse
-// it everywhere else, before it binds anything: io_uring and kqueue used to
-// accept it and serve PLAINTEXT to a server configured for HTTPS (#156). An
-// empty Config stands in for a certificate (new_server never reads it), so
-// the test needs no `-d vanilla_tls`.
+// tls_config is served by the Linux epoll backend and the macOS kqueue one.
+// new_server must refuse it everywhere else, before it binds anything:
+// io_uring, and kqueue before it had TLS, used to accept it and serve
+// PLAINTEXT to a server configured for HTTPS (#156). An empty Config stands
+// in for a certificate (new_server never reads it), so the test needs no
+// `-d vanilla_tls`.
 fn test_new_server_refuses_tls_where_it_is_not_served() ! {
 	cfg := &tls.Config{}
 	mut refused := []IOBackend{}
 	$if linux {
 		refused << .io_uring
-	} $else $if darwin {
-		refused << .kqueue
 	} $else $if windows {
 		refused << .iocp
 	}
@@ -140,6 +139,18 @@ fn test_new_server_refuses_tls_where_it_is_not_served() ! {
 			tls_config: cfg
 		})!
 		assert srv.io_multiplexing == .epoll
+		for fd in srv.listener_fds {
+			socket.close_socket(fd)
+		}
+	} $else $if darwin {
+		// So does kqueue, the only backend there (server/tls_darwin.c.v).
+		srv := new_server(ServerConfig{
+			port:       0
+			workers:    1
+			handler:    dummy_handler
+			tls_config: cfg
+		})!
+		assert srv.io_multiplexing == .kqueue
 		for fd in srv.listener_fds {
 			socket.close_socket(fd)
 		}

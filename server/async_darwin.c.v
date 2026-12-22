@@ -27,7 +27,10 @@
 // copied out to the current batch: a connection closed during a batch leaves
 // a mark in its table slot until the batch ends (KqWorker.dead).
 //
-// Not here (see server/README.md): TLS, core.queue_file, connection takeover,
+// An HTTPS connection (ServerConfig.tls_config) runs on all of it: what TLS
+// adds is in tls_darwin.c.v, behind conn_recv / conn_send.
+//
+// Not here (see server/README.md): core.queue_file, connection takeover,
 // park deadlines, clientless watches, and more than one request parked on one
 // fd at a time.
 
@@ -38,6 +41,7 @@ import socket
 import core
 import time
 import sync.stdatomic
+import tls
 import http1_1.request_parser
 import http1_1.response
 
@@ -88,6 +92,12 @@ mut:
 	eof               bool // the peer's EOF was read, and the connection stays open for what is still owed
 	read_off          bool // EVFILT_READ is disabled: after the peer's EOF (it would report that EOF on every wait), or with a full buffer behind a parked request
 	write_armed       bool // a one-shot EVFILT_WRITE is registered for this connection
+	// TLS only (tls_darwin.c.v). tls: how the connection's bytes move
+	// (kq_tls_plain for plain HTTP). tls_pend: the length a write that stopped
+	// midway must be retried with (kq_tls_send). sess: the Mbed TLS session.
+	tls      u8
+	tls_pend int
+	sess     tls.Session
 }
 
 // KqWatch is the watch on one fd (KqWorker.watches[fd]): the request parked on
@@ -128,6 +138,7 @@ mut:
 	state      voidptr // make_state's value for this worker
 	inflight   &core.Counter = unsafe { nil }
 	active     &core.Counter = unsafe { nil }
+	tls_cfg    &tls.Config   = unsafe { nil } // the server's TLS config, nil for plain HTTP: an HTTPS connection starts with its handshake (conn_for)
 	// A tombstone's continuation is running (run_orphan): its output goes to
 	// scratch, and a request-owned fd it watches (orphan_fd) is closed after it.
 	orphan    bool
@@ -138,7 +149,7 @@ mut:
 // process_kqueue_worker is the worker loop (one per worker thread). Client
 // fds (registered by the accept loop) and watched fds share this kqueue.
 @[direct_array_access]
-fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, limits Limits, inflight &core.Counter, active_conns &core.Counter) {
+fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config) {
 	mut state := voidptr(unsafe { nil })
 	if make_state != unsafe { nil } {
 		state = make_state()
@@ -157,6 +168,7 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		state:    state
 		inflight: inflight
 		active:   active_conns
+		tls_cfg:  tls_cfg
 	}
 	idle_ms := limits.idle_ms()
 	if idle_ms > 0 {
@@ -216,6 +228,12 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 			} else if w.is_dead(cs) {
 				continue // closed earlier in this batch
 			}
+			// TLS (tls_darwin.c.v): the handshake comes first, and a session
+			// learns of every readable event.
+			if cs.tls != kq_tls_plain
+				&& !w.tls_on_event(fd, mut cs, events[i].filter == kqueue.evfilt_write) {
+				continue
+			}
 			if events[i].filter == kqueue.evfilt_write {
 				w.on_writable(fd, mut cs, failed)
 			} else if cs.awaiting_fd >= 0 {
@@ -267,9 +285,20 @@ fn (mut w KqWorker) conn_for(fd int) &KqConn {
 		w.free_conns.pop()
 	} else {
 		&KqConn{
-			read_buf:  []u8{len: 0, cap: kq_read_buf_cap}
-			write_buf: []u8{len: 0, cap: kq_write_buf_cap}
+			read_buf:  []u8{len: 0, cap: if w.tls_cfg == unsafe { nil } {
+				kq_read_buf_cap
+			} else {
+				kq_tls_read_buf_cap
+			}}
+			write_buf: []u8{len: 0, cap: if w.tls_cfg == unsafe { nil } {
+				kq_write_buf_cap
+			} else {
+				kq_tls_write_buf_cap
+			}}
 		}
+	}
+	if w.tls_cfg != unsafe { nil } {
+		cs.tls = kq_tls_handshake // HTTPS: the handshake comes first
 	}
 	w.conns[fd] = cs
 	if fd < w.watches.len {
@@ -310,6 +339,9 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 		w.parked--
 	}
 	stdatomic.add_i64(&w.active.n, -1)
+	if cs.tls != kq_tls_plain {
+		kq_tls_close(mut cs) // before the fd is closed: its close_notify
+	}
 	socket.close_socket(fd) // takes its filters out of the kqueue
 	// Reuse instead of free: every field a fresh KqConn would have is reset
 	// here, and the buffers keep their capacity for the next connection.
@@ -465,6 +497,11 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 	defer {
 		stdatomic.add_i64(&w.inflight.n, -1)
 	}
+	// A TLS session buffers (tls_darwin.c.v): a short read is not an empty
+	// socket, and the socket's EOF is not yet the stream's. Read until the
+	// session answers EAGAIN, and take the end of the stream from it.
+	plain := cs.tls == kq_tls_plain
+	fin := peer_eof && plain
 	for {
 		// Streamed large body: consume + discard (head already answered).
 		if cs.body_drain > 0 {
@@ -473,7 +510,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 			} else {
 				cs.read_buf.cap
 			}
-			dn := C.vanilla_recv(fd, cs.read_buf.data, u64(want), 0)
+			dn := conn_recv(mut cs, fd, cs.read_buf.data, want)
 			if dn < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
 				break
 			}
@@ -493,8 +530,8 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				}
 				continue
 			}
-			if dn < want {
-				if peer_eof {
+			if dn < want && plain {
+				if fin {
 					// The FIN is next: the body can never complete.
 					w.close_conn(fd, mut cs)
 					return
@@ -525,7 +562,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 			}
 		}
 		spare := cs.read_buf.cap - cs.read_buf.len
-		n := C.vanilla_recv(fd, unsafe { &u8(cs.read_buf.data) + cs.read_buf.len }, u64(spare), 0)
+		n := conn_recv(mut cs, fd, unsafe { &u8(cs.read_buf.data) + cs.read_buf.len }, spare)
 		if n < 0 {
 			if C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK {
 				break
@@ -549,7 +586,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				break // closing: nothing behind it is answered
 			}
 		}
-		if n == 0 || (n < spare && peer_eof) {
+		if n == 0 || (n < spare && fin) {
 			// Half-close (EOF). A request that just parked still gets its
 			// continuation's response, and a pending response is still owed, on
 			// the open write half (RFC 9112 §9.6): they go out, then the close,
@@ -567,7 +604,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 			w.close_conn(fd, mut cs)
 			return
 		}
-		if n < spare || cs.awaiting_fd >= 0 {
+		if (n < spare && plain) || cs.awaiting_fd >= 0 {
 			break
 		}
 	}
@@ -750,9 +787,7 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 @[direct_array_access]
 fn (mut w KqWorker) flush(fd int, mut cs KqConn) int {
 	for cs.write_off < cs.write_buf.len {
-		// No MSG_NOSIGNAL on macOS: the socket has SO_NOSIGPIPE (accept_client).
-		n := C.vanilla_send(fd, unsafe { &u8(cs.write_buf.data) + cs.write_off }, u64(cs.write_buf.len - cs.write_off),
-			0)
+		n := conn_send(mut cs, fd, unsafe { &u8(cs.write_buf.data) + cs.write_off }, cs.write_buf.len - cs.write_off)
 		if n > 0 {
 			cs.write_off += n
 			continue
@@ -880,7 +915,7 @@ fn (mut w KqWorker) on_readable_parked(fd int, mut cs KqConn, peer_eof bool) {
 			unsafe { cs.read_buf.grow_cap(cs.read_buf.cap) }
 		}
 		spare := cs.read_buf.cap - cs.read_buf.len
-		n := C.vanilla_recv(fd, unsafe { &u8(cs.read_buf.data) + cs.read_buf.len }, u64(spare), 0)
+		n := conn_recv(mut cs, fd, unsafe { &u8(cs.read_buf.data) + cs.read_buf.len }, spare)
 		if n < 0 {
 			if C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK {
 				return
@@ -891,8 +926,8 @@ fn (mut w KqWorker) on_readable_parked(fd int, mut cs KqConn, peer_eof bool) {
 		unsafe {
 			cs.read_buf.len += n
 		}
-		if n == spare {
-			continue
+		if n == spare || (n > 0 && cs.tls != kq_tls_plain) {
+			continue // a TLS session is read until it answers EAGAIN or 0
 		}
 		if n > 0 && !peer_eof {
 			return // the socket is empty
@@ -1144,6 +1179,12 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 			w.read_filter(fd, mut cs, true)
 		}
 	}
+	if cs.tls != kq_tls_plain && cs.awaiting_fd < 0 && !cs.close_after_flush {
+		// Reading resumes: what the session took in before the park raises no
+		// event (tls_darwin.c.v), so ask it now.
+		w.serve(fd, mut cs, false)
+		return
+	}
 	w.end_burst(fd, mut cs)
 }
 
@@ -1204,7 +1245,9 @@ fn (mut w KqWorker) sweep_timeouts() {
 			} else {
 				cs.write_off == cs.write_buf.len
 			}
-			if (cs.read_buf.len > 0 || cs.body_drain > 0) && at_boundary {
+			// Over TLS the close is silent too: the 408 would go out as
+			// plaintext, outside the session.
+			if (cs.read_buf.len > 0 || cs.body_drain > 0) && at_boundary && cs.tls == kq_tls_plain {
 				response.send_status_408_response(fd)
 			}
 			w.close_conn(fd, mut cs)

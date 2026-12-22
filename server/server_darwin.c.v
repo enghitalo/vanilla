@@ -6,6 +6,7 @@ import kqueue
 import socket
 import core
 import time
+import tls
 import sync.stdatomic
 
 #include <unistd.h>
@@ -133,12 +134,13 @@ fn stop_accepting(main_kq int) {
 
 // run_kqueue_backend is the macOS backend behind Server.run (call that
 // instead): the calling thread accepts and hands each connection round-robin
-// to one kqueue per worker thread (threads.len). It prints the listening line
+// to one kqueue per worker thread (threads.len); with tls_config, HTTPS. It
+// prints the listening line
 // and calls after_server_start, then blocks for good: after Server.shutdown
 // the acceptor parks. It returns only if waiting on the acceptor's kqueue
 // fails; exit(1), after perror, when a kqueue cannot be created or the
 // listener cannot be registered.
-pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, active_conns &core.Counter, mut threads []thread) {
+pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, active_conns &core.Counter, tls_config &tls.Config, mut threads []thread) {
 	// create_kqueue_fd and add_fd_to_kqueue report their own failure (perror).
 	main_kq := kqueue.create_kqueue_fd()
 	if main_kq < 0 {
@@ -172,10 +174,16 @@ pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () 
 		// (see async_darwin.c.v); a handler that never suspends just appends
 		// and returns .done.
 		threads[i] = spawn process_kqueue_worker(kq, handler, make_state, limits, inflight[i],
-			active_conns)
+			active_conns, tls_config)
 	}
 
-	println('listening on http://localhost:${port}/ (kqueue)')
+	if tls_config != unsafe { nil } && n_workers > 1 && !tls.parallel_crypto() {
+		// Correct either way (the shim serializes calls into Mbed TLS), but the
+		// workers take turns in the crypto library: say how to lift that.
+		eprintln('[tls] Mbed TLS was built without MBEDTLS_THREADING_C: the ${n_workers} TLS workers take turns in the crypto library (handshakes and record crypto). Build Mbed TLS with MBEDTLS_THREADING_C and MBEDTLS_THREADING_PTHREAD to run it in parallel.')
+	}
+	scheme := if tls_config != unsafe { nil } { 'https' } else { 'http' }
+	println('listening on ${scheme}://localhost:${port}/ (kqueue)')
 	// Server is accepting (listener + worker kqueues up); fire the one-shot
 	// lifecycle hook on this (main) thread right before we block in the accept loop.
 	if after_server_start != unsafe { nil } {
@@ -191,7 +199,7 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 	match srv.io_multiplexing {
 		.kqueue {
 			run_kqueue_backend(srv.socket_fd, srv.handler, srv.make_state, srv.after_server_start,
-				srv.port, srv.limits, srv.inflight, srv.active_conns, mut threads)
+				srv.port, srv.limits, srv.inflight, srv.active_conns, srv.tls_config, mut threads)
 		}
 	}
 }
