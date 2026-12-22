@@ -7,7 +7,8 @@
 // -> `bye` and .close, `park` waits on a pipe (.suspend), `nowatch` suspends
 // without a watch, `blob` answers 512 KiB and .close, `again` calls
 // core.queue_takeover from the ConnHandler and `retake` from the
-// continuation of its park, anything else is echoed. GET /later upgrades from a continuation (its handler parks first),
+// continuation of its park, `parkno`, `watchno` and `nofd` watch a fd that is
+// none (-1), anything else is echoed. GET /later upgrades from a continuation (its handler parks first),
 // POST /up tries to from the head of a streamed upload, and GET /hold
 // upgrades to a protocol whose one frame ends at a `!` (tk_hold). GET /upfile
 // upgrades with a body: a file region handed off with core.queue_file
@@ -247,6 +248,28 @@ fn tk_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 		mut s := unsafe { tk }
 		stdatomic.store_i64(&s.park_w, i64(fds[1]))
 		event_loop.watch_fd(int(fds[0]), .readable, tk_park_done, unsafe { nil })
+		return consumed, core.Step.suspend
+	} else if (line.len == 6 && tk_prefix(line, 'parkno'))
+		|| (line.len == 7 && tk_prefix(line, 'watchno')) {
+		// A watch, then one on a fd that is none (a pipe or a timer that
+		// failed to open). `parkno` suspends: the park is on the pipe.
+		// `watchno` is done: the pipe's watch ends with the call.
+		mut fds := [2]i32{}
+		if C.pipe(&fds[0]) != 0 {
+			return consumed, core.Step.close
+		}
+		mut s := unsafe { tk }
+		stdatomic.store_i64(&s.park_w, i64(fds[1]))
+		event_loop.watch_fd(int(fds[0]), .readable, tk_park_done, unsafe { nil })
+		event_loop.watch_fd(-1, .readable, tk_park_done, unsafe { nil })
+		if line.len == 6 {
+			return consumed, core.Step.suspend
+		}
+		core.append_str(mut out, 'watchno\n')
+	} else if line.len == 4 && tk_prefix(line, 'nofd') {
+		// Only a watch on a fd that is none: nothing to park on.
+		event_loop.watch_fd(-1, .readable, tk_park_done, unsafe { nil })
+		core.append_str(mut out, 'nofd\n')
 		return consumed, core.Step.suspend
 	} else if line.len == 6 && tk_prefix(line, 'retake') {
 		// Park on a pipe that is readable at once: the continuation tries to
@@ -1162,17 +1185,77 @@ fn check_takeover_short_file_takes_its_watch_back(backend server.IOBackend) ! {
 	}
 	tk_file_then_close(backend, h.port(), '/upfilew', 64 * 1024 + 100, 64 * 1024)!
 	assert tk_conns_until(mut h, 0, 3000) == 0
-	mut s := unsafe { tk }
+	s := unsafe { tk }
+	gone := tk_park_pipe_gone()
+	runs := stdatomic.load_i64(&s.park_runs)
+	tk_close_park()
+	assert gone, '${backend}: the watch of a request that was over is still there, with its fd open'
+	assert runs == 0, '${backend}: a watch armed by a request that was over fired ${runs} time(s)'
+}
+
+// tk_park_pipe_gone reports whether the worker closed the read end of the
+// last `park` pipe, which is how it ends a watch on a fd the request owns:
+// the write end then reports a hang-up.
+fn tk_park_pipe_gone() bool {
+	s := unsafe { tk }
 	mut p := C.pollfd{
 		fd:     int(stdatomic.load_i64(&s.park_w))
 		events: i16(C.POLLOUT)
 	}
 	C.vanilla_poll(&p, 1, 1000)
-	gone := int(p.revents) & (C.POLLHUP | C.POLLERR) != 0
-	runs := stdatomic.load_i64(&s.park_runs)
+	return int(p.revents) & (C.POLLHUP | C.POLLERR) != 0
+}
+
+// A watch on a fd that is none (-1) is no watch on the kqueue worker: a
+// ConnHandler that watched a pipe before it in the same call still has that
+// watch, and the worker reads it after the call as if the second call had not
+// been made.
+//   - .suspend: the connection parks on the pipe, and resumes from it;
+//   - .done: the pipe's watch ends with the call (its fd is closed), and the
+//     continuation never runs;
+//   - nothing carries from one call of a burst to the next: a call that only
+//     watches -1 and suspends, right behind one that watched a pipe, has
+//     nothing to park on, and the connection closes.
+// kqueue only: the epoll worker takes a call whose last watch was on -1 as
+// having armed nothing.
+fn check_takeover_watch_then_no_fd(backend server.IOBackend) ! {
+	tk_reset()
+	defer {
+		tk_close_park()
+	}
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { tk }
+	mut c := tk_up(h.port(), '/up')!
+	defer {
+		c.close()
+	}
+	c.send('first\nparkno\nbehind\n')!
+	assert c.until('echo:first\n', 3000), '${backend}: ${c.acc.bytestr()}'
+	assert !c.eof(300), '${backend}: parked on a pipe, then a watch on -1: the connection closed (${c.acc.bytestr()})'
+	assert c.acc.bytestr() == 'echo:first\n', '${backend}: the ConnHandler ran while parked: ${c.acc.bytestr()}'
+	assert !tk_park_pipe_gone(), '${backend}: the watch on -1 ended the park on the pipe'
+	one := u8(1)
+	assert C.vanilla_write(int(stdatomic.load_i64(&s.park_w)), &one, 1) == 1
+	assert c.until('resumed\necho:behind\n', 3000), '${backend}: ${c.acc.bytestr()}'
+	assert stdatomic.load_i64(&s.park_runs) == 1
 	tk_close_park()
-	assert gone, '${backend}: the watch of a request that was over is still there, with its fd open'
-	assert runs == 0, '${backend}: a watch armed by a request that was over fired ${runs} time(s)'
+	// .done: the watch on the pipe ends, and the socket is still the
+	// ConnHandler's.
+	c.send('watchno\nping\n')!
+	assert c.until('watchno\npong\n', 3000), '${backend}: ${c.acc.bytestr()}'
+	assert tk_park_pipe_gone(), '${backend}: a watch its ConnHandler did not park on is still there, with its fd open'
+	assert stdatomic.load_i64(&s.park_runs) == 1
+	tk_close_park()
+	// The next call of the same burst starts with no watch.
+	c.send('watchno\nnofd\nafter\n')!
+	assert c.eof(3000), '${backend}: a suspend with only a watch on -1 left the connection open'
+	assert c.acc.bytestr().ends_with('pong\nwatchno\nnofd\n'), '${backend}: ${c.acc.bytestr()}'
+	assert tk_park_pipe_gone()
+	assert stdatomic.load_i64(&s.park_runs) == 1
+	assert tk_conns_until(mut h, 0, 3000) == 0
 }
 
 fn tk_skip() bool {
@@ -1333,6 +1416,13 @@ fn test_kqueue_takeover_happens_once() ! {
 			check_takeover_happens_once(unsafe { server.IOBackend(0) })!
 		}
 	}
+}
+
+fn test_kqueue_takeover_watch_then_no_fd() ! {
+	if tk_skip() {
+		return
+	}
+	check_takeover_watch_then_no_fd(.kqueue)!
 }
 
 fn test_kqueue_takeover_short_file_takes_its_watch_back() ! {
