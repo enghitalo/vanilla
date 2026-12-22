@@ -45,6 +45,7 @@ jobs:
           - examples/date_header/src
           - examples/etag/src
           - examples/hexagonal/src
+          - examples/http2_cleartext/src # tcc here: the 501 fallback and the pure-bytes tests; the takeover job runs the rest
           - examples/io_uring_demo/src
           - examples/ip_block/src
           - examples/middleware/src
@@ -64,6 +65,7 @@ jobs:
           - examples/url_form/src
           - examples/veb_like/src
           - examples/video_stream/src # no V4L2 on macOS: /webcam reports unavailable, and the tests never touch the camera
+          - examples/websocket_echo/src # tcc here: the 501 fallback and the codec tests; the takeover job runs the rest
     steps:
       - uses: actions/checkout@v4
       - name: Set up V
@@ -160,3 +162,34 @@ jobs:
         shell: bash
         run: |
           v test transport/
+
+  # Connection takeover on kqueue (core.queue_takeover): the takeover suite,
+  # then WebSocket and h2c end to end. The seam is inert under tcc (#173),
+  # which a plain `v test` uses here, so this job builds with clang.
+  takeover:
+    runs-on: macos-latest
+    name: takeover on kqueue (clang)
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up V
+        uses: vlang/setup-v@v1.7
+        with:
+          version-file: .v-version
+          clean: false
+      - name: Remove Vlang folder to avoid conflicts
+        shell: bash
+        run: |
+          rm -rf -v ./vlang || true
+      - name: Takeover suite on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/takeover_test.v
+      - name: WebSocket echo on kqueue
+        shell: bash
+        run: |
+          v -cc clang test examples/websocket_echo/src
+      - name: HTTP/2 cleartext on kqueue
+        shell: bash
+        run: |
+          v -cc clang test examples/http2_cleartext/src

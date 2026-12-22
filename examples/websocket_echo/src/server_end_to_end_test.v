@@ -1,12 +1,13 @@
 module main
 
-// End-to-end proof of the conn-mode seam (issue #136) through a real epoll
-// worker, on vtest: the same connection speaks HTTP/1.1 (the upgrade
-// request), then RFC 6455 frames — including the seam's trickiest ordering,
-// frames pipelined in the SAME segment as the upgrade request. Raw bytes in
-// scripts, until-predicates over raw bytes out (WebSocket frames are not
+// End-to-end proof of the conn-mode seam (issue #136) through a real worker
+// (epoll on Linux, kqueue on macOS: the platform's default backend), on
+// vtest: the same connection speaks HTTP/1.1 (the upgrade request), then
+// RFC 6455 frames — including the seam's trickiest ordering, frames pipelined
+// in the SAME segment as the upgrade request. Raw bytes in scripts,
+// until-predicates over raw bytes out (WebSocket frames are not
 // Content-Length-framed, so `want` counting never applies here).
-// Linux-only invocation: the takeover seam is epoll-first.
+// Not on Windows: the IOCP worker takes no connection over.
 import server
 import vtest
 
@@ -75,10 +76,9 @@ fn test_websocket_echo_end_to_end() {
 		eprintln('[test] takeover is inert under tcc; skipping')
 		return
 	}
-	$if linux {
+	$if !windows {
 		out := vtest.drive(server.ServerConfig{
-			io_multiplexing: .epoll
-			handler:         handle
+			handler: handle
 		}, [
 			// Conn 0 — the full choreography, one round per protocol step:
 			// handshake -> echo -> ping/pong -> close handshake -> server EOF.

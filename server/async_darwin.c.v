@@ -27,7 +27,7 @@
 // copied out to the current batch: a connection closed during a batch leaves
 // a mark in its table slot until the batch ends (KqWorker.dead).
 //
-// Not here (see server/README.md): TLS, core.queue_file, connection takeover,
+// Not here (see server/README.md): TLS, core.queue_file,
 // park deadlines, clientless watches, and more than one request parked on one
 // fd at a time.
 
@@ -88,6 +88,11 @@ mut:
 	eof               bool // the peer's EOF was read, and the connection stays open for what is still owed
 	read_off          bool // EVFILT_READ is disabled: after the peer's EOF (it would report that EOF on every wait), or with a full buffer behind a parked request
 	write_armed       bool // a one-shot EVFILT_WRITE is registered for this connection
+	// The conn-mode seam (takeover_darwin.c.v): nil, HTTP/1.1 serves the
+	// connection; set by a handler's core.queue_takeover, every burst goes to
+	// this ConnHandler instead, with the caller's per-connection state.
+	takeover       core.ConnHandler = unsafe { nil }
+	takeover_state voidptr
 }
 
 // KqWatch is the watch on one fd (KqWorker.watches[fd]): the request parked on
@@ -143,6 +148,9 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 	if make_state != unsafe { nil } {
 		state = make_state()
 	}
+	// This worker can hand a connection over to another protocol's state
+	// machine (takeover_darwin.c.v): handlers upgrade via core.queue_takeover.
+	core.enable_takeover()
 	mut w := &KqWorker{
 		kq:       kq
 		conns:    []&KqConn{len: kq_table_min, init: unsafe { nil }}
@@ -328,6 +336,8 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	cs.eof = false
 	cs.read_off = false
 	cs.write_armed = false
+	cs.takeover = unsafe { nil }
+	cs.takeover_state = unsafe { nil }
 	w.conns[fd] = w.dead
 	w.closed << fd
 	w.free_conns << cs
@@ -403,6 +413,8 @@ fn (mut w KqWorker) park(mut cs KqConn, ext_fd int) {
 // ends it (dispatch clears it then), so a pipelined partial behind that
 // request is re-armed here with a fresh budget. A parked request has none:
 // its wait is its watch's, and what is buffered behind it is not being served.
+// A taken-over connection has one only while part of a frame is buffered: it
+// goes whenever its buffer is empty (between messages).
 @[inline]
 fn (mut w KqWorker) update_read_deadline(mut cs KqConn) {
 	if cs.awaiting_fd < 0 && (cs.read_buf.len > 0 || cs.body_drain > 0) {
@@ -410,7 +422,7 @@ fn (mut w KqWorker) update_read_deadline(mut cs KqConn) {
 			cs.read_deadline = w.now + u64(w.limits.read_timeout_ms) * 1_000_000
 			w.parked++
 		}
-	} else if cs.read_deadline != 0 && cs.awaiting_fd >= 0 {
+	} else if cs.read_deadline != 0 && (cs.awaiting_fd >= 0 || cs.takeover != unsafe { nil }) {
 		cs.read_deadline = 0
 		w.parked--
 	}
@@ -439,10 +451,12 @@ fn (mut w KqWorker) begin_close(mut cs KqConn) {
 // flush, or when nothing was owed) and nothing of the next request is
 // buffered or mid-drain, so no read deadline governs. An armed deadline is
 // never extended (read_deadline != 0). Parked and closing connections never
-// get here.
+// get here, and a taken-over one is never idle: its protocol decides how long
+// it may stay quiet.
 @[inline]
 fn (mut w KqWorker) arm_idle(mut cs KqConn) {
-	if w.idle_ns != 0 && cs.read_deadline == 0 && cs.read_buf.len == 0 && cs.body_drain == 0 {
+	if w.idle_ns != 0 && cs.read_deadline == 0 && cs.read_buf.len == 0 && cs.body_drain == 0
+		&& cs.takeover == unsafe { nil } {
 		cs.read_deadline = w.now + w.idle_ns
 		cs.idle = true
 		w.parked++
@@ -503,6 +517,10 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 			}
 			continue
 		}
+		if cs.takeover != unsafe { nil } && cs.read_buf.len == cs.read_buf.cap
+			&& !w.grow_takeover_buf(fd, mut cs) {
+			return // a frame larger than a request may be: closed
+		}
 		if cs.read_buf.len == cs.read_buf.cap {
 			target := request_parser.frame_expected_total(cs.read_buf)
 			if target > kq_stream_body_above && target <= w.req_cap {
@@ -554,7 +572,13 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 			// continuation's response, and a pending response is still owed, on
 			// the open write half (RFC 9112 §9.6): they go out, then the close,
 			// and a partial request behind them can never complete. With
-			// nothing pending, close now.
+			// nothing pending, close now. A taken-over connection closes at
+			// once: its protocol has its own close (its ConnHandler answers
+			// one with .close), so a bare EOF is a peer that is gone.
+			if cs.takeover != unsafe { nil } {
+				w.close_conn(fd, mut cs)
+				return
+			}
 			if cs.awaiting_fd >= 0 {
 				cs.eof = true
 				break
@@ -572,7 +596,8 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 		}
 	}
 	// Expect: 100-continue — prompt exactly once per mid-read request.
-	if cs.awaiting_fd < 0 && !cs.close_after_flush && cs.body_drain == 0 {
+	if cs.awaiting_fd < 0 && !cs.close_after_flush && cs.body_drain == 0
+		&& cs.takeover == unsafe { nil } {
 		if cs.read_buf.len == 0 {
 			cs.sent_100 = false
 		} else if !cs.sent_100 {
@@ -587,11 +612,15 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 }
 
 // dispatch answers the complete requests buffered in read_buf
-// (drain_requests) and keeps the per-request state in step. Returns false
+// (drain_requests) and keeps the per-request state in step; a taken-over
+// connection's bytes go to its ConnHandler instead (drain_takeover). Returns false
 // when the connection is now closing (begin_close): a framing error, a
 // .close, a flood, or a request past Limits.max_request_bytes.
 @[direct_array_access]
 fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
+	if cs.takeover != unsafe { nil } {
+		return w.drain_takeover(fd, mut cs)
+	}
 	buffered := cs.read_buf.len
 	if !w.drain_requests(fd, mut cs) {
 		w.begin_close(mut cs)
@@ -607,6 +636,12 @@ fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 			w.parked--
 		}
 		cs.sent_100 = false
+	}
+	if cs.takeover != unsafe { nil } {
+		// The request just answered handed the connection over: what is
+		// buffered behind it is the new protocol's, and its answers follow the
+		// switching response in the same batch.
+		return w.drain_takeover(fd, mut cs)
 	}
 	if cs.read_buf.len > w.req_cap {
 		cs.write_buf << response.status_413_response
@@ -655,6 +690,7 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		step := call_handler(w.handler, req, mut cs.write_buf, fd, w.state, mut event_loop)
 		pos += total
 		armed := event_loop.last_watched
+		w.take_takeover(mut cs, step)
 		if step == .suspend {
 			if armed >= 0 {
 				w.park(mut cs, armed) // the leftover stays buffered for the resume
@@ -670,6 +706,12 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		}
 		if step == .close {
 			alive = false
+			break
+		}
+		if cs.takeover != unsafe { nil } {
+			// The handler handed the connection over: from here on the bytes
+			// are not HTTP. The leftover stays buffered for the takeover drain
+			// (dispatch).
 			break
 		}
 		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
@@ -693,7 +735,8 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 // mirroring the epoll and poll backends: answer from the complete HEAD, hold
 // the response, discard the body as it arrives. Returns 1 drained/started,
 // 2 must-close, 0 head incomplete (grow + recv more). A streamed head cannot
-// park: a handler that does not answer .done gets a 400, and its watch goes.
+// park or hand its connection over: a handler that does not answer .done, or
+// that queued a takeover, gets a 400, and its watch goes.
 fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 	head_len := request_parser.frame_head_len(cs.read_buf)
 	if head_len <= 0 || head_len > cs.read_buf.len {
@@ -726,7 +769,9 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 	if event_loop.last_watched >= 0 {
 		w.drop_watch(event_loop.last_watched, fd)
 	}
-	if step != .done {
+	// A takeover queued from a streamed head is refused like any step but
+	// .done: its body is still to be drained off the socket as HTTP.
+	if w.drop_queued_takeover() || step != .done {
 		cs.write_buf << response.tiny_bad_request_response
 		return 2
 	}
@@ -862,7 +907,10 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 //   • the end of the stream with nothing buffered: the client is gone. Close,
 //     which ends the watch (a request-owned fd is closed, see drop_watch);
 //   • the end of the stream behind buffered bytes: keep them, they are served
-//     once the park ends, then the connection closes;
+//     once the park ends, then the connection closes. A taken-over connection
+//     closes at once instead, and the frames before the FIN are dropped
+//     unprocessed: a bare FIN is a peer that is gone, whose last frames nobody
+//     could answer (the epoll worker's rule, read_while_parked);
 //   • a buffer as large as a request may be: the rest waits in the socket
 //     until the park ends (resume).
 @[direct_array_access]
@@ -897,7 +945,7 @@ fn (mut w KqWorker) on_readable_parked(fd int, mut cs KqConn, peer_eof bool) {
 		if n > 0 && !peer_eof {
 			return // the socket is empty
 		}
-		if cs.read_buf.len == 0 {
+		if cs.read_buf.len == 0 || cs.takeover != unsafe { nil } {
 			w.close_conn(fd, mut cs)
 			return
 		}
@@ -1091,7 +1139,9 @@ fn (mut w KqWorker) on_watch_event(ext_fd int, gen u64, ready_err bool) {
 // resume runs the continuation of the request parked on ext_fd, now that it
 // is ready (or failed: ready_err), and settles its step as epoll does:
 //   .done    — the response is complete: the requests buffered behind the
-//              park are served, then the batch goes out;
+//              park are served, then the batch goes out. On a taken-over
+//              connection the socket goes back to its ConnHandler, which
+//              gets what was buffered meanwhile;
 //   .suspend — it watched again (a multi-step chain, or the next piece of a
 //              streamed response): what it appended goes out now, and the
 //              request stays parked. With no watch armed nothing would
@@ -1117,6 +1167,7 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	step := call_wake(watch.cont, mut cs.write_buf, ext_fd, ready_err, watch.udata, w.state, mut
 		event_loop)
 	armed := event_loop.last_watched
+	w.take_takeover(mut cs, step) // an upgrade whose handler parked first
 	if step == .suspend && armed >= 0 {
 		w.park(mut cs, armed)
 		// A parked request that keeps appending to a client that does not
@@ -1171,6 +1222,7 @@ fn (mut w KqWorker) run_orphan(ext_fd int, ready_err bool) {
 	w.orphan = true
 	call_wake(watch.cont, mut w.scratch, ext_fd, ready_err, watch.udata, w.state, mut event_loop)
 	w.orphan = false
+	w.drop_queued_takeover() // no connection to hand over
 	if w.orphan_fd >= 0 {
 		C.close(w.orphan_fd)
 		w.orphan_fd = -1
@@ -1180,7 +1232,8 @@ fn (mut w KqWorker) run_orphan(ext_fd int, ready_err bool) {
 // sweep_timeouts reaps every connection whose deadline passed (w.now). A read
 // deadline sends 408 only when part of a request is buffered and the 408 is
 // the next response on the wire; an idle wait, a peer that never spoke, or a
-// request stuck behind a response still being sent closes silently. A parked
+// request stuck behind a response still being sent closes silently, and so
+// does a taken-over connection stalled mid-frame (it no longer speaks HTTP). A parked
 // request has no read deadline (update_read_deadline); the write deadline of
 // what it already appended still applies, and closing ends its watch.
 @[direct_array_access]
@@ -1204,7 +1257,8 @@ fn (mut w KqWorker) sweep_timeouts() {
 			} else {
 				cs.write_off == cs.write_buf.len
 			}
-			if (cs.read_buf.len > 0 || cs.body_drain > 0) && at_boundary {
+			if cs.takeover == unsafe { nil } && (cs.read_buf.len > 0 || cs.body_drain > 0)
+				&& at_boundary {
 				response.send_status_408_response(fd)
 			}
 			w.close_conn(fd, mut cs)

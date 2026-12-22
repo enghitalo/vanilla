@@ -10,7 +10,7 @@ module core
 // and returns .done. The worker sends the response and flips the connection's
 // mode; from then on every readable burst is fed to the ConnHandler instead
 // of the HTTP/1.1 state machine. Only a takeover-capable worker (the epoll
-// worker) calls enable_takeover(); everywhere else queue_takeover()
+// and kqueue workers) calls enable_takeover(); everywhere else queue_takeover()
 // returns false and the handler must answer an error instead of upgrading.
 
 #include "@VMODROOT/core/takeover_slot.h"
@@ -67,7 +67,8 @@ pub:
 }
 
 // enable_takeover marks the calling worker thread as able to flip a
-// connection's mode. Call once per capable worker (the epoll worker).
+// connection's mode. Call once per capable worker (the epoll and kqueue
+// workers).
 @[inline]
 pub fn enable_takeover() {
 	C.vanilla_to_enable()
@@ -77,7 +78,7 @@ pub fn enable_takeover() {
 // handler returns .done, the worker sends whatever the handler appended (the
 // switching response) and routes every subsequent readable burst on this
 // connection to `cont`. Returns false when the running backend cannot take
-// connections over (not the epoll worker, or a tcc dev build) — the
+// connections over (neither the epoll nor the kqueue worker, or a tcc dev build) — the
 // caller MUST then answer an error (e.g. 501) instead of upgrading, because
 // the peer would otherwise speak a protocol nobody parses.
 @[inline]

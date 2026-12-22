@@ -201,7 +201,7 @@ fn get_block_path(path string) []u8 {
 }
 
 fn test_bridge_parks_and_resumes_async_stream() ! {
-	$if linux {
+	$if linux || macos {
 		mut bridge := &BridgeState{
 			conn: http2.new_server_conn()
 		}
@@ -210,7 +210,7 @@ fn test_bridge_parks_and_resumes_async_stream() ! {
 		http2.write_settings(mut handshake, [])
 		_, s0, _ := bridge_step(mut bridge, handshake)
 		assert s0 == .done
-		// One burst, two streams: /slow parks on a timerfd, / answers now.
+		// One burst, two streams: /slow parks on a timer fd, / answers now.
 		slow_block := get_block_path('/slow')
 		home_block := get_block(4)
 		mut input := []u8{}
@@ -234,7 +234,7 @@ fn test_bridge_parks_and_resumes_async_stream() ! {
 		assert step == .suspend
 		assert bridge.parked
 		assert bridge.park_stream_id == 1
-		assert engine_capture.fd >= 0 // the app's real timerfd, re-armed by the bridge
+		assert engine_capture.fd >= 0 // the app's real timer fd, re-armed by the bridge
 		assert el.last_watched == engine_capture.fd
 		assert engine_capture.udata == voidptr(bridge) // the bridge is the watch payload
 		// Stream 3 answered immediately; stream 1 has nothing yet.
@@ -275,7 +275,7 @@ fn test_bridge_parks_and_resumes_async_stream() ! {
 }
 
 fn test_second_parker_is_refused_with_rst() {
-	$if linux {
+	$if linux || macos {
 		mut bridge := &BridgeState{
 			conn: http2.new_server_conn()
 		}

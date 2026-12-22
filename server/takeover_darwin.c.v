@@ -1,0 +1,176 @@
+// Connection takeover on the macOS (kqueue) worker: the conn-mode seam of
+// core/takeover_slot.c.v, as the epoll worker has it
+// (backend_epoll/async_linux.c.v, serve_takeover_conn and drain_takeover).
+//
+// A handler appends its switching response (a 101), calls
+// core.queue_takeover(conn_handler, state) and returns .done. The worker takes
+// the queued pair once the handler has returned (take_takeover) and from then
+// on feeds every burst the connection reads to that ConnHandler
+// (drain_takeover) instead of the HTTP/1.1 framer. WebSocket, h2c and SSE
+// streams are consumers of this one seam.
+//
+// A taken-over connection is served by the same code as an HTTP/1.1 one: the
+// read, the write buffer and its flush, EVFILT_WRITE backpressure, the
+// write deadline and the watch/park/resume runtime are those of
+// async_darwin.c.v (serve, end_burst, flush, resume), which ask
+// `cs.takeover != nil` where the two differ. So every byte of a connection
+// goes through one recv and one send, whoever frames it. The differences:
+//   • its bytes are not HTTP: no request framing, no 100 Continue, no 408,
+//     no streamed body, and its buffer grows by doubling up to the request
+//     ceiling (Limits.max_request_bytes), where a frame that still does not
+//     fit closes the connection (grow_takeover_buf);
+//   • it is never idle (no idle deadline: the protocol decides how long a
+//     connection may stay quiet), and its read deadline covers only a frame
+//     that arrived in part (update_read_deadline);
+//   • a peer's EOF closes it at once, parked or not: the protocol has its own
+//     close, which its ConnHandler answers with .close.
+
+module server
+
+import core
+
+// call_conn_handler calls a ConnHandler read from a connection's state. Like
+// call_handler and call_wake (callbacks.v), it takes the callback as a
+// parameter so that V keeps the caller's EventLoop local on the stack
+// (vlang/v#34103).
+@[inline]
+fn call_conn_handler(h core.ConnHandler, buf []u8, mut out []u8, fd int, takeover_state voidptr, state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
+	return h(buf, mut out, fd, takeover_state, state, mut event_loop)
+}
+
+// take_takeover empties this thread's takeover slot after a handler or a
+// continuation ran, and installs what it queued when the step is .done. The
+// slot is emptied on every step: it is the thread's, so a takeover queued by
+// a call that then suspended or closed (a contract violation) would
+// otherwise reach the next request this worker serves.
+@[inline]
+fn (mut w KqWorker) take_takeover(mut cs KqConn, step core.Step) {
+	if qt := core.take_queued_takeover() {
+		if step == .done {
+			cs.takeover = qt.cont
+			cs.takeover_state = qt.state
+		}
+	}
+}
+
+// drop_queued_takeover empties this thread's takeover slot after a call that
+// has no connection to hand over (a tombstone's run, a streamed head).
+// Returns whether one was queued.
+@[inline]
+fn (mut w KqWorker) drop_queued_takeover() bool {
+	if _ := core.take_queued_takeover() {
+		return true
+	}
+	return false
+}
+
+// grow_takeover_buf makes room in a taken-over connection's full read buffer:
+// it doubles, up to the request ceiling. A frame that does not fit there can
+// never complete, so the connection is closed (false), as the HTTP path
+// answers 413.
+fn (mut w KqWorker) grow_takeover_buf(fd int, mut cs KqConn) bool {
+	if cs.read_buf.cap >= w.req_cap {
+		w.close_conn(fd, mut cs)
+		return false
+	}
+	growth := if cs.read_buf.cap > w.req_cap - cs.read_buf.cap {
+		w.req_cap - cs.read_buf.cap
+	} else {
+		cs.read_buf.cap
+	}
+	unsafe { cs.read_buf.grow_cap(growth) }
+	return true
+}
+
+// drain_takeover feeds the buffered bytes to the connection's ConnHandler
+// until it stops consuming (a frame arrived in part), parks on a watch
+// (.suspend), closes (.close) or the buffer is empty. What it consumed leaves
+// the buffer, its output batches in write_buf, and the caller sends it
+// (end_burst). Its step settles as the epoll worker's does:
+//   .done    — consumed > 0: there may be another frame, call again;
+//              consumed 0: wait for more bytes;
+//   .suspend — park on the watch it armed: resume runs the continuation,
+//              whose .done comes back here with what was buffered meanwhile.
+//              With no watch armed nothing would resume it: close;
+//   .close   — what it appended goes out, then the close.
+// Returns false when the connection is now closing (begin_close).
+@[direct_array_access]
+fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
+	mut event_loop := core.EventLoop{
+		client_fd: fd
+		loop_fd:   w.kq
+		reactor:   unsafe { voidptr(w) }
+		register:  kqueue_async_register
+	}
+	mut pos := 0
+	mut alive := true
+	mut flood := false
+	for pos < cs.read_buf.len {
+		rest := cs.read_buf.len - pos
+		event_loop.last_watched = -1
+		// A ConnHandler cannot queue a file (core.queue_file): nothing takes
+		// the slot after it, so the region would go out after the next
+		// response on this worker, another client's. It writes its bytes.
+		core.set_queue_file_allowed(false)
+		mut consumed, step := call_conn_handler(cs.takeover, kq_buf_view(cs.read_buf,
+			pos, rest), mut cs.write_buf, fd, cs.takeover_state, w.state, mut event_loop)
+		core.set_queue_file_allowed(true)
+		armed := event_loop.last_watched
+		if step != .suspend && armed >= 0 {
+			// A watch, but no park (.done/.close after watch_fd): it must not
+			// fire later against this connection.
+			w.drop_watch(armed, fd)
+		}
+		if consumed > rest {
+			consumed = rest // never past the buffer
+		}
+		if consumed > 0 {
+			pos += consumed
+		}
+		if step == .suspend {
+			if armed >= 0 {
+				w.park(mut cs, armed) // the leftover stays buffered for the resume
+			} else {
+				alive = false
+			}
+			break
+		}
+		if step == .close {
+			alive = false
+			break
+		}
+		if consumed <= 0 {
+			break // a frame arrived in part: wait for more bytes
+		}
+		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
+			flood = true // the peer sends frames and reads no answer
+			break
+		}
+	}
+	if pos > 0 {
+		leftover := cs.read_buf.len - pos
+		if leftover > 0 {
+			unsafe { C.vanilla_memmove(cs.read_buf.data, &u8(cs.read_buf.data) + pos, u64(leftover)) }
+		}
+		unsafe {
+			cs.read_buf.len = leftover
+		}
+	}
+	if flood {
+		// One flush, then the close: a flush that waited for room would let a
+		// peer that reads nothing hold the connection, and its 8 MiB, open.
+		// What the one flush could not send is dropped, so the caller's
+		// end_burst finds nothing owed and closes.
+		w.begin_close(mut cs)
+		if w.flush(fd, mut cs) != 1 {
+			unsafe {
+				cs.write_buf.len = cs.write_off
+			}
+		}
+		return false
+	}
+	if !alive {
+		w.begin_close(mut cs)
+	}
+	return alive
+}
