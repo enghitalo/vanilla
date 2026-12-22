@@ -109,8 +109,9 @@ fn kq_materialise_file(mut cs KqConn) bool {
 // send_file sends the connection's pending file region with sendfile(2),
 // once write_buf is out (flush calls it). Returns:
 //   1  the whole region is out
-//   0  the socket is full: a one-shot EVFILT_WRITE resumes it (on_writable),
-//      under the write deadline, armed once
+//   0  the socket is full with part of the region still to go: a one-shot
+//      EVFILT_WRITE resumes it (on_writable), under the write deadline,
+//      armed once
 //  -1  a hard error, or the file ends before the region does (the
 //      Content-Length sent can no longer be met): the caller must close
 @[direct_array_access]
@@ -126,6 +127,14 @@ fn (mut w KqWorker) send_file(fd int, mut cs KqConn) int {
 			0)
 		cs.file_off += sent
 		cs.file_remaining -= sent
+		if cs.file_remaining <= 0 {
+			// All of it is out, whatever rc says. Asked for exactly the room
+			// the socket has, macOS sends every byte and still answers
+			// EAGAIN: taken for a full socket, that would arm a write
+			// deadline nothing clears, and leave file_first holding the
+			// connection for a region that is gone.
+			break
+		}
 		if rc == 0 {
 			if sent < want {
 				return -1 // end of file
