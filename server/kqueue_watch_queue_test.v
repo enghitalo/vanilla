@@ -3,6 +3,7 @@ module server
 
 import core
 import kqueue
+import time
 
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -34,6 +35,7 @@ mut:
 	bad_only bool
 	again    bool
 	step     core.Step = .suspend
+	own      int       = -1 // qt_handler: the fd of the request's own it watches
 }
 
 const qt_runs = &QtRuns{}
@@ -371,6 +373,9 @@ fn qt_serve_no_fd(mut w KqWorker) (int, int, int) {
 	mut events := [8]C.kevent{}
 	assert qt_wait(mut w, mut events) == 1
 	w.on_watch_event(int(events[0].ident), u64(events[0].udata), false)
+	// The batch is this function's array: served, and gone with the frame.
+	w.batch = unsafe { nil }
+	w.batch_len = 0
 	return r, x, y
 }
 
@@ -436,6 +441,8 @@ fn test_no_fd_alone_is_a_refused_step() {
 	assert qt_queue(w, r) == []
 	assert qt_runs.order == [1, 2]
 	assert w.queued_slot(r, x) == -1
+	// X ends: it appended nothing, so its connection is closed already.
+	assert !w.is_conn(x) && !qt_open(x), 'the head whose step was refused is still a connection'
 }
 
 // A handler's call: a fd of the request's own, then a fd that is none. The
@@ -451,6 +458,58 @@ fn test_no_fd_after_a_handlers_watch_keeps_that_watch() {
 	assert l.last_watched == r, 'the call lost its watch: last_watched ${l.last_watched}'
 	assert w.watches[r].client_fd == 100 && w.watches[r].armed
 	assert qt_open(r)
+}
+
+// qt_handler is the handler of that row: a fd of the request's own
+// (QtRuns.own) with a deadline of its own, then a fd that is none with
+// another deadline, and QtRuns.step.
+fn qt_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	r := unsafe { qt_runs }
+	event_loop.watch_fd_deadline(r.own, .readable, qt_cont, unsafe { nil }, 5000)
+	event_loop.watch_fd_deadline(-1, .readable, qt_cont, unsafe { nil }, 50)
+	return r.step
+}
+
+// qt_request serves one request on a new connection of w with qt_handler
+// (drain_requests, the handler path), and returns what that said, the
+// connection and the request's own fd.
+fn qt_request(mut w KqWorker, step core.Step) (bool, int, int) {
+	qt_reset()
+	own, _ := qt_pipe()
+	mut runs := unsafe { qt_runs }
+	runs.own = own
+	runs.step = step
+	w.handler = qt_handler
+	c := qt_conn(mut w, -1)
+	mut cs := w.conns[c]
+	cs.read_buf << 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+	return w.drain_requests(c, mut cs), c, own
+}
+
+// The row itself, through the handler path. The request parks on its own fd,
+// with the deadline that watch asked for: the call on a fd that is none
+// leaves the park's deadline alone too.
+fn test_no_fd_after_a_handlers_watch_parks_on_that_watch() {
+	mut w := qt_worker()
+	alive, c, own := qt_request(mut w, .suspend)
+	assert alive
+	assert w.conns[c].awaiting_fd == own, 'the request is parked on ${w.conns[c].awaiting_fd}'
+	assert w.watches[own].client_fd == c && w.watches[own].armed
+	timer := w.conns[c].park_timer
+	assert timer >= 0, 'the park has no deadline'
+	left := i64(w.timers[timer].at) - i64(time.sys_mono_now())
+	assert left > 4_000_000_000 && left <= 5_000_000_000, "the park's deadline is not its watch's: ${left} ns from now"
+}
+
+// The same call from a handler that does not suspend: the watch is ended as
+// any watch its request does not park on, and its fd closed.
+fn test_no_fd_after_a_handlers_watch_then_done_ends_that_watch() {
+	mut w := qt_worker()
+	alive, c, own := qt_request(mut w, .done)
+	assert alive
+	assert w.conns[c].awaiting_fd == -1 && w.conns[c].park_timer == -1
+	assert w.watches[own].client_fd == kq_watch_free, 'the watch of a request that is over is still there'
+	assert !qt_open(own)
 }
 
 // A tombstone's run that watches its fd again, then a fd that is none, and
