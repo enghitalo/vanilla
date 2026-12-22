@@ -26,10 +26,10 @@
 // `tls` kernel module is loaded, over kTLS.
 //
 // kqueue runs the cases its worker has the features for (test_kqueue_*):
-// .suspend, a parked request's client, a .close, streamed uploads and
-// Expect: 100-continue. Park deadlines, on_worker_start, takeover and push,
-// file regions (core.queue_file) and conn_id are the epoll worker's only, so
-// their cases are test_epoll_* alone.
+// .suspend, a parked request's client, takeover and push, conn_id, a .close,
+// streamed uploads and Expect: 100-continue. Park deadlines, on_worker_start
+// and file regions (core.queue_file) are the epoll worker's only, so their
+// cases are test_epoll_* alone.
 //
 //   v -cc gcc -d vanilla_tls test tests/tls_async_test.v
 //
@@ -448,8 +448,8 @@ fn ta_ktls_runs() []bool {
 }
 
 // ta_start serves ta_handler over HTTPS on `workers` workers of `backend`.
-// The epoll worker also gets its on_worker_start timer and a push mailbox,
-// which new_server refuses elsewhere.
+// Both get a push mailbox; the epoll worker also gets its on_worker_start
+// timer, which new_server refuses elsewhere.
 fn ta_start(backend server.IOBackend, ktls bool, workers int, limits server.Limits) !&vtest.Harness {
 	// The openssl client writes without MSG_NOSIGNAL: a write to a connection
 	// the server already closed must fail that call, not end the test binary.
@@ -475,12 +475,13 @@ fn ta_start(backend server.IOBackend, ktls bool, workers int, limits server.Limi
 		})
 	} $else {
 		return vtest.start(server.ServerConfig{
-			io_multiplexing: backend
-			workers:         workers
-			tls_config:      cfg
-			handler:         ta_handler
-			make_state:      ta_state
-			limits:          limits
+			io_multiplexing:    backend
+			workers:            workers
+			tls_config:         cfg
+			handler:            ta_handler
+			make_state:         ta_state
+			push_mailbox_slots: 64
+			limits:             limits
 		})
 	}
 }
@@ -831,6 +832,37 @@ fn check_tls_takeover_and_push(backend server.IOBackend) ! {
 	}
 }
 
+// A taken-over, subscribed client that leaves (a close_notify, then the FIN)
+// is noticed at once: over TLS the end of the stream is the session's, which
+// the socket reports as data. Its subscription gets .closed once and its
+// connection is released, without waiting for a timeout (none is set).
+fn check_tls_taken_over_client_close_is_noticed(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_dial(h.port())!
+		c.write_string('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+		greet := ta_read_n(mut c, ta_101.len + 'sub\n'.len)
+		assert greet == ta_101 + 'sub\n', 'ktls=${ktls}: got ${greet}'
+		before := ta_active(mut h)
+		c.shutdown() or {}
+		mut s := unsafe { ta }
+		mut after := before
+		for _ in 0 .. 400 {
+			after = ta_active(mut h)
+			if after == 0 && stdatomic.load_i64(&s.closed) > 0 {
+				break
+			}
+			time.sleep(5 * time.millisecond)
+		}
+		time.sleep(20 * time.millisecond) // a second .closed would have run by now
+		closed := stdatomic.load_i64(&s.closed)
+		h.stop()
+		assert before == 1, 'ktls=${ktls}: ${before} connections open while subscribed'
+		assert after == 0, 'ktls=${ktls}: the taken-over connection outlived its client'
+		assert closed == 1, 'ktls=${ktls}: .closed ran ${closed} times'
+	}
+}
+
 // A .close whose response is far larger than one write of the socket (4 KiB
 // send buffer, a reader that waits before it reads) sends all of it, then
 // closes. The old TLS worker made one best-effort write and dropped the rest
@@ -917,7 +949,7 @@ fn check_tls_conn_id_names_the_connection(backend server.IOBackend) ! {
 			ids, fds, got := ta_ids(mut c, 3)
 			c.shutdown() or {}
 			assert ids.len == 3 && fds.len == 2, 'ktls=${ktls} round ${round}: ${got}'
-			assert ids[0] != 0, 'ktls=${ktls}: the epoll worker knows its TLS connections: ${got}'
+			assert ids[0] != 0, 'ktls=${ktls}: the worker knows its TLS connections: ${got}'
 			assert ids[1] == ids[0] && ids[2] == ids[0], 'ktls=${ktls}: one connection, two ids: ${got}'
 			if round == 0 {
 				first, first_fd = ids[0], fds[0]
@@ -962,6 +994,24 @@ fn test_kqueue_tls_parked_then_pipelined_then_fin() ! {
 fn test_kqueue_tls_expect_100_after_park() ! {
 	$if macos {
 		check_tls_expect_100_after_park(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_takeover_and_push() ! {
+	$if macos {
+		check_tls_takeover_and_push(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_taken_over_client_close_is_noticed() ! {
+	$if macos {
+		check_tls_taken_over_client_close_is_noticed(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_conn_id_names_the_connection() ! {
+	$if macos {
+		check_tls_conn_id_names_the_connection(unsafe { server.IOBackend(0) })!
 	}
 }
 
@@ -1030,6 +1080,12 @@ fn test_epoll_tls_on_worker_start_timer_ticks() ! {
 fn test_epoll_tls_takeover_and_push() ! {
 	$if linux {
 		check_tls_takeover_and_push(.epoll)!
+	}
+}
+
+fn test_epoll_tls_taken_over_client_close_is_noticed() ! {
+	$if linux {
+		check_tls_taken_over_client_close_is_noticed(.epoll)!
 	}
 }
 
