@@ -144,7 +144,8 @@ curl -s http://localhost:3000/webcam | head -c 80
 
 ## Core support
 
-Zero-copy `sendfile(2)` for the file path **now exists** in the epoll core: a
+Zero-copy `sendfile(2)` for the file path **now exists** in the epoll core (and,
+with macOS's `sendfile(2)`, in the kqueue one): a
 handler hands a file off via `core.queue_file(fd, off, len)` and the worker
 streams it straight to the socket (EPOLLOUT-driven, no userspace bounce). The
 `static_assets` module uses it for large files — see

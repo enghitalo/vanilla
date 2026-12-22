@@ -783,11 +783,11 @@ fn test_disk_backed_etag_is_stable_across_replicas() {
 	}
 	a := new(Config{ root: a_dir, sendfile_min_bytes: fd_threshold })!
 	b := new(Config{ root: b_dir, sendfile_min_bytes: fd_threshold })!
-	$if linux {
+	$if linux || macos {
 		assert !snap_of(a, 'f.bin', slot_identity).in_memory // disk-backed: not hashed from the bytes
 	}
 	assert a.etag_for('f.bin')! == b.etag_for('f.bin')!
-	$if linux {
+	$if linux || macos {
 		// ... but from size and mtime, so another mtime is another ETag.
 		os.utime(os.join_path(b_dir, 'f.bin'), mtime + 1, mtime + 1)!
 		b2 := new(Config{ root: b_dir, sendfile_min_bytes: fd_threshold })!
@@ -814,7 +814,7 @@ fn test_disk_backed_file_truncated_in_place_stays_framed() {
 	assert header_value(r, 'Content-Length') == '${a.len}'
 	body := body_of(r)
 	assert body.len == a.len
-	$if linux {
+	$if linux || macos {
 		assert body[..1000] == a[..1000]
 		assert body[1000..].all(it == 0)
 	} $else {
@@ -897,7 +897,7 @@ fn check_same_length_rename(tag string, size int, memory_fallback bool) {
 	s := follow_server(dir, memory_fallback)
 	r1 := get(s, '/f.bin')
 	assert body_of(r1) == a
-	$if linux {
+	$if linux || macos {
 		snap := snap_of(s, 'f.bin', slot_identity)
 		assert snap.in_memory == (size < fd_threshold || memory_fallback)
 		assert (snap.file_fd >= 0) == (size >= fd_threshold)
@@ -1102,7 +1102,7 @@ fn test_follow_size_change_and_threshold_crossing() {
 	r2 := get(s, '/f.bin')
 	assert body_of(r2) == large
 	assert header_value(r2, 'Content-Length') == '${40 * 1024}'
-	$if linux {
+	$if linux || macos {
 		assert !snap_of(s, 'f.bin', slot_identity).in_memory // now disk-backed
 	}
 	replace(dir, 'f.bin', smaller)
@@ -1369,7 +1369,7 @@ fn check_handoff(tag string, memory_fallback bool) {
 	// by pread without it. Either way it is B, complete.
 	assert !probe.refused_queued
 	assert body_of(probe.refused_full) == b
-	$if linux && !tinyc {
+	$if (linux || macos) && !tinyc {
 		assert probe.queued
 		assert probe.head_only
 		assert probe.file_fd >= 0 && probe.file_fd != boot.file_fd
@@ -1378,7 +1378,7 @@ fn check_handoff(tag string, memory_fallback bool) {
 	} $else {
 		assert !probe.queued
 	}
-	$if linux {
+	$if linux || macos {
 		assert snap_of(s, 'f.bin', slot_identity).in_memory == memory_fallback
 	}
 }

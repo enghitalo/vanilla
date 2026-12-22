@@ -27,9 +27,10 @@
 //
 // The kqueue worker (macOS) runs every check but two: the ones with two
 // clients parked on one fd, which it refuses (one request per watched fd).
-// The ConnHandler's .close runs with clang (tcc, as above).
-// core.queue_file refuses there, so the
-// file checks send the same bytes from `res`. The timer a check parks on is
+// The ConnHandler's .close runs with clang (tcc, as above). Its file checks
+// hand the body off like the epoll worker's (sendfile(2), in a build that is
+// not tcc's: `-cc clang`).
+// The timer a check parks on is
 // testkit.timer_fd: a timerfd on Linux, a socketpair end elsewhere.
 import os
 import server
@@ -362,9 +363,10 @@ fn cf_file_handler(file_fd int, head []u8, step core.Step, accepted &core.Counte
 }
 
 // cf_handoffs_wanted is the number of queue_file hand-offs the worker must
-// accept for `n` handler calls: the epoll worker takes them, except in a
-// tcc build, where the slot is compiled inert. No other backend does (the
-// IOBackend enum has `epoll` on Linux only).
+// accept for `n` handler calls: the epoll worker (Linux) and the kqueue
+// worker (macOS, its only backend) take them, except in a tcc build, where
+// the slot is compiled inert. No other backend does (the IOBackend enum has
+// `epoll` on Linux only).
 fn cf_handoffs_wanted(backend server.IOBackend, n i64) i64 {
 	$if tinyc {
 		return 0
@@ -373,6 +375,9 @@ fn cf_handoffs_wanted(backend server.IOBackend, n i64) i64 {
 		if backend == .epoll {
 			return n
 		}
+	}
+	$if macos {
+		return n
 	}
 	return 0
 }

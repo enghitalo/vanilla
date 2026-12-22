@@ -34,13 +34,14 @@
 // A plain-HTTP connection never runs any of it: cs.tls stays kq_tls_plain, a
 // predictable branch per event and per recv/send.
 //
-// Not here: file bodies. core.queue_file is false on kqueue today; once it
-// is not, a region queued on an HTTPS connection must go out as bytes through
-// conn_send, a chunk at a time, as the epoll worker's userspace-TLS path does
-// (sendfile(2) would write plaintext). The same holds for whatever else
-// writes to a client socket. A taken-over connection and a pushed write do
-// not: they use the connection's read and flush (takeover_darwin.c.v,
-// push_darwin.c.v), so they are inside the session too.
+// Not here: file bodies. sendfile(2) would write plaintext, so
+// core.queue_file is refused on an HTTPS connection (kq_may_sendfile,
+// sendfile_darwin.c.v): its handlers append the body, which goes out through
+// conn_send with the rest of the response. The epoll worker's userspace-TLS
+// path takes the region instead and sends it a chunk at a time. Whatever
+// else writes to a client socket must go through conn_send too. A taken-over
+// connection and a pushed write do: they use the connection's read and flush
+// (takeover_darwin.c.v, push_darwin.c.v).
 
 module server
 

@@ -276,7 +276,7 @@ Buffers grow past that size when a request or a response needs it:
 - **Responses.** A response larger than 16 KiB grows the write buffer. A peer
   that lets more than 8 MiB of responses pile up unsent is disconnected.
   Large files bypass the buffer: `static_assets` hands files of at least
-  `sendfile_min_bytes` (256 KiB) to `sendfile(2)` on epoll, and io_uring sends
+  `sendfile_min_bytes` (256 KiB) to `sendfile(2)` on epoll and kqueue, and io_uring sends
   preloaded assets straight from memory.
 - **Retention differs by backend.** io_uring frees a grown buffer when its
   connection closes. The epoll worker keeps it in the pool, so on epoll
