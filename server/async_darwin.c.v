@@ -1029,11 +1029,13 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 		return
 	}
 	holder := w.watches[ext_fd].client_fd
-	if holder != kq_watch_free && holder != client_fd {
+	if holder != kq_watch_free && holder != client_fd && !(w.orphan && earlier == ext_fd) {
 		// The number has a watch whose request has not resumed. If its
 		// registration is still in the kqueue the watch is real: refuse this
 		// one. If not, the app closed that fd under its watch and ext_fd is a
-		// new file under the number: the old watch can never fire.
+		// new file under the number: the old watch can never fire. A
+		// tombstone's run that watches one fd twice holds the earlier watch
+		// itself (`earlier`): the repeat replaces it, as a live request's does.
 		held := if w.watches[ext_fd].writable { kqueue.evfilt_write } else { kqueue.evfilt_read }
 		if kqueue.change_fd_in_kqueue(w.kq, ext_fd, held, kqueue.ev_enable, unsafe { nil }) == 0 {
 			return

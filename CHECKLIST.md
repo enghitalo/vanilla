@@ -456,7 +456,7 @@ concatenates, interpolates or allocates per request. The
 - **Done:** the `vtest/` scripted client ([docs/VTEST.md](docs/VTEST.md),
   PR #113), the `tests/` e2e suites (TLS, UDS, shutdown drain, pg_async), and
   every example's tests in CI: `build_test_examples_on_linux.yml` runs all 50
-  examples, `build_test_examples_on_darwin.yml` the 29 that run on macOS.
+  examples, `build_test_examples_on_darwin.yml` the 40 that run on macOS.
   `async_watch_hangup`, `efficient_date`, `io_uring_demo` and `tiny` have
   tests ([#129](https://github.com/enghitalo/vanilla/issues/129)), and the
   `graceful_shutdown` and `request_limits` tests assert real behaviour on
@@ -667,7 +667,9 @@ None
 ```
 kqueue parity (#154, done):
   #4 (write backpressure) + #19 (read buffer / pipelining) + #21 (timeouts, max_connections)
-    → kqueue is in tests/backend_behaviors_test.v (#39, #40)
+    → kqueue is in tests/backend_behaviors_test.v (#39, #40), and runs the
+      epoll worker's suites where it has the feature (close_flush,
+      shutdown_drain, listener_gone, epoll_timeouts)
 
 TLS:
   #156 (reject tls_config where TLS isn't served, done) → #16 on more backends (#115, #142)

@@ -1,4 +1,4 @@
-// vtest build: linux
+// vtest build: !windows
 // Server.shutdown(grace_ms) drains requests PARKED on a watch (.suspend) — a
 // DB query, a timer, an upstream call — not only the ones running at that
 // instant (issue #187). Before the fix, epoll held the in-flight count only
@@ -7,7 +7,9 @@
 // `shutdown(); exit(0)` flow that response was lost. Now a parked connection
 // holds one count from its park until it resumes or closes.
 //
-// The checks, per backend (epoll; io_uring where io_uring_setup is allowed):
+// The checks, per backend (epoll; io_uring where io_uring_setup is allowed;
+// kqueue on macOS, which enforces no park deadline and parks one request per
+// watched fd, so it runs neither the deadline check nor the last one):
 //   * a handler still running is waited for (io_uring counted only posted
 //     sends, so shutdown() did not wait for it either);
 //   * shutdown() returns only once the parked response was written;
@@ -30,18 +32,16 @@
 // shutdown: a parked request must count as in flight.
 import server
 import core
+import socket
 import sync.stdatomic
 import time
 import transport
 import testkit
 import vtest
 
-#include <sys/timerfd.h>
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
-fn C.timerfd_create(clockid int, flags int) int
-fn C.timerfd_settime(fd int, flags int, new_value voidptr, old_value voidptr) int
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.close(fd int) int
@@ -117,18 +117,10 @@ fn sd_has_prefix(req []u8, prefix []u8) bool {
 	return true
 }
 
-// sd_timer is a one-shot timerfd expiring in ms (the read after readiness
-// never blocks).
+// sd_timer is a one-shot timer fd expiring in ms (the read after readiness
+// never blocks): a timerfd on Linux, testkit's stand-in elsewhere.
 fn sd_timer(ms int) int {
-	tfd := C.timerfd_create(1, 0) // 1 = CLOCK_MONOTONIC
-	if tfd < 0 {
-		return tfd
-	}
-	mut spec := [4]i64{}
-	spec[2] = i64(ms / 1000)
-	spec[3] = i64(ms % 1000) * 1_000_000
-	C.timerfd_settime(tfd, 0, unsafe { voidptr(&spec[0]) }, unsafe { nil })
-	return tfd
+	return testkit.timer_fd(ms, 0, false)
 }
 
 fn sd_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
@@ -447,7 +439,9 @@ fn check_shutdown_waits_for_pipelined_parks(backend server.IOBackend, hangup_see
 	sd_reset_parks()
 	sd_close_upstream()
 	mut sv := [2]i32{}
-	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) == 0
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	socket.set_blocking(int(sv[0]), false) // SOCK_NONBLOCK is Linux's
+	socket.set_blocking(int(sv[1]), false)
 	mut u := unsafe { sd_up }
 	stdatomic.store_i64(&u.up0, i64(sv[0]))
 	stdatomic.store_i64(&u.up1, i64(sv[1]))
@@ -496,31 +490,45 @@ fn check_shutdown_waits_for_pipelined_parks(backend server.IOBackend, hangup_see
 // --- epoll --------------------------------------------------------------------
 
 fn test_epoll_shutdown_waits_for_running() ! {
-	check_shutdown_waits_for_running(.epoll)!
+	$if linux {
+		check_shutdown_waits_for_running(.epoll)!
+	}
 }
 
 fn test_epoll_shutdown_waits_for_parked() ! {
-	check_shutdown_waits_for_parked(.epoll)!
+	$if linux {
+		check_shutdown_waits_for_parked(.epoll)!
+	}
 }
 
 fn test_epoll_shutdown_grace_bounds_parked() ! {
-	check_shutdown_grace_bounds_parked(.epoll)!
+	$if linux {
+		check_shutdown_grace_bounds_parked(.epoll)!
+	}
 }
 
 fn test_epoll_shutdown_after_parked_client_left() ! {
-	check_shutdown_after_parked_client_left(.epoll, sd_long_req, 2000)!
+	$if linux {
+		check_shutdown_after_parked_client_left(.epoll, sd_long_req, 2000)!
+	}
 }
 
 fn test_epoll_shutdown_bounded_by_park_deadline() ! {
-	check_shutdown_bounded_by_park_deadline(.epoll)!
+	$if linux {
+		check_shutdown_bounded_by_park_deadline(.epoll)!
+	}
 }
 
 fn test_epoll_shutdown_waits_for_reparked_chain() ! {
-	check_shutdown_waits_for_reparked_chain(.epoll)!
+	$if linux {
+		check_shutdown_waits_for_reparked_chain(.epoll)!
+	}
 }
 
 fn test_epoll_shutdown_waits_for_pipelined_parks() ! {
-	check_shutdown_waits_for_pipelined_parks(.epoll, true)!
+	$if linux {
+		check_shutdown_waits_for_pipelined_parks(.epoll, true)!
+	}
 }
 
 // --- io_uring -----------------------------------------------------------------
@@ -528,49 +536,98 @@ fn test_epoll_shutdown_waits_for_pipelined_parks() ! {
 // VANILLA_NO_IOURING is set, like every io_uring e2e test.
 
 fn test_iouring_shutdown_waits_for_running() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_shutdown_waits_for_running(.io_uring)!
 	}
-	check_shutdown_waits_for_running(.io_uring)!
 }
 
 fn test_iouring_shutdown_waits_for_parked() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_shutdown_waits_for_parked(.io_uring)!
 	}
-	check_shutdown_waits_for_parked(.io_uring)!
 }
 
 fn test_iouring_shutdown_grace_bounds_parked() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_shutdown_grace_bounds_parked(.io_uring)!
 	}
-	check_shutdown_grace_bounds_parked(.io_uring)!
 }
 
 fn test_iouring_shutdown_after_parked_client_left() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_shutdown_after_parked_client_left(.io_uring, sd_delay_req, 4000)!
 	}
-	check_shutdown_after_parked_client_left(.io_uring, sd_delay_req, 4000)!
 }
 
 fn test_iouring_shutdown_waits_for_reparked_chain() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_shutdown_waits_for_reparked_chain(.io_uring)!
 	}
-	check_shutdown_waits_for_reparked_chain(.io_uring)!
 }
 
 fn test_iouring_shutdown_waits_for_pipelined_parks() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_shutdown_waits_for_pipelined_parks(.io_uring, false)!
 	}
-	check_shutdown_waits_for_pipelined_parks(.io_uring, false)!
+}
+
+// --- kqueue (macOS) -----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on every OS. A parked client that leaves is seen at
+// once, as on epoll. Not here: the park deadline (not enforced on kqueue) and
+// the clients queued on one fd (one request per watched fd there).
+
+fn test_kqueue_shutdown_waits_for_running() ! {
+	$if macos {
+		check_shutdown_waits_for_running(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_shutdown_waits_for_parked() ! {
+	$if macos {
+		check_shutdown_waits_for_parked(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_shutdown_grace_bounds_parked() ! {
+	$if macos {
+		check_shutdown_grace_bounds_parked(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_shutdown_after_parked_client_left() ! {
+	$if macos {
+		check_shutdown_after_parked_client_left(unsafe { server.IOBackend(0) }, sd_long_req,
+			2000)!
+	}
+}
+
+fn test_kqueue_shutdown_waits_for_reparked_chain() ! {
+	$if macos {
+		check_shutdown_waits_for_reparked_chain(unsafe { server.IOBackend(0) })!
+	}
 }

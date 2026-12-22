@@ -1,4 +1,4 @@
-// vtest build: linux
+// vtest build: !windows
 // core.Step.close: "whatever is in `res` is flushed, then the connection is
 // closed" (vanilla#171), and so is every other "append, then close" the worker
 // does itself. All the bytes must arrive, also when the socket cannot take
@@ -24,17 +24,23 @@
 // that needs neither (vanilla#275):
 //
 //   v -cc gcc -no-parallel -d vanilla_poll -run-only 'test_poll_*' test tests/close_flush_test.v
+//
+// The kqueue worker (macOS) runs every check but three: two clients parked on
+// one fd, which it refuses (one request per watched fd), and the ConnHandler's
+// .close, since it has no takeover. core.queue_file refuses there too, so the
+// file checks send the same bytes from `res`. The timer a check parks on is
+// testkit.timer_fd: a timerfd on Linux, a socketpair end elsewhere.
 import os
 import server
 import core
 import socket
 import sync.stdatomic
+import testkit
 import time
 import transport
 import vtest
 
 #include <sys/socket.h>
-#include <sys/timerfd.h>
 #include "@VMODROOT/core/libc_shim.h"
 
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
@@ -45,8 +51,10 @@ fn C.clock_gettime(clk int, ts &C.timespec) int
 fn C.close(fd int) int
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
-fn C.timerfd_create(clockid int, flags int) int
-fn C.timerfd_settime(fd int, flags int, new_value voidptr, old_value voidptr) int
+
+// MSG_NOSIGNAL is Linux's; a macOS socket takes SO_NOSIGPIPE instead
+// (socket.set_nosigpipe).
+const cf_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
 
 const cf_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const cf_second_req = 'GET /second HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
@@ -67,6 +75,17 @@ const cf_one_close = vtest.Script{
 		send: cf_req
 	}]
 	then_eof: true
+}
+
+// cf_pair opens a socketpair with both ends non-blocking (SOCK_NONBLOCK is
+// Linux's). Returns 0, or -1.
+fn cf_pair(mut sv [2]i32) int {
+	if C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) != 0 {
+		return -1
+	}
+	socket.set_blocking(int(sv[0]), false)
+	socket.set_blocking(int(sv[1]), false)
+	return 0
 }
 
 // cf_small_sndbuf pins fd's send buffer to 4 KiB.
@@ -109,7 +128,7 @@ fn cf_assert_big(backend server.IOBackend, what string, c vtest.ConnResult, head
 fn cf_park(cont core.WakeFn) core.Handler {
 	return fn [cont] (req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 		mut sv := [2]i32{}
-		if C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0]) != 0 {
+		if cf_pair(mut sv) != 0 {
 			return .close
 		}
 		b := [u8(`x`)]!
@@ -172,7 +191,7 @@ mut:
 
 fn cf_shared_state() voidptr {
 	mut sv := [2]i32{}
-	C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK, 0, &sv[0])
+	cf_pair(mut sv)
 	return &CfShared{
 		rfd: int(sv[0])
 		wfd: int(sv[1])
@@ -246,10 +265,7 @@ fn check_pipelined_resume_close_backpressure(backend server.IOBackend) ! {
 // park, so the test sends the second request only once the first is parked.
 fn cf_delay_handler(parked &core.Counter) core.Handler {
 	return fn [parked] (req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
-		tfd := C.timerfd_create(C.CLOCK_MONOTONIC, C.TFD_NONBLOCK)
-		mut spec := [4]i64{} // itimerspec: it_interval{sec, nsec}, it_value{sec, nsec}
-		spec[3] = 100 * 1_000_000
-		C.timerfd_settime(tfd, 0, unsafe { voidptr(&spec[0]) }, unsafe { nil })
+		tfd := testkit.timer_fd(100, 0, true)
 		event_loop.watch_fd(tfd, .readable, cf_delay_close, unsafe { nil })
 		stdatomic.add_i64(&parked.n, 1)
 		return .suspend
@@ -346,12 +362,18 @@ fn cf_file_handler(file_fd int, head []u8, step core.Step, accepted &core.Counte
 
 // cf_handoffs_wanted is the number of queue_file hand-offs the worker must
 // accept for `n` handler calls: the epoll worker takes them, except in a
-// tcc build, where the slot is compiled inert.
+// tcc build, where the slot is compiled inert. No other backend does (the
+// IOBackend enum has `epoll` on Linux only).
 fn cf_handoffs_wanted(backend server.IOBackend, n i64) i64 {
 	$if tinyc {
 		return 0
 	}
-	return if backend == .epoll { n } else { 0 }
+	$if linux {
+		if backend == .epoll {
+			return n
+		}
+	}
+	return 0
 }
 
 fn check_handler_close_file_backpressure(backend server.IOBackend) ! {
@@ -613,8 +635,14 @@ fn check_half_closed_peer_sleeps_while_parked(backend server.IOBackend) ! {
 	// read at the end would crawl through tiny windows.
 	rcvbuf := i32(64 * 1024)
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &rcvbuf, u32(sizeof(i32)))
+	// transport hands back a non-blocking fd whose connect may still be in
+	// flight, and macOS refuses a send until it completed: wait for it first.
+	if !testkit.fd_wait_writable(fd, 3000) {
+		return error('${backend}: the client did not connect')
+	}
 	socket.set_blocking(fd, true)
-	if C.vanilla_send(fd, cf_req.data, u64(cf_req.len), C.MSG_NOSIGNAL) != cf_req.len {
+	socket.set_nosigpipe(fd) // no-op outside darwin
+	if C.vanilla_send(fd, cf_req.data, u64(cf_req.len), cf_msg_nosignal) != cf_req.len {
 		return error('${backend}: the request did not go out')
 	}
 	socket.shutdown_write(fd)
@@ -693,75 +721,109 @@ fn check_takeover_close_backpressure(backend server.IOBackend) ! {
 // --- epoll -------------------------------------------------------------------------
 
 fn test_epoll_resume_close() ! {
-	check_resume_close(.epoll)!
+	$if linux {
+		check_resume_close(.epoll)!
+	}
 }
 
 fn test_epoll_resume_close_backpressure() ! {
-	check_resume_close_backpressure(.epoll)!
+	$if linux {
+		check_resume_close_backpressure(.epoll)!
+	}
 }
 
 fn test_epoll_pipelined_resume_close() ! {
-	check_pipelined_resume_close(.epoll)!
+	$if linux {
+		check_pipelined_resume_close(.epoll)!
+	}
 }
 
 fn test_epoll_pipelined_resume_close_backpressure() ! {
-	check_pipelined_resume_close_backpressure(.epoll)!
+	$if linux {
+		check_pipelined_resume_close_backpressure(.epoll)!
+	}
 }
 
 fn test_epoll_resume_close_after_request_during_park() ! {
-	check_resume_close_after_request_during_park(.epoll)!
+	$if linux {
+		check_resume_close_after_request_during_park(.epoll)!
+	}
 }
 
 fn test_epoll_handler_close_backpressure() ! {
-	check_handler_close_backpressure(.epoll)!
+	$if linux {
+		check_handler_close_backpressure(.epoll)!
+	}
 }
 
 fn test_epoll_handler_close_with_read_timeout() ! {
-	check_handler_close_with_read_timeout(.epoll)!
+	$if linux {
+		check_handler_close_with_read_timeout(.epoll)!
+	}
 }
 
 fn test_epoll_handler_close_file_backpressure() ! {
-	check_handler_close_file_backpressure(.epoll)!
+	$if linux {
+		check_handler_close_file_backpressure(.epoll)!
+	}
 }
 
 fn test_epoll_close_serves_nothing_more() ! {
-	check_close_serves_nothing_more(.epoll)!
+	$if linux {
+		check_close_serves_nothing_more(.epoll)!
+	}
 }
 
 fn test_epoll_close_half_closed_peer() ! {
-	check_close_half_closed_peer(.epoll)!
+	$if linux {
+		check_close_half_closed_peer(.epoll)!
+	}
 }
 
 fn test_epoll_error_close_behind_large_response() ! {
-	check_error_close_behind_large_response(.epoll)!
+	$if linux {
+		check_error_close_behind_large_response(.epoll)!
+	}
 }
 
 fn test_epoll_suspend_without_watch_flushes() ! {
-	check_suspend_without_watch_flushes(.epoll)!
+	$if linux {
+		check_suspend_without_watch_flushes(.epoll)!
+	}
 }
 
 fn test_epoll_half_close_with_partial_request() ! {
-	check_half_close_with_partial_request(.epoll)!
+	$if linux {
+		check_half_close_with_partial_request(.epoll)!
+	}
 }
 
 fn test_epoll_close_drops_pipelined_leftover() ! {
-	check_close_drops_pipelined_leftover(.epoll)!
+	$if linux {
+		check_close_drops_pipelined_leftover(.epoll)!
+	}
 }
 
 fn test_epoll_close_with_partial_behind() ! {
-	check_close_with_partial_behind(.epoll)!
+	$if linux {
+		check_close_with_partial_behind(.epoll)!
+	}
 }
 
 fn test_epoll_half_closed_peer_sleeps_while_parked() ! {
-	check_half_closed_peer_sleeps_while_parked(.epoll)!
+	$if linux {
+		check_half_closed_peer_sleeps_while_parked(.epoll)!
+	}
 }
 
 fn test_epoll_takeover_close_backpressure() ! {
-	$if tinyc {
-		eprintln('[test] takeover is inert under tcc; skipping')
-		return
+	$if linux {
+		$if tinyc {
+			eprintln('[test] takeover is inert under tcc; skipping')
+			return
+		}
+		check_takeover_close_backpressure(.epoll)!
 	}
-	check_takeover_close_backpressure(.epoll)!
 }
 
 // --- io_uring ----------------------------------------------------------------------
@@ -775,104 +837,225 @@ fn iou_skip() bool {
 }
 
 fn test_iouring_resume_close() ! {
-	if iou_skip() {
-		return
+	$if linux {
+		if iou_skip() {
+			return
+		}
+		check_resume_close(.io_uring)!
 	}
-	check_resume_close(.io_uring)!
 }
 
 fn test_iouring_resume_close_backpressure() ! {
-	if iou_skip() {
-		return
+	$if linux {
+		if iou_skip() {
+			return
+		}
+		check_resume_close_backpressure(.io_uring)!
 	}
-	check_resume_close_backpressure(.io_uring)!
 }
 
 fn test_iouring_pipelined_resume_close() ! {
-	if iou_skip() {
-		return
+	$if linux {
+		if iou_skip() {
+			return
+		}
+		check_pipelined_resume_close(.io_uring)!
 	}
-	check_pipelined_resume_close(.io_uring)!
 }
 
 fn test_iouring_resume_close_after_request_during_park() ! {
-	if iou_skip() {
-		return
+	$if linux {
+		if iou_skip() {
+			return
+		}
+		check_resume_close_after_request_during_park(.io_uring)!
 	}
-	check_resume_close_after_request_during_park(.io_uring)!
 }
 
 fn test_iouring_close_serves_nothing_more() ! {
-	if iou_skip() {
-		return
+	$if linux {
+		if iou_skip() {
+			return
+		}
+		check_close_serves_nothing_more(.io_uring)!
 	}
-	check_close_serves_nothing_more(.io_uring)!
 }
 
 // --- poll (-d vanilla_poll) --------------------------------------------------------
 
 fn test_poll_handler_close_backpressure() ! {
-	$if vanilla_poll ? {
-		check_handler_close_backpressure(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_handler_close_backpressure(.poll)!
+		}
 	}
 }
 
 fn test_poll_handler_close_with_read_timeout() ! {
-	$if vanilla_poll ? {
-		check_handler_close_with_read_timeout(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_handler_close_with_read_timeout(.poll)!
+		}
 	}
 }
 
 fn test_poll_handler_close_file_backpressure() ! {
-	$if vanilla_poll ? {
-		check_handler_close_file_backpressure(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_handler_close_file_backpressure(.poll)!
+		}
 	}
 }
 
 fn test_poll_close_serves_nothing_more() ! {
-	$if vanilla_poll ? {
-		check_close_serves_nothing_more(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_close_serves_nothing_more(.poll)!
+		}
 	}
 }
 
 fn test_poll_close_half_closed_peer() ! {
-	$if vanilla_poll ? {
-		check_close_half_closed_peer(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_close_half_closed_peer(.poll)!
+		}
 	}
 }
 
 fn test_poll_error_close_behind_large_response() ! {
-	$if vanilla_poll ? {
-		check_error_close_behind_large_response(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_error_close_behind_large_response(.poll)!
+		}
 	}
 }
 
 fn test_poll_suspend_without_watch_flushes() ! {
-	$if vanilla_poll ? {
-		check_suspend_without_watch_flushes(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_suspend_without_watch_flushes(.poll)!
+		}
 	}
 }
 
 fn test_poll_half_close_with_partial_request() ! {
-	$if vanilla_poll ? {
-		check_half_close_with_partial_request(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_half_close_with_partial_request(.poll)!
+		}
 	}
 }
 
 fn test_poll_close_drops_pipelined_leftover() ! {
-	$if vanilla_poll ? {
-		check_close_drops_pipelined_leftover(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_close_drops_pipelined_leftover(.poll)!
+		}
 	}
 }
 
 fn test_poll_close_with_partial_behind() ! {
-	$if vanilla_poll ? {
-		check_close_with_partial_behind(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_close_with_partial_behind(.poll)!
+		}
 	}
 }
 
 fn test_poll_half_closed_peer_sleeps_while_parked() ! {
-	$if vanilla_poll ? {
-		check_half_closed_peer_sleeps_while_parked(.poll)!
+	$if linux {
+		$if vanilla_poll ? {
+			check_half_closed_peer_sleeps_while_parked(.poll)!
+		}
+	}
+}
+
+// --- kqueue (macOS) ----------------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on every OS. Not here: the two pipelined checks (the
+// kqueue worker parks one request per watched fd) and the takeover one.
+
+fn test_kqueue_resume_close() ! {
+	$if macos {
+		check_resume_close(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_resume_close_backpressure() ! {
+	$if macos {
+		check_resume_close_backpressure(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_resume_close_after_request_during_park() ! {
+	$if macos {
+		check_resume_close_after_request_during_park(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_handler_close_backpressure() ! {
+	$if macos {
+		check_handler_close_backpressure(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_handler_close_with_read_timeout() ! {
+	$if macos {
+		check_handler_close_with_read_timeout(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_handler_close_file_backpressure() ! {
+	$if macos {
+		check_handler_close_file_backpressure(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_close_serves_nothing_more() ! {
+	$if macos {
+		check_close_serves_nothing_more(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_close_half_closed_peer() ! {
+	$if macos {
+		check_close_half_closed_peer(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_error_close_behind_large_response() ! {
+	$if macos {
+		check_error_close_behind_large_response(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_suspend_without_watch_flushes() ! {
+	$if macos {
+		check_suspend_without_watch_flushes(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_half_close_with_partial_request() ! {
+	$if macos {
+		check_half_close_with_partial_request(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_close_drops_pipelined_leftover() ! {
+	$if macos {
+		check_close_drops_pipelined_leftover(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_close_with_partial_behind() ! {
+	$if macos {
+		check_close_with_partial_behind(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_half_closed_peer_sleeps_while_parked() ! {
+	$if macos {
+		check_half_closed_peer_sleeps_while_parked(unsafe { server.IOBackend(0) })!
 	}
 }

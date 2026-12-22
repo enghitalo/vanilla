@@ -1,4 +1,4 @@
-// vtest build: linux
+// vtest build: !windows
 // End-to-end demonstration that offloading argon2 (offload_nix.c.v) removes the
 // head-of-line blocking a synchronous verify would cause. Driven over real
 // sockets via vtest; see docs/VTEST.md.
@@ -15,6 +15,9 @@
 // /protected waits the whole verify. Under the shipped offload handler the worker
 // parks the login and answers /protected immediately. We assert on the ratio
 // (machine-independent) plus a floor/ceiling.
+//
+// Per backend: epoll on Linux, kqueue on macOS (the offload parks the login on
+// a pipe, which both workers watch).
 module main
 
 import server
@@ -86,13 +89,13 @@ fn measure_protected_tail(cfg server.ServerConfig, protected_req []u8) !i64 {
 	return elapsed
 }
 
-fn test_offload_prevents_head_of_line_blocking() ! {
+fn check_offload_prevents_head_of_line_blocking(backend server.IOBackend) ! {
 	protected_req := hol_protected_req()
 
 	// Naive synchronous verify: the single worker is stuck in argon2, so
 	// /protected waits the whole login.
 	sync_ms := measure_protected_tail(server.ServerConfig{
-		io_multiplexing: .epoll
+		io_multiplexing: backend
 		workers:         1
 		handler:         hol_sync_handler
 	}, protected_req)!
@@ -100,7 +103,7 @@ fn test_offload_prevents_head_of_line_blocking() ! {
 	// The shipped handler + offload pool: the worker parks the login and serves
 	// /protected immediately.
 	offload_ms := measure_protected_tail(server.ServerConfig{
-		io_multiplexing: .epoll
+		io_multiplexing: backend
 		workers:         1
 		handler:         handle
 		make_state:      make_auth_state
@@ -111,4 +114,18 @@ fn test_offload_prevents_head_of_line_blocking() ! {
 	// /protected dramatically faster while a login is in flight.
 	assert offload_ms < sync_ms, 'offload (${offload_ms}ms) must beat sync (${sync_ms}ms)'
 	assert offload_ms * 4 < sync_ms, 'offload should be dramatically faster: offload=${offload_ms}ms vs sync=${sync_ms}ms'
+}
+
+fn test_epoll_offload_prevents_head_of_line_blocking() ! {
+	$if linux {
+		check_offload_prevents_head_of_line_blocking(.epoll)!
+	}
+}
+
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the cast keeps
+// this file compiling on every OS.
+fn test_kqueue_offload_prevents_head_of_line_blocking() ! {
+	$if macos {
+		check_offload_prevents_head_of_line_blocking(unsafe { server.IOBackend(0) })!
+	}
 }
