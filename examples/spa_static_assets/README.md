@@ -152,7 +152,7 @@ This module stays flat on RAM under load for two reasons:
 - **Lookup key is a zero-copy view** — routing builds the asset key as a
   non-owning `tos` view straight into the request buffer
   (`key := tos(&buf[rs], rel_len)`, never retained — see
-  [`static_assets/static_assets.v:392`](../../static_assets/static_assets.v)),
+  [`static_assets/static_assets.v:396`](../../static_assets/static_assets.v)),
   not an allocating `substr`, so routing costs no per-request allocation.
 
 A hand-rolled handler that builds its key with `route[8..]` instead would
