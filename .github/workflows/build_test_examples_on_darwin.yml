@@ -35,31 +35,50 @@ jobs:
       fail-fast: false # Continue other jobs if one fails
       matrix:
         folder:
-          # async_watch_hangup (on_worker_start) and efficient_date (a hard-coded
-          # `io_multiplexing: .epoll`) are Linux-only: they run in the Linux lane.
+          # Every example of the Linux lane that builds and passes on kqueue.
+          # The ones that stay Linux-only:
+          #   - async_date_timerfd, async_fan_out, async_multi_watch,
+          #     async_time_limit, async_timer, efficient_date: their timers are
+          #     timerfds, and main() hard-codes `io_multiplexing: .epoll`;
+          #   - async_incremental_read: a hard-coded `.epoll` (a pipe, no timer);
+          #   - async_watch_hangup, logging: on_worker_start, timerfds, a
+          #     hard-coded `.epoll`;
+          #   - https_upstream: on_worker_start (the pool's maintenance timer)
+          #     and park deadlines; its e2e test is `vtest build: linux`;
+          #   - mesh: its three e2e tests are `$if linux` (the proxy parks
+          #     several requests on one upstream fd, and names `.epoll`);
+          #   - pg_transactions: its backoff waits are timerfds, which its e2e
+          #     test counts in /proc/self/fd.
+          - examples/async_db_pg/src # the handler tests; its e2e test (fake PostgreSQL) needs on_worker_start: Linux-only
           - examples/async_pipe/src
           - examples/async_sse # tcc here: the handler tests and the 501; the push job runs the stream
-          - examples/auth/src # its argon2-offload e2e test is Linux-only (vtest build: linux)
+          - examples/auth/src # its argon2-offload e2e test runs on kqueue too
           - examples/chunked_streaming/src
           - examples/compression/src
           - examples/conformance/src
           - examples/cookies_sessions/src
+          - examples/cors/src
           - examples/csrf/src
           - examples/database/src
           - examples/date_header/src
           - examples/etag/src
+          - examples/graceful_shutdown/src
           - examples/hexagonal/src
           - examples/http2_cleartext/src # tcc here: the 501 fallback and the pure-bytes tests; the takeover job runs the rest
+          - examples/https/src # the handler, built on the TLS stub; over TLS in the `tls` job below
           - examples/io_uring_demo/src
           - examples/ip_block/src
+          - examples/json_api/src
           - examples/middleware/src
           - examples/observability/src
+          - examples/per_server_workers/src # the handlers; the pool-size tests name `.epoll` and `.io_uring`
           - examples/proxy_aware/src
+          - examples/rate_limit/src
           - examples/redirects/src
           - examples/request_limits/src # max_connections and the timeouts, which kqueue enforces since #154
           - examples/router/src
           - examples/security_headers/src
-          # - examples/simple/src
+          - examples/simple/src
           - examples/simple2/src
           - examples/simple3/src
           - examples/spa_static_assets/src
@@ -132,6 +151,10 @@ jobs:
   # behaviour suite (its test_kqueue_* functions: pipelining, framing,
   # max_connections, the read and idle timeouts, half-close, graceful
   # shutdown), then requests parked on a watch, and the acceptor out of fds.
+  # Then the suites written against the epoll worker that the kqueue worker
+  # runs as well (their test_kqueue_* functions; each file says which checks
+  # stay Linux-only, and why): a response flushed before a close, the shutdown
+  # drain, the acceptor whose listener is gone, and the reaping edge cases.
   # vtest has no client-side timeouts, so a liveness regression hangs instead
   # of failing: the time limit is the backstop.
   backend-behaviors:
@@ -161,6 +184,29 @@ jobs:
         shell: bash
         run: |
           v test tests/accept_starved_test.v
+      # One step each, so a failure or a hang names its suite.
+      - name: Flush before close on kqueue
+        shell: bash
+        run: |
+          v test tests/close_flush_test.v
+      - name: Shutdown drain on kqueue
+        shell: bash
+        run: |
+          v test tests/shutdown_drain_test.v
+      - name: Listener gone on kqueue
+        shell: bash
+        run: |
+          v test tests/listener_gone_test.v
+      - name: Reaping edge cases on kqueue
+        shell: bash
+        run: |
+          v test tests/epoll_timeouts_test.v
+      # The timer the suites above park on (a timerfd on Linux, a fed
+      # socketpair here).
+      - name: Test testkit/timer_test.v
+        shell: bash
+        run: |
+          v test testkit/timer_test.v
       # transport/ has macOS-only behaviour of its own: SIGPIPE goes to the
       # process there, and inet_pton takes an IPv6 zone.
       - name: Test transport/
