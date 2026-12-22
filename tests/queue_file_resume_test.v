@@ -330,19 +330,41 @@ fn check_no_region_from_queued_waiters(backend server.IOBackend) ! {
 	assert accepted == 0, 'queue_file accepted ${accepted} hand-off(s) from a queued continuation'
 }
 
+// qr_read_n reads n bytes off fd (fewer if the peer closes or 10 s pass).
+fn qr_read_n(fd int, n int) []u8 {
+	mut acc := []u8{len: n}
+	mut have := 0
+	sw := time.new_stopwatch()
+	for have < n && sw.elapsed().milliseconds() < 10000 {
+		k := C.vanilla_recv(fd, unsafe { &acc[have] }, u64(n - have), C.MSG_DONTWAIT)
+		if k > 0 {
+			have += k
+		} else if k == 0 || (C.errno != C.EAGAIN && C.errno != C.EWOULDBLOCK && C.errno != C.EINTR) {
+			break
+		} else {
+			time.sleep(time.millisecond)
+		}
+	}
+	return acc[..have]
+}
+
 // qr_read_big reads GET /big's answer off fd, after `before` (the answer of
 // the request ahead of it), and says what is wrong with it ('' if nothing).
 fn qr_read_big(fd int, before string) string {
-	got := testkit.fd_read_until(fd, qr_fin, 10000)
 	want_len := before.len + qr_big_head.len + qr_big_len
+	got := qr_read_n(fd, want_len)
 	if got.len != want_len {
 		return '${got.len} bytes of ${want_len}'
 	}
-	if !got.starts_with(before + qr_big_head + qr_body) {
-		return 'starts with ${got#[..before.len + qr_big_head.len + qr_body.len]}'
+	head_len := before.len + qr_big_head.len + qr_body.len
+	if got[..head_len].bytestr() != before + qr_big_head + qr_body {
+		return 'starts with ${got[..head_len].bytestr()}'
 	}
-	if !got.ends_with(qr_fin) {
-		return 'ends with ${got#[-16..]}'
+	if got[got.len - qr_fin.len..].bytestr() != qr_fin {
+		return 'ends with ${got[got.len - 16..].bytestr()}'
+	}
+	if !got[head_len..got.len - qr_fin.len].all(it == `z`) {
+		return 'foreign bytes inside the region'
 	}
 	return ''
 }
