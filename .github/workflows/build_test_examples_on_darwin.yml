@@ -362,6 +362,12 @@ jobs:
         run: |
           v -cc clang test tests/queue_file_test.v
           v -cc clang test tests/expect_100_file_test.v
+      # No region from a call that is no handler call: a park deadline's
+      # continuation, a queued waiter's, a clientless watch's.
+      - name: The hand-off outside handler calls on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/queue_file_resume_test.v
       - name: Behaviour suite on kqueue, with the hand-off live
         shell: bash
         run: |
