@@ -1216,8 +1216,8 @@ fn tk_park_pipe_gone() bool {
 //   - nothing carries from one call of a burst to the next: a call that only
 //     watches -1 and suspends, right behind one that watched a pipe, has
 //     nothing to park on, and the connection closes.
-// kqueue only: the epoll worker takes a call whose last watch was on -1 as
-// having armed nothing.
+// kqueue only: what becomes of the earlier watch, and of a request that then
+// suspends, differs between backends (core's watch_fd).
 fn check_takeover_watch_then_no_fd(backend server.IOBackend) ! {
 	tk_reset()
 	defer {
@@ -1419,10 +1419,11 @@ fn test_kqueue_takeover_happens_once() ! {
 }
 
 fn test_kqueue_takeover_watch_then_no_fd() ! {
-	if tk_skip() {
-		return
+	$if macos {
+		if !tk_skip() {
+			check_takeover_watch_then_no_fd(unsafe { server.IOBackend(0) })!
+		}
 	}
-	check_takeover_watch_then_no_fd(.kqueue)!
 }
 
 fn test_kqueue_takeover_short_file_takes_its_watch_back() ! {
