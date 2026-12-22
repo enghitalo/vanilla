@@ -287,7 +287,7 @@ jobs:
       - name: Server push on kqueue
         shell: bash
         run: |
-          v -cc clang test tests/conn_push_test.v
+          v -cc clang test tests/conn_push_test.v server/push_darwin_test.v
       # -gc none frees nothing, so an allocation per post would show in the
       # heap: the suite's last check only runs there.
       - name: Server push under -gc none (no allocation per post)

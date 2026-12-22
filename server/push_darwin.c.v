@@ -207,6 +207,19 @@ fn (mut w KqWorker) on_wake_timer(conn_id u64, udata u64) {
 //             unless a flush is already waiting on EVFILT_WRITE, which sends it.
 // Skipped (false) for a connection that is closing (close_after_flush) or not
 // taken over (a subscription whose takeover never happened).
+//
+// A wake fn is the only app code that runs while its connection is parked
+// (resume unparks first; handlers and ConnHandlers run unparked), so its
+// watch calls are the only ones that can end that park under it:
+//   • it closed the fd the connection is parked on and watches the number,
+//     which is another file's now: the worker finds the file gone and closes
+//     whoever was parked on it (retire_stale), this connection included.
+//     Nothing of it is touched after that (wake_closed_conn);
+//   • its watches left the park without one (it watched the park's fd, then
+//     another: the second watch ends the first, and the second is ended
+//     below; or its re-arm was refused): nothing would resume the
+//     connection, so it ends as for .close.
+@[direct_array_access]
 fn (mut w KqWorker) deliver_wake(fd int, mut cs KqConn, reason core.WakeReason, tag u64, data voidptr, data_len int) bool {
 	if cs.wake_fn == unsafe { nil } || cs.takeover == unsafe { nil } || cs.close_after_flush {
 		return false
@@ -224,16 +237,30 @@ fn (mut w KqWorker) deliver_wake(fd int, mut cs KqConn, reason core.WakeReason, 
 	core.set_queue_file_allowed(false) // no file from a wake fn: it writes its bytes
 	step := call_wake(cs.wake_fn, mut cs.write_buf, fd, false, cs.sub_state, w.state, mut el)
 	core.set_queue_file_allowed(true)
+	w.drop_queued_takeover()
+	if unsafe { voidptr(w.conns[fd]) != voidptr(cs) } {
+		// The slot holds the dead mark: a watch of the wake fn closed the
+		// connection. (A connection's first event comes from the loop, never
+		// from inside this call, so no other state can be in the slot.)
+		w.wake_closed_conn(fd, mut cs, el.last_watched)
+		return true
+	}
 	if el.last_watched >= 0 && el.last_watched != cs.awaiting_fd {
 		// A wake fn does not park: tear down a watch it armed.
 		w.drop_watch(el.last_watched, fd)
 	}
-	w.drop_queued_takeover()
-	if step == .close {
-		if cs.awaiting_fd >= 0 {
+	mut ending := step == .close
+	if cs.awaiting_fd >= 0 {
+		if ending {
 			w.drop_watch(cs.awaiting_fd, fd)
+		} else {
+			ending = !w.holds_watch(cs.awaiting_fd, fd)
+		}
+		if ending {
 			w.park(mut cs, -1)
 		}
+	}
+	if ending {
 		w.begin_close(mut cs)
 		w.end_burst(fd, mut cs)
 		return true
@@ -246,6 +273,39 @@ fn (mut w KqWorker) deliver_wake(fd int, mut cs KqConn, reason core.WakeReason, 
 		w.close_conn(fd, mut cs)
 	}
 	return true
+}
+
+// wake_closed_conn is deliver_wake's end when a watch of the wake fn closed
+// the connection it ran for. close_conn has done everything a close does, so
+// the connection is not closed, flushed or counted again. What is left is
+// what the wake fn did afterwards, with a state that is in the pool by then:
+// a watch it armed in the connection's name ends (on a caller-owned fd it
+// stays as a tombstone, as any closed connection's does), and the bytes it
+// appended go, with a buffer they grew past kq_write_buf_keep. Its fd number
+// is not touched: it is closed, and may be another connection's already. A
+// subscribe or wake_after after the close was refused (the dead mark). Out of
+// line: only an app that closes a watched fd gets here.
+@[noinline]
+fn (mut w KqWorker) wake_closed_conn(fd int, mut cs KqConn, armed int) {
+	if armed >= 0 {
+		w.drop_watch(armed, fd)
+	}
+	unsafe {
+		cs.write_buf.len = 0
+	}
+	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, if w.tls_cfg == unsafe { nil } {
+		kq_write_buf_cap
+	} else {
+		kq_tls_write_buf_cap
+	})
+}
+
+// holds_watch reports whether connection fd still has a watch on ext_fd, the
+// fd it is parked on: as the head there, or queued behind it.
+@[direct_array_access]
+fn (w &KqWorker) holds_watch(ext_fd int, fd int) bool {
+	return ext_fd < w.watches.len
+		&& (w.watches[ext_fd].client_fd == fd || w.queued_slot(ext_fd, fd) >= 0)
 }
 
 // drain_mailbox delivers up to kq_mailbox_drain_max posts, in order. A post
