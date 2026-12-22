@@ -27,6 +27,7 @@ import vtest
 
 #include <netinet/tcp.h>
 #include <signal.h>
+#include <sys/socket.h>
 
 struct C.linger {
 	l_onoff  int
@@ -34,9 +35,11 @@ struct C.linger {
 }
 
 fn C.signal(sig int, handler voidptr) voidptr
+fn C.shutdown(fd int, how int) int
 
-// Every request path is 4 bytes: `/big`, `/pad`, or `/NNN`, which the handler
-// echoes as the body, so the client can check the order of the answers.
+// Every request path is 4 bytes: `/big`, `/pad`, `/snd`, `/nap`, or `/NNN`,
+// which the handler echoes as the body, so the client can check the order of
+// the answers.
 const tp_ok_head = 'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\n'.bytes()
 // GET /big answers with a body larger than loopback can absorb while the
 // client is not reading: the handler pins the server socket's send buffer
@@ -54,6 +57,18 @@ const tp_big_sndbuf = 32 * 1024
 const tp_pad_req = 'GET /pad HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const tp_sol_tls = 282
 const tp_tls_rx_expect_no_pad = 4
+// GET /snd answers `/snd` after pinning the server socket's send buffer as
+// /big does: the small answers that follow then fill it.
+const tp_snd_req = 'GET /snd HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+// GET /nap answers `/nap` after keeping the worker busy this long: what the
+// other connections send meanwhile is all there when it next looks at them.
+const tp_nap_req = 'GET /nap HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const tp_nap = time.Duration(300 * time.millisecond)
+// check_tls_short_record_parked_then_more: bursts of small requests, each
+// answered in one TLS record of a few KiB (well under the 16 KiB a record
+// holds), and enough of them to fill the pinned socket buffers several times.
+const tp_short_bursts = 60
+const tp_short_burst_reqs = 50
 // Hang backstop for the openssl client only (see the header).
 const tp_backstop = time.Duration(5 * time.second)
 // Every exchange below completes in milliseconds on loopback (the big
@@ -76,6 +91,12 @@ fn tp_handler(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut e
 			vmemset(&res[old], `x`, tp_big_len)
 		}
 		return .done
+	}
+	if req.len > 5 && req[5] == `n` { // GET /nap
+		time.sleep(tp_nap)
+	} else if req.len > 5 && req[5] == `s` { // GET /snd
+		sndbuf := tp_big_sndbuf
+		C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &sndbuf, 4)
 	}
 	res << tp_ok_head
 	unsafe { res.push_many(&req[4], 4) } // the path
@@ -346,6 +367,84 @@ fn check_tls_pipelined_behind_parked(backend server.IOBackend, same_write bool) 
 	assert elapsed < tp_bound_ms, 'took ${elapsed}ms'
 }
 
+// A short TLS record that cannot go out yet (WANT_WRITE) is finished as it
+// is, though more answers were appended behind it before the socket took it.
+// Mbed TLS must then be called again with the length it holds: called with
+// all that is pending by then, it flushes the record and reports the larger
+// count as sent, and the difference never reaches the client. The client
+// sends bursts of small requests without reading: each is answered in a
+// record of a few KiB, until the socket buffers (pinned small on both sides)
+// are full and one stays parked while the later bursts are answered behind
+// it. Then the client reads: every answer, in order. (A worker that stops
+// reading while a write is parked answers the later bursts after it instead:
+// the same bytes.)
+fn check_tls_short_record_parked_then_more(backend server.IOBackend) ! {
+	mut h := tp_start(backend, server.Limits{})!
+	defer {
+		h.stop()
+	}
+	mut c := tp_dial(h.port())!
+	defer {
+		tp_close(mut c)
+	}
+	tp_slow_reader(c)
+	c.write(tp_snd_req)!
+	snd := tp_read_n(mut c, tp_ok_head.len + 4)
+	assert snd.len == tp_ok_head.len + 4 && snd[tp_ok_head.len..] == '/snd'.bytes(), 'got: ${snd.bytestr()}'
+	mut want := []u8{}
+	for b in 0 .. tp_short_bursts {
+		mut burst := []u8{}
+		for i in 0 .. tp_short_burst_reqs {
+			n := (b * tp_short_burst_reqs + i) % 1000
+			burst << tp_req(n)
+			want << tp_resp(n)
+		}
+		c.write(burst)!
+		time.sleep(2 * time.millisecond) // one burst read at a time: short records
+	}
+	time.sleep(tp_park_wait) // not reading: a record is parked, the rest behind it
+	sw := time.new_stopwatch()
+	got := tp_read_n(mut c, want.len)
+	elapsed := sw.elapsed().milliseconds()
+	assert got.len == want.len, '${got.len} of ${want.len} bytes of answers arrived: a parked record was finished with a length that was not its own'
+	assert got == want, 'every answer must arrive once, in order'
+	assert elapsed < tp_bound_ms, 'took ${elapsed}ms'
+}
+
+// Two requests in two TLS records, then the client's FIN, all of it waiting
+// when the worker next looks at the connection (it was busy in another
+// connection's handler): both are answered before the close. The socket
+// reports its end of file with that one event, but the stream ends where the
+// session says: a worker that took the socket's EOF for it after the first
+// record would answer one request and drop the other.
+fn check_tls_records_then_fin_in_one_event(backend server.IOBackend) ! {
+	mut h := tp_start(backend, server.Limits{})!
+	defer {
+		h.stop()
+	}
+	mut busy := tp_dial(h.port())!
+	defer {
+		tp_close(mut busy)
+	}
+	mut c := tp_dial(h.port())!
+	defer {
+		tp_close(mut c)
+	}
+	busy.write(tp_nap_req)!
+	time.sleep(tp_nap / 3) // the worker is in the nap
+	c.write(tp_req(1))!
+	c.write(tp_req(2))!
+	C.shutdown(c.handle, C.SHUT_WR)
+	want := tp_resps(1, 2)
+	sw := time.new_stopwatch()
+	got := tp_read_n(mut c, want.len)
+	elapsed := sw.elapsed().milliseconds()
+	assert got == want, 'both requests sent before the FIN must be answered, got: ${got.bytestr()}'
+	assert elapsed < tp_bound_ms, 'took ${elapsed}ms'
+	nap := tp_read_n(mut busy, tp_ok_head.len + 4)
+	assert nap.len == tp_ok_head.len + 4 && nap[tp_ok_head.len..] == '/nap'.bytes(), 'got: ${nap.bytestr()}'
+}
+
 // A partial request pipelined behind a complete one gets its own read
 // deadline, armed when the burst ends, not the accept-time one the first
 // request ran on. The client waits half the budget before sending, then
@@ -572,6 +671,38 @@ fn test_epoll_tls_ktls_rx_no_pad_is_opt_in() ! {
 		$if vanilla_tls ? {
 			check_tls_ktls_rx_no_pad(.epoll, false)!
 			check_tls_ktls_rx_no_pad(.epoll, true)!
+		}
+	}
+}
+
+fn test_kqueue_tls_short_record_parked_then_more() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_tls_short_record_parked_then_more(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_epoll_tls_short_record_parked_then_more() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_short_record_parked_then_more(.epoll)!
+		}
+	}
+}
+
+fn test_kqueue_tls_records_then_fin_in_one_event() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_tls_records_then_fin_in_one_event(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_epoll_tls_records_then_fin_in_one_event() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_records_then_fin_in_one_event(.epoll)!
 		}
 	}
 }

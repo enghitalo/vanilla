@@ -52,6 +52,7 @@ $if linux {
 }
 
 #include <sys/socket.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -88,6 +89,14 @@ const ta_expect_head = 'POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExp
 // How long a client that stops reading waits for the worker to park (only
 // reaching the park depends on it).
 const ta_park_wait = time.Duration(200 * time.millisecond)
+// GET /nap answers ta_ok after keeping the worker busy this long: what the
+// other connections send meanwhile is all there when it next looks at them.
+const ta_nap = time.Duration(300 * time.millisecond)
+// check_tls_upload_tail_in_its_own_record: the last two TLS records of the
+// upload. The first is shorter than any read the worker makes while it
+// drains a body, so that read comes back short.
+const ta_tail_first = 1000
+const ta_tail_last = 10
 
 // TaShared is what the handlers and the test thread share: atomics, and the
 // push registry under its mutex.
@@ -168,6 +177,11 @@ fn ta_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 	}
 	if ta_prefix(req, 'GET /id ') {
 		ta_id_report(mut out, event_loop.conn_id(), client_fd)
+		return .done
+	}
+	if ta_prefix(req, 'GET /nap ') {
+		time.sleep(ta_nap)
+		core.append_str(mut out, ta_ok)
 		return .done
 	}
 	if ta_prefix(req, 'GET /hang ') {
@@ -306,6 +320,28 @@ fn ta_slow_dial(port int) !&openssl.SSLConn {
 	small := 32 * 1024
 	C.setsockopt(c.handle, C.SOL_SOCKET, C.SO_RCVBUF, &small, 4)
 	return c
+}
+
+// ta_write_together writes `first` and `last`, one TLS record each, so that
+// they reach the server in the same segment. On Linux they are corked. On
+// macOS the cork is TCP_NOPUSH, and clearing it sends nothing (what it holds
+// would wait for a timer): `last`, written after it is cleared, carries
+// `first` along.
+fn ta_write_together(mut c openssl.SSLConn, first []u8, last []u8) ! {
+	mut v := 1
+	$if macos {
+		C.setsockopt(c.handle, C.IPPROTO_TCP, C.TCP_NOPUSH, &v, sizeof(v))
+		c.write(first)!
+		v = 0
+		C.setsockopt(c.handle, C.IPPROTO_TCP, C.TCP_NOPUSH, &v, sizeof(v))
+		c.write(last)!
+	} $else {
+		C.setsockopt(c.handle, C.IPPROTO_TCP, C.TCP_CORK, &v, sizeof(v))
+		c.write(first)!
+		c.write(last)!
+		v = 0
+		C.setsockopt(c.handle, C.IPPROTO_TCP, C.TCP_CORK, &v, sizeof(v))
+	}
 }
 
 // ta_close_wait closes the last GET /wait pipe's write end.
@@ -593,6 +629,68 @@ fn check_tls_parked_then_pipelined_then_fin(backend server.IOBackend) ! {
 		ta_close_wait()
 		assert open == 1, 'ktls=${ktls}: the connection closed while answers were owed'
 		assert got == ta_waited + ta_ok, 'ktls=${ktls}: got ${got}'
+	}
+}
+
+// The same, with two requests in two TLS records before the FIN, and all of
+// it waiting when the worker next looks at the parked connection (it was
+// busy in another connection's handler): both are kept and answered when the
+// park ends. The socket reports its end of file with that one event, but a
+// session hands out one record per read: a worker that stopped at the first
+// one, taking the socket's EOF for the stream's, would lose the second.
+fn check_tls_parked_then_two_records_then_fin(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_dial(h.port())!
+		mut busy := ta_dial(h.port())!
+		c.write_string('GET /wait HTTP/1.1\r\nHost: x\r\n\r\n')!
+		time.sleep(50 * time.millisecond) // parked
+		busy.write_string('GET /nap HTTP/1.1\r\nHost: x\r\n\r\n')!
+		time.sleep(ta_nap / 3) // the worker is in the nap
+		c.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		c.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		C.shutdown(c.handle, C.SHUT_WR)
+		napped := ta_read_n(mut busy, ta_ok.len) // the nap is over
+		time.sleep(50 * time.millisecond) // read while parked
+		mut s := unsafe { ta }
+		one := u8(1)
+		C.vanilla_write(int(stdatomic.load_i64(&s.wait_w)), &one, 1) // the park ends
+		got := ta_read_until_close(mut c)
+		busy.shutdown() or {}
+		h.stop()
+		ta_close_wait()
+		assert napped == ta_ok, 'ktls=${ktls}: got ${napped}'
+		assert got == ta_waited + ta_ok + ta_ok, 'ktls=${ktls}: got ${got}'
+	}
+}
+
+// The last bytes of a streamed upload in a TLS record of their own, sent
+// with the short record before it: the session takes both from the socket in
+// one read, hands out the first, and the read of it comes back short. That
+// is not an empty socket: the second record is already inside the session,
+// and nothing more will arrive to raise an event for it. The worker must ask
+// the session until it has nothing, or the upload never completes.
+fn check_tls_upload_tail_in_its_own_record(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_dial(h.port())!
+		c.write_string('POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: ${ta_upload_len}\r\n\r\n')!
+		chunk := []u8{len: 64 * 1024, init: `u`}
+		bulk := ta_upload_len - ta_tail_first - ta_tail_last
+		mut sent := 0
+		for sent < bulk {
+			n := if bulk - sent < chunk.len { bulk - sent } else { chunk.len }
+			sent += c.write(chunk[..n])!
+		}
+		time.sleep(100 * time.millisecond) // the worker has drained it all
+		sw := time.new_stopwatch()
+		ta_write_together(mut c, chunk[..ta_tail_first], chunk[..ta_tail_last])!
+		got := ta_read_n(mut c, ta_up.len)
+		elapsed := sw.elapsed().milliseconds()
+		c.shutdown() or {}
+		h.stop()
+		assert got == ta_up, 'ktls=${ktls}: the upload was not answered (${elapsed}ms), got ${got}'
+		assert elapsed < 3000, 'ktls=${ktls}: took ${elapsed}ms'
 	}
 }
 
@@ -950,5 +1048,29 @@ fn test_epoll_tls_large_upload_and_expect_100() ! {
 fn test_epoll_tls_conn_id_names_the_connection() ! {
 	$if linux {
 		check_tls_conn_id_names_the_connection(.epoll)!
+	}
+}
+
+fn test_kqueue_tls_parked_then_two_records_then_fin() ! {
+	$if macos {
+		check_tls_parked_then_two_records_then_fin(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_epoll_tls_parked_then_two_records_then_fin() ! {
+	$if linux {
+		check_tls_parked_then_two_records_then_fin(.epoll)!
+	}
+}
+
+fn test_kqueue_tls_upload_tail_in_its_own_record() ! {
+	$if macos {
+		check_tls_upload_tail_in_its_own_record(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_epoll_tls_upload_tail_in_its_own_record() ! {
+	$if linux {
+		check_tls_upload_tail_in_its_own_record(.epoll)!
 	}
 }

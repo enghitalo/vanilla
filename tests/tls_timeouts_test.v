@@ -33,8 +33,16 @@ import tls
 import vtest
 
 #include <sys/socket.h>
+#include "@VMODROOT/core/libc_shim.h"
 
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
+fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
+
+// The most a TLS 1.3 alert takes as it travels: a 5-byte record header, the
+// 2-byte alert and the inner content type, padded to 16 bytes (Mbed TLS pads
+// a record's plaintext so; the kernel's kTLS does not), and a 16-byte AEAD
+// tag. A close_notify is one of these; any HTTP answer is longer.
+const tt_alert_record_len = 37
 
 const tt_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 // A request head that stops mid-header (never completes on its own) and the
@@ -173,6 +181,40 @@ fn tt_read_until_close(mut c openssl.SSLConn) string {
 		acc << buf[..n]
 	}
 	return acc.bytestr()
+}
+
+// tt_raw_until_close reads the connection's socket itself, not through the
+// TLS client, until the server closes it (or the backstop passes: the
+// caller's elapsed assert tells them apart), and returns the bytes as they
+// travelled. The TLS client must not be read from afterwards.
+fn tt_raw_until_close(mut c openssl.SSLConn) []u8 {
+	mut acc := []u8{}
+	mut buf := []u8{len: 4096}
+	for {
+		c.wait_for_read(tt_backstop) or { break }
+		k := C.vanilla_recv(c.handle, buf.data, u64(buf.len), 0) // the socket is non-blocking
+		if k > 0 {
+			acc << buf[..k]
+		} else if k == 0 || C.errno != C.EAGAIN {
+			break
+		}
+	}
+	return acc
+}
+
+// tt_only_tls_records reports whether `raw` is a whole number of TLS 1.3
+// records as a server sends them once the handshake is over (opaque type 23,
+// legacy version 3.3). Plaintext written to the socket, such as an HTTP
+// status line, is not.
+fn tt_only_tls_records(raw []u8) bool {
+	mut i := 0
+	for i < raw.len {
+		if i + 5 > raw.len || raw[i] != 23 || raw[i + 1] != 3 || raw[i + 2] != 3 {
+			return false
+		}
+		i += 5 + (int(raw[i + 3]) << 8 | int(raw[i + 4]))
+	}
+	return i == raw.len
 }
 
 // tt_stays_open waits `d` for the server to close the connection and reports
@@ -416,7 +458,11 @@ fn check_tls_idle_opt_out(backend server.IOBackend) ! {
 // A partial HTTP head over an established TLS connection is still reaped by
 // read_timeout_ms, silently — for the first request (the deadline armed at
 // accept) and for a later one (armed at its first byte; idle is opted out so
-// only the read deadline can fire).
+// only the read deadline can fire). Silently is checked on the socket itself:
+// at most a close_notify travels before the close. The plain path answers 408
+// here, and a 408 written to a TLS connection's socket is plaintext in the
+// middle of the record stream, which a TLS client only reports as a failed
+// read: read through the client, it would pass for a silent close.
 fn check_tls_partial_request(backend server.IOBackend, limits server.Limits, served_first bool) ! {
 	mut h := tt_start(backend, limits)!
 	defer {
@@ -432,9 +478,10 @@ fn check_tls_partial_request(backend server.IOBackend, limits server.Limits, ser
 	}
 	sw := time.new_stopwatch()
 	tt_write(mut c, tt_partial_head)!
-	after := tt_read_until_close(mut c)
+	raw := tt_raw_until_close(mut c)
 	elapsed := sw.elapsed().milliseconds()
-	assert after == '', 'a partial request over TLS must be closed silently, got: ${after}'
+	assert tt_only_tls_records(raw), 'a partial request over TLS must be closed silently, but ${raw.len} bytes that are not TLS records reached the socket: ${raw.bytestr()}'
+	assert raw.len <= tt_alert_record_len, 'a partial request over TLS must be closed silently, but ${raw.len} bytes of records came before the close (a close_notify is at most ${tt_alert_record_len})'
 	assert elapsed < tt_reap_bound_ms, 'partial TLS request should be reaped promptly, took ${elapsed}ms (${tt_backstop.milliseconds()}ms = not reaped)'
 }
 
