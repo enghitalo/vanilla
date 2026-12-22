@@ -339,6 +339,24 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/backend_behaviors_test.v
+      # The epoll worker's suites that run on kqueue (the lane above builds
+      # them with tcc): close_flush's file checks count the hand-offs.
+      - name: Flush before close on kqueue, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test tests/close_flush_test.v
+      - name: Shutdown drain on kqueue, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test tests/shutdown_drain_test.v
+      - name: Listener gone on kqueue, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test tests/listener_gone_test.v
+      - name: Reaping edge cases on kqueue, with the hand-off live
+        shell: bash
+        run: |
+          v -cc clang test tests/epoll_timeouts_test.v
       - name: static_assets and its example, with the hand-off live
         shell: bash
         run: |
