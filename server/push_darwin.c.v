@@ -214,11 +214,20 @@ fn (mut w KqWorker) on_wake_timer(conn_id u64, udata u64) {
 //   • it closed the fd the connection is parked on and watches the number,
 //     which is another file's now: the worker finds the file gone and closes
 //     whoever was parked on it (retire_stale), this connection included.
-//     Nothing of it is touched after that (wake_closed_conn);
+//     Nothing of it is touched after that (wake_closed_conn). Not when the
+//     fd's event is already in the batch being served (posts are delivered
+//     before a batch's events): the new watch then queues behind the park
+//     (join_watch, event_pending), and that event resumes the connection;
 //   • its watches left the park without one (it watched the park's fd, then
 //     another: the second watch ends the first, and the second is ended
 //     below; or its re-arm was refused): nothing would resume the
-//     connection, so it ends as for .close.
+//     connection, so it ends as for .close. This looks at the watch slot
+//     (holds_watch), not at the kqueue registration, so it is no guarantee:
+//     a wake fn that closes the park's fd and watches nothing, or only
+//     another fd, leaves the slot naming the connection, which stays parked
+//     on a closed file until its client leaves or its park deadline passes.
+//     That is an app error, as closing any watched fd is, and a probe of the
+//     registration on every wake of a parked connection is not worth it.
 @[direct_array_access]
 fn (mut w KqWorker) deliver_wake(fd int, mut cs KqConn, reason core.WakeReason, tag u64, data voidptr, data_len int) bool {
 	if cs.wake_fn == unsafe { nil } || cs.takeover == unsafe { nil } || cs.close_after_flush {
@@ -303,7 +312,8 @@ fn (mut w KqWorker) wake_closed_conn(fd int, mut cs KqConn, armed int) {
 }
 
 // holds_watch reports whether connection fd still has a watch on ext_fd, the
-// fd it is parked on: as the head there, or queued behind it.
+// fd it is parked on: as the head there, or queued behind it. By the watch
+// slot: whether the kqueue still holds the fd's registration is not probed.
 @[direct_array_access]
 fn (w &KqWorker) holds_watch(ext_fd int, fd int) bool {
 	return ext_fd < w.watches.len
