@@ -164,7 +164,9 @@ fn check_pipelined_queries_answer_their_own_requests(backend server.IOBackend) !
 
 // The same over TLS (verify_full): every reply comes behind a TLS 1.3
 // NewSessionTicket, and some are 20000 rows (~300 KB, dozens of TLS records).
-// Only run on epoll so far: -d vanilla_tls is not built on macOS yet.
+// epoll only so far: Mbed TLS refuses the test CA that gen_test_ca.sh makes
+// with macOS's own openssl (LibreSSL; -0x3d00, a key format error), so the
+// pool fails at bring-up, before any request parks.
 fn check_pipelined_queries_over_tls(backend server.IOBackend) ! {
 	$if !vanilla_tls ? {
 		return

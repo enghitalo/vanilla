@@ -25,7 +25,7 @@ per-request allocation.
 |---|---|---|---|
 | Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, TLS |
 | Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state` |
-| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, park deadlines, `make_state`, `on_worker_start`, limits + timeouts |
+| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, park deadlines, `make_state`, `on_worker_start`, limits + timeouts, TLS |
 | Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.done`/`.close` only (`.suspend` closes), `make_state`, limits + timeouts |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, never a default |
 
@@ -207,8 +207,8 @@ per-connection memory that `max_connections` bounds.
 
 Set `ServerConfig.tls_config` (`tls.new_self_signed()`, or
 `tls.new_from_pem(cert, key)` for a CA-issued certificate) for HTTPS on the
-**epoll** backend; `new_server` refuses it on the other backends rather than
-serve plaintext. (`ServerConfig.certificates`
+**epoll** backend (Linux) or the **kqueue** backend (macOS); `new_server`
+refuses it on the other backends rather than serve plaintext. (`ServerConfig.certificates`
 is not read: [#287](https://github.com/enghitalo/vanilla/issues/287).) The handshake
 is bounded from accept, before any TLS record arrives: by `read_timeout_ms`,
 or, when that is 0, by `idle_timeout_ms` (a new connection's idle deadline runs
@@ -248,6 +248,19 @@ rest of the file into its write buffer, which past the 8 MiB cap closes the
 connection).
 `tls_config.set_ktls(false)` keeps every new connection on Mbed TLS (tests of
 that path, or an operator kill switch).
+
+On macOS the kqueue worker serves HTTPS the same way: the same worker,
+connection state, limits and timeouts as its plain connections
+(`tls_darwin.c.v` adds the handshake and the record I/O behind `conn_recv` /
+`conn_send`), so what that worker does for plain HTTP it does over TLS:
+pipelining, `.suspend` on a watched fd (persistent ones and orphaned runs
+included), parked writes, streamed large uploads and `Expect: 100-continue`,
+a `.close` that sends all of its response first, the read, write and idle
+timeouts (a read timeout closes silently here too) and shutdown. What differs
+from epoll is the platform: macOS has no kernel TLS, so every connection
+stays on Mbed TLS (`set_ktls` changes nothing there), and `core.queue_file`
+is refused on an HTTPS connection, so a handler appends a file body itself
+(static_assets does) and the 8 MiB pending-write cap applies to it.
 
 Every worker can serve TLS. How much of the crypto runs in parallel depends on
 how Mbed TLS was built. Its PSA Crypto state (the key store, the RNG) is

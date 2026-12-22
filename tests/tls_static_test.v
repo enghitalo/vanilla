@@ -1,5 +1,12 @@
-// vtest build: linux && vanilla_tls?
-// Static files over HTTPS on the epoll worker. A static_assets body of at
+// vtest build: !windows && vanilla_tls?
+// Static files over HTTPS, on the epoll worker and on the kqueue worker.
+// The kqueue worker (macOS: userspace TLS only, no kernel TLS) refuses
+// core.queue_file on an HTTPS connection, so every handler appends its body
+// there: its cases expect no hand-off, as under tcc below, and what they
+// check is that those bodies still arrive whole, in order and unmixed
+// through Mbed TLS, parked writes included. They run once, with the default
+// config: with no kernel TLS there is no second path. The rest of this header
+// is the epoll worker. A static_assets body of at
 // least sendfile_min_bytes is handed to the worker with core.queue_file on
 // either kind of TLS connection. A kernel-TLS one sends it with sendfile(2),
 // which the kernel encrypts with no userspace copy. A userspace-TLS one
@@ -15,14 +22,17 @@
 // skipped. Under tcc the sendfile slot is inert (core/sendfile_slot.h): every
 // handler appends its bytes, so the hand-off asserts expect none there.
 //
-// Only runs with `-d vanilla_tls` on Linux (see tls_timeouts_test.v; the
-// client and backstops follow tls_pipelining_test.v). The leak case only
-// measures under -gc none, where nothing is freed:
+// Only runs with `-d vanilla_tls` (see tls_timeouts_test.v; the client and
+// backstops follow tls_pipelining_test.v): test_epoll_* on Linux,
+// test_kqueue_* on macOS. The leak case only measures under -gc none, where
+// nothing is freed:
 //
 //   sudo modprobe tls   # exercise kTLS; the suite also runs without it
 //   v -cc gcc -no-parallel -d vanilla_tls test tests/tls_static_test.v
 //   v -gc none -cc gcc -no-parallel -d vanilla_tls test tests/tls_static_test.v
 //   v -cc tcc -no-parallel -d vanilla_tls test tests/tls_static_test.v
+//   v -d vanilla_tls test tests/tls_static_test.v            # macOS
+//   v -gc none -d vanilla_tls test tests/tls_static_test.v   # macOS
 //
 // No Limits: a stranded response then hangs instead of being reaped, and the
 // openssl read timeout is only the hang backstop — a regression fails the
@@ -39,8 +49,14 @@ import vtest
 
 #include <netinet/tcp.h>
 #include <signal.h>
-#include <malloc.h>
 #include "@VMODROOT/core/libc_shim.h"
+
+$if linux {
+	#include <malloc.h>
+} $else {
+	#include <malloc/malloc.h>
+	#include <sys/sysctl.h>
+}
 
 fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
 
@@ -55,8 +71,15 @@ struct C.mallinfo2 {
 	hblkhd   u64 // bytes in chunks mmapped on their own
 }
 
+// macOS's malloc statistics: only the field ts_heap_bytes reads.
+struct C.malloc_statistics_t {
+	size_in_use u64 // bytes in blocks in use, over every zone
+}
+
 fn C.signal(sig int, handler voidptr) voidptr
 fn C.mallinfo2() C.mallinfo2
+fn C.malloc_zone_statistics(zone voidptr, stats &C.malloc_statistics_t)
+fn C.sysctlbyname(name &char, oldp voidptr, oldlenp &u64, newp voidptr, newlen u64) int
 
 // static_assets serves bodies of at least one TLS record (16 KiB) with
 // sendfile(2) where it can: the size HttpArena configures.
@@ -149,8 +172,19 @@ fn ts_pattern(n int, seed u32) []u8 {
 // tls_pipelining_test.v): more than the server's largest send buffer plus the
 // client's locked receive buffer.
 fn ts_unbufferable_len() int {
-	mem := (os.read_file('/proc/sys/net/ipv4/tcp_wmem') or { '' }).fields() // min default max
-	return (1 << 20) + if mem.len == 3 { mem[2].int() } else { 32 << 20 }
+	$if linux {
+		mem := (os.read_file('/proc/sys/net/ipv4/tcp_wmem') or { '' }).fields() // min default max
+		return (1 << 20) + if mem.len == 3 { mem[2].int() } else { 32 << 20 }
+	} $else {
+		// macOS: the send buffer autotunes up to net.inet.tcp.autosndbufmax.
+		mut max := int(0)
+		mut l := u64(sizeof(int))
+		if C.sysctlbyname(c'net.inet.tcp.autosndbufmax', &max, &l, unsafe { nil }, 0) != 0
+			|| max <= 0 {
+			max = 32 << 20
+		}
+		return (1 << 20) + max
+	}
 }
 
 // ts_fixture writes a fresh bundle under a per-case directory and loads it
@@ -232,12 +266,16 @@ fn ts_target_is(req []u8, prefix string) bool {
 // ts_ulp_is_tls reports whether the kernel TLS ULP is attached to the
 // connection: kTLS engaged.
 fn ts_ulp_is_tls(fd int) bool {
-	mut name := [16]u8{}
-	mut l := u32(16)
-	if C.getsockopt(fd, C.IPPROTO_TCP, C.TCP_ULP, &name[0], &l) != 0 {
-		return false
+	$if linux {
+		mut name := [16]u8{}
+		mut l := u32(16)
+		if C.getsockopt(fd, C.IPPROTO_TCP, C.TCP_ULP, &name[0], &l) != 0 {
+			return false
+		}
+		return l >= 3 && name[0] == `t` && name[1] == `l` && name[2] == `s`
+	} $else {
+		return false // no kernel TLS outside Linux
 	}
-	return l >= 3 && name[0] == `t` && name[1] == `l` && name[2] == `s`
 }
 
 // ts_handed_off reports whether the answer static_assets just appended at
@@ -375,28 +413,24 @@ fn ts_handler(fx &TsFixture) core.Handler {
 	}
 }
 
-// ts_start serves fx over HTTPS on one epoll worker (so every connection
-// of a case shares one thread's sendfile slot). ktls false turns kernel TLS
+// ts_start serves fx over HTTPS on one worker of `backend` (so every
+// connection of a case shares one thread's sendfile slot). ktls false turns kernel TLS
 // off on the config: every connection stays on userspace Mbed TLS. SIGPIPE
 // is not ignored here: new_server ignores it process-wide before any client
 // connects, which covers the openssl client's writes too (see tt_start in
 // tls_timeouts_test.v), and check_peer_reset_mid_file relies on the server
 // alone doing it.
-fn ts_start(fx &TsFixture, ktls bool) !&vtest.Harness {
-	$if linux {
-		cfg := tls.new_self_signed()!
-		if !ktls {
-			cfg.set_ktls(false)
-		}
-		return vtest.start(server.ServerConfig{
-			io_multiplexing: .epoll
-			workers:         1
-			tls_config:      cfg
-			handler:         ts_handler(fx)
-		})
-	} $else {
-		return error('TLS is the Linux epoll backend')
+fn ts_start(backend server.IOBackend, fx &TsFixture, ktls bool) !&vtest.Harness {
+	cfg := tls.new_self_signed()!
+	if !ktls {
+		cfg.set_ktls(false)
 	}
+	return vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		workers:         1
+		tls_config:      cfg
+		handler:         ts_handler(fx)
+	})
 }
 
 // ts_expect_ktls reports whether a run asked for kTLS gets it: only when the
@@ -409,10 +443,14 @@ fn ts_expect_ktls(ktls bool) bool {
 // ts_expect_handoffs reports whether the worker takes file bodies handed off
 // with core.queue_file: on kTLS (sent with sendfile(2)) and on userspace TLS
 // (sent as bytes, a chunk at a time) alike, except under tcc, which compiles
-// the sendfile slot inert (core/sendfile_slot.h), so every handler appends
+// the sendfile slot inert (core/sendfile_slot.h), and on the kqueue worker
+// (macOS), which refuses a file on an HTTPS connection: every handler appends
 // its bytes there.
 fn ts_expect_handoffs() bool {
 	$if tinyc {
+		return false
+	}
+	$if macos {
 		return false
 	}
 	return true
@@ -524,14 +562,14 @@ fn ts_mode_ok(mut c openssl.SSLConn, ktls bool, tx0 i64) (bool, string) {
 
 // ts_handoffs_ok reports whether static_assets left bodies to the worker
 // (core.queue_file): at least once on either path (every case that calls it
-// serves a body above the threshold), never under tcc (see
+// serves a body above the threshold), never under tcc or on kqueue (see
 // ts_expect_handoffs). The second value says what was counted.
 fn ts_handoffs_ok(fx &TsFixture, ktls bool) (bool, string) {
 	n := stdatomic.load_i64(&fx.handed.n)
 	if ts_expect_handoffs() {
 		return n > 0, 'ktls=${ktls}: static_assets never handed a body to core.queue_file'
 	}
-	return n == 0, 'tcc: static_assets handed ${n} bodies to core.queue_file'
+	return n == 0, 'tcc or kqueue: static_assets handed ${n} bodies to core.queue_file'
 }
 
 // ts_reset_mid_body sends GET /huge on a new connection, takes `n` bytes of
@@ -574,10 +612,17 @@ fn ts_slow_reader(c &openssl.SSLConn) {
 // ts_heap_bytes is how many bytes malloc has handed out and not had back, over
 // every thread's arena. Under -gc none every V allocation is a malloc that is
 // never freed. It counts bytes, not pages, so memory that was not allocated
-// (a huge page, an arena trimmed and touched again) does not move it.
+// (a huge page, an arena trimmed and touched again) does not move it. glibc's
+// mallinfo2 on Linux, the malloc zones' statistics on macOS.
 fn ts_heap_bytes() i64 {
-	mi := C.mallinfo2()
-	return i64(mi.uordblks) + i64(mi.hblkhd)
+	$if linux {
+		mi := C.mallinfo2()
+		return i64(mi.uordblks) + i64(mi.hblkhd)
+	} $else {
+		mut st := C.malloc_statistics_t{}
+		C.malloc_zone_statistics(unsafe { nil }, &st)
+		return i64(st.size_in_use)
+	}
 }
 
 // ts_drain sends `count` requests one after another, alternating between the
@@ -608,12 +653,12 @@ fn ts_drain(mut c openssl.SSLConn, reqs [][]u8, lens []int, count int, mut buf [
 // Bodies above the threshold arrive byte-exact on one keep-alive connection:
 // with sendfile(2) on kTLS, read and sent in chunks on userspace TLS (from
 // either mount).
-fn check_large_files(ktls bool) ! {
+fn check_large_files(backend server.IOBackend, ktls bool) ! {
 	mut fx := ts_fixture('large', false)!
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -638,12 +683,12 @@ fn check_large_files(ktls bool) ! {
 // Big, small and big bodies pipelined in one write are answered in order,
 // byte-exact: on kTLS each file is sent (or parked and drained) before the
 // next request is answered, and nothing is appended behind a pending file.
-fn check_pipelined_big_small_big(ktls bool) ! {
+fn check_pipelined_big_small_big(backend server.IOBackend, ktls bool) ! {
 	mut fx := ts_fixture('pipelined', false)!
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -680,12 +725,12 @@ fn check_pipelined_big_small_big(ktls bool) ! {
 // cannot buffer: on kTLS the park is in the sendfile phase, the headers being
 // tiny), and the request pipelined behind it — in the same write, or sent
 // while it is parked — is answered after it, byte-exact.
-fn check_slow_reader_parks_mid_file(ktls bool, same_write bool) ! {
+fn check_slow_reader_parks_mid_file(backend server.IOBackend, ktls bool, same_write bool) ! {
 	mut fx := ts_fixture('slow', true)!
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -734,8 +779,9 @@ fn check_slow_reader_parks_mid_file(ktls bool, same_write bool) ! {
 // file is out: the plain path would read the rest of the file into the write
 // buffer to keep that order, and past the cap that closes the connection. Not
 // under tcc, where the handler appends the body whole (the sendfile slot is
-// inert), so the cap applies.
-fn check_past_cap_file(ktls bool, pipelined int) ! {
+// inert), so the cap applies; for the same reason there is no kqueue run of
+// it (no hand-off on an HTTPS connection there).
+fn check_past_cap_file(backend server.IOBackend, ktls bool, pipelined int) ! {
 	$if tinyc {
 		return
 	}
@@ -743,7 +789,7 @@ fn check_past_cap_file(ktls bool, pipelined int) ! {
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -796,12 +842,12 @@ fn check_past_cap_file(ktls bool, pipelined int) ! {
 // next request of the same keep-alive connection — on kTLS from the new
 // snapshot's fd — then on a fresh connection, and a restore by rename is
 // served just as fast.
-fn check_follows_the_disk(ktls bool) ! {
+fn check_follows_the_disk(backend server.IOBackend, ktls bool) ! {
 	mut fx := ts_fixture('follow', false)!
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -856,12 +902,12 @@ fn check_follows_the_disk(ktls bool) ! {
 // the client waiting for bytes that do not exist: on kTLS sendfile(2) hits
 // EOF, on userspace TLS the worker's chunked read comes up short, and the
 // worker closes after what the file had.
-fn check_shrunk_file_closes(ktls bool) ! {
+fn check_shrunk_file_closes(backend server.IOBackend, ktls bool) ! {
 	mut fx := ts_fixture('shrunk', false)!
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -896,12 +942,12 @@ fn check_shrunk_file_closes(ktls bool) ! {
 // before it closes: it pushes out a record that sendfile(2) may have left
 // open, which a bare close would discard. On userspace TLS the worker's read
 // of the region comes up empty, and it closes after the same bytes.
-fn check_failed_file_keeps_earlier_answers(ktls bool) ! {
+fn check_failed_file_keeps_earlier_answers(backend server.IOBackend, ktls bool) ! {
 	mut fx := ts_fixture('failed', false)!
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -937,12 +983,12 @@ fn check_failed_file_keeps_earlier_answers(ktls bool) ! {
 //      file left queued by step 1 would be sent after the first answer.
 //   3. GET /suspend queues a file and suspends: no bytes, EOF.
 //   4. Step 2 again: the file step 3 queued was dropped.
-fn check_slot_cleared_on_close(ktls bool) ! {
+fn check_slot_cleared_on_close(backend server.IOBackend, ktls bool) ! {
 	mut fx := ts_fixture('slot', false)!
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -1005,13 +1051,13 @@ fn check_slot_cleared_on_close(ktls bool) ! {
 // itself (new_server ignores it), not a disposition inherited from the test
 // runner or left by an earlier case. One worker handles events in order: the
 // resets come before the next connection, which must then be served.
-fn check_peer_reset_mid_file(ktls bool) ! {
+fn check_peer_reset_mid_file(backend server.IOBackend, ktls bool) ! {
 	mut fx := ts_fixture('reset', false)!
 	defer {
 		ts_cleanup(mut fx)
 	}
 	C.signal(C.SIGPIPE, C.SIG_DFL)
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -1037,12 +1083,12 @@ fn check_peer_reset_mid_file(ktls bool) ! {
 // pipelined in one write: in-memory bodies, a br representation sent with
 // sendfile on kTLS, a raw route, HEAD, a 304, a 206 from RAM and a 206 from
 // a file offset (sendfile of a region on kTLS), a 404.
-fn check_mixed_routes(ktls bool) ! {
+fn check_mixed_routes(backend server.IOBackend, ktls bool) ! {
 	mut fx := ts_fixture('mixed', false)!
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -1081,7 +1127,7 @@ fn check_mixed_routes(ktls bool) ! {
 // freed) the heap grows less than ts_leak_max_growth over ts_leak_requests
 // requests for a 47 KiB body, alternating the in-memory and the disk-backed
 // mount. The client reads into one buffer, so the growth is the server's.
-fn check_no_leak(ktls bool) ! {
+fn check_no_leak(backend server.IOBackend, ktls bool) ! {
 	$if gcboehm ? {
 		return // a collector frees a per-request allocation
 	}
@@ -1092,7 +1138,7 @@ fn check_no_leak(ktls bool) ! {
 	defer {
 		ts_cleanup(mut fx)
 	}
-	mut h := ts_start(fx, ktls)!
+	mut h := ts_start(backend, fx, ktls)!
 	defer {
 		h.stop()
 	}
@@ -1120,105 +1166,186 @@ fn check_no_leak(ktls bool) ! {
 
 // --- tests -------------------------------------------------------------------
 
-fn test_tls_static_large_files() ! {
-	$if linux {
+fn test_kqueue_tls_static_large_files() ! {
+	$if macos {
 		$if vanilla_tls ? {
-			check_large_files(true)!
-			check_large_files(false)!
+			check_large_files(unsafe { server.IOBackend(0) }, true)!
 		}
 	}
 }
 
-fn test_tls_static_pipelined_big_small_big() ! {
+fn test_epoll_tls_static_large_files() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_pipelined_big_small_big(true)!
-			check_pipelined_big_small_big(false)!
+			check_large_files(.epoll, true)!
+			check_large_files(.epoll, false)!
 		}
 	}
 }
 
-fn test_tls_static_slow_reader_parks_mid_file() ! {
-	$if linux {
+fn test_kqueue_tls_static_pipelined_big_small_big() ! {
+	$if macos {
 		$if vanilla_tls ? {
-			check_slow_reader_parks_mid_file(true, true)!
-			check_slow_reader_parks_mid_file(true, false)!
-			check_slow_reader_parks_mid_file(false, true)!
-			check_slow_reader_parks_mid_file(false, false)!
+			check_pipelined_big_small_big(unsafe { server.IOBackend(0) }, true)!
 		}
 	}
 }
 
-fn test_tls_static_past_cap_file() ! {
+fn test_epoll_tls_static_pipelined_big_small_big() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_pipelined_big_small_big(.epoll, true)!
+			check_pipelined_big_small_big(.epoll, false)!
+		}
+	}
+}
+
+fn test_kqueue_tls_static_slow_reader_parks_mid_file() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_slow_reader_parks_mid_file(unsafe { server.IOBackend(0) }, true, true)!
+			check_slow_reader_parks_mid_file(unsafe { server.IOBackend(0) }, true, false)!
+		}
+	}
+}
+
+fn test_epoll_tls_static_slow_reader_parks_mid_file() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_slow_reader_parks_mid_file(.epoll, true, true)!
+			check_slow_reader_parks_mid_file(.epoll, true, false)!
+			check_slow_reader_parks_mid_file(.epoll, false, true)!
+			check_slow_reader_parks_mid_file(.epoll, false, false)!
+		}
+	}
+}
+
+fn test_epoll_tls_static_past_cap_file() ! {
 	$if linux {
 		$if vanilla_tls ? {
 			for pipelined in 0 .. 3 {
-				check_past_cap_file(true, pipelined)!
-				check_past_cap_file(false, pipelined)!
+				check_past_cap_file(.epoll, true, pipelined)!
+				check_past_cap_file(.epoll, false, pipelined)!
 			}
 		}
 	}
 }
 
-fn test_tls_static_follows_the_disk() ! {
-	$if linux {
+fn test_kqueue_tls_static_follows_the_disk() ! {
+	$if macos {
 		$if vanilla_tls ? {
-			check_follows_the_disk(true)!
-			check_follows_the_disk(false)!
+			check_follows_the_disk(unsafe { server.IOBackend(0) }, true)!
 		}
 	}
 }
 
-fn test_tls_static_shrunk_file_closes() ! {
+fn test_epoll_tls_static_follows_the_disk() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_shrunk_file_closes(true)!
-			check_shrunk_file_closes(false)!
+			check_follows_the_disk(.epoll, true)!
+			check_follows_the_disk(.epoll, false)!
 		}
 	}
 }
 
-fn test_tls_static_failed_file_keeps_earlier_answers() ! {
-	$if linux {
+fn test_kqueue_tls_static_shrunk_file_closes() ! {
+	$if macos {
 		$if vanilla_tls ? {
-			check_failed_file_keeps_earlier_answers(true)!
-			check_failed_file_keeps_earlier_answers(false)!
+			check_shrunk_file_closes(unsafe { server.IOBackend(0) }, true)!
 		}
 	}
 }
 
-fn test_tls_static_slot_cleared_on_close() ! {
+fn test_epoll_tls_static_shrunk_file_closes() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_slot_cleared_on_close(true)!
-			check_slot_cleared_on_close(false)!
+			check_shrunk_file_closes(.epoll, true)!
+			check_shrunk_file_closes(.epoll, false)!
 		}
 	}
 }
 
-fn test_tls_static_peer_reset_mid_file() ! {
-	$if linux {
+fn test_kqueue_tls_static_failed_file_keeps_earlier_answers() ! {
+	$if macos {
 		$if vanilla_tls ? {
-			check_peer_reset_mid_file(true)!
-			check_peer_reset_mid_file(false)!
+			check_failed_file_keeps_earlier_answers(unsafe { server.IOBackend(0) }, true)!
 		}
 	}
 }
 
-fn test_tls_static_mixed_routes() ! {
+fn test_epoll_tls_static_failed_file_keeps_earlier_answers() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_mixed_routes(true)!
-			check_mixed_routes(false)!
+			check_failed_file_keeps_earlier_answers(.epoll, true)!
+			check_failed_file_keeps_earlier_answers(.epoll, false)!
 		}
 	}
 }
 
-fn test_tls_static_no_leak_under_gc_none() ! {
+fn test_kqueue_tls_static_slot_cleared_on_close() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_slot_cleared_on_close(unsafe { server.IOBackend(0) }, true)!
+		}
+	}
+}
+
+fn test_epoll_tls_static_slot_cleared_on_close() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_no_leak(true)!
-			check_no_leak(false)!
+			check_slot_cleared_on_close(.epoll, true)!
+			check_slot_cleared_on_close(.epoll, false)!
+		}
+	}
+}
+
+fn test_kqueue_tls_static_peer_reset_mid_file() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_peer_reset_mid_file(unsafe { server.IOBackend(0) }, true)!
+		}
+	}
+}
+
+fn test_epoll_tls_static_peer_reset_mid_file() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_peer_reset_mid_file(.epoll, true)!
+			check_peer_reset_mid_file(.epoll, false)!
+		}
+	}
+}
+
+fn test_kqueue_tls_static_mixed_routes() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_mixed_routes(unsafe { server.IOBackend(0) }, true)!
+		}
+	}
+}
+
+fn test_epoll_tls_static_mixed_routes() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_mixed_routes(.epoll, true)!
+			check_mixed_routes(.epoll, false)!
+		}
+	}
+}
+
+fn test_kqueue_tls_static_no_leak_under_gc_none() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_no_leak(unsafe { server.IOBackend(0) }, true)!
+		}
+	}
+}
+
+fn test_epoll_tls_static_no_leak_under_gc_none() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_no_leak(.epoll, true)!
+			check_no_leak(.epoll, false)!
 		}
 	}
 }

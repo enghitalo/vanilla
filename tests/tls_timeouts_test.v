@@ -1,5 +1,6 @@
-// vtest build: linux && vanilla_tls?
-// Connection reaping over HTTPS on the epoll worker: a silent TCP connect,
+// vtest build: !windows && vanilla_tls?
+// Connection reaping over HTTPS, on the two backends that serve TLS (epoll on
+// Linux, kqueue on macOS; every check is the same on both): a silent TCP connect,
 // a stalled handshake, an idle keep-alive connection (after a synchronous
 // send, and after a parked response drains), a partial request and a request
 // trickled one byte at a time must all be closed by the server's own
@@ -7,11 +8,10 @@
 // with idle reaping opted out, must keep working. These are the TLS twins of
 // the check_* reaping scenarios in backend_behaviors_test.v.
 //
-// Only runs with `-d vanilla_tls` on Linux (TLS is the epoll
-// backend's; Mbed TLS is opt-in). The build constraint on line 1 makes a
-// default `v test tests/` skip the file, so it needs neither Mbed TLS nor the
-// OpenSSL headers the client below links; the $if gates keep a direct build
-// of it a no-op.
+// Only runs with `-d vanilla_tls` (Mbed TLS is opt-in). The build constraint
+// on line 1 makes a default `v test tests/` skip the file, so it needs
+// neither Mbed TLS nor the OpenSSL headers the client below links; the $if
+// gates keep a direct build of it a no-op.
 //
 //   v -cc gcc -d vanilla_tls test tests/tls_timeouts_test.v
 //
@@ -33,8 +33,16 @@ import tls
 import vtest
 
 #include <sys/socket.h>
+#include "@VMODROOT/core/libc_shim.h"
 
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
+fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
+
+// The most a TLS 1.3 alert takes as it travels: a 5-byte record header, the
+// 2-byte alert and the inner content type, padded to 16 bytes (Mbed TLS pads
+// a record's plaintext so; the kernel's kTLS does not), and a 16-byte AEAD
+// tag. A close_notify is one of these; any HTTP answer is longer.
+const tt_alert_record_len = 37
 
 const tt_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 // A request head that stops mid-header (never completes on its own) and the
@@ -91,24 +99,19 @@ fn tt_ok_handler(req []u8, mut res []u8, client_fd int, worker_state voidptr, mu
 	return .done
 }
 
-// tt_start serves tt_ok_handler over HTTPS on one epoll worker. (`.epoll`
-// exists only on Linux, hence the gate.)
-fn tt_start(limits server.Limits) !&vtest.Harness {
+// tt_start serves tt_ok_handler over HTTPS on one worker of `backend`.
+fn tt_start(backend server.IOBackend, limits server.Limits) !&vtest.Harness {
 	// The openssl client writes without MSG_NOSIGNAL: a close_notify (or a
 	// request) written to a connection the server already reset must fail
 	// that call, not kill the test binary with SIGPIPE.
 	os.signal_ignore(.pipe)
-	$if linux {
-		return vtest.start(server.ServerConfig{
-			io_multiplexing: .epoll
-			workers:         1
-			tls_config:      tls.new_self_signed()!
-			handler:         tt_ok_handler
-			limits:          limits
-		})
-	} $else {
-		return error('TLS is the Linux epoll backend')
-	}
+	return vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		workers:         1
+		tls_config:      tls.new_self_signed()!
+		handler:         tt_ok_handler
+		limits:          limits
+	})
 }
 
 // --- openssl client helpers (return values; asserts stay in the scenario fn,
@@ -180,6 +183,40 @@ fn tt_read_until_close(mut c openssl.SSLConn) string {
 	return acc.bytestr()
 }
 
+// tt_raw_until_close reads the connection's socket itself, not through the
+// TLS client, until the server closes it (or the backstop passes: the
+// caller's elapsed assert tells them apart), and returns the bytes as they
+// travelled. The TLS client must not be read from afterwards.
+fn tt_raw_until_close(mut c openssl.SSLConn) []u8 {
+	mut acc := []u8{}
+	mut buf := []u8{len: 4096}
+	for {
+		c.wait_for_read(tt_backstop) or { break }
+		k := C.vanilla_recv(c.handle, buf.data, u64(buf.len), 0) // the socket is non-blocking
+		if k > 0 {
+			acc << buf[..k]
+		} else if k == 0 || C.errno != C.EAGAIN {
+			break
+		}
+	}
+	return acc
+}
+
+// tt_only_tls_records reports whether `raw` is a whole number of TLS 1.3
+// records as a server sends them once the handshake is over (opaque type 23,
+// legacy version 3.3). Plaintext written to the socket, such as an HTTP
+// status line, is not.
+fn tt_only_tls_records(raw []u8) bool {
+	mut i := 0
+	for i < raw.len {
+		if i + 5 > raw.len || raw[i] != 23 || raw[i + 1] != 3 || raw[i + 2] != 3 {
+			return false
+		}
+		i += 5 + (int(raw[i + 3]) << 8 | int(raw[i + 4]))
+	}
+	return i == raw.len
+}
+
 // tt_stays_open waits `d` for the server to close the connection and reports
 // whether it stayed open (nothing arrived, the read timed out).
 fn tt_stays_open(mut c openssl.SSLConn, d time.Duration) bool {
@@ -225,8 +262,8 @@ fn tt_close(mut c openssl.SSLConn) {
 // A TCP connection that never sends a byte (no ClientHello) is reaped by the
 // accept-time deadline: read_timeout_ms, or the idle budget when only
 // idle_timeout_ms is set.
-fn check_tls_silent_connect(limits server.Limits) ! {
-	mut h := tt_start(limits)!
+fn check_tls_silent_connect(backend server.IOBackend, limits server.Limits) ! {
+	mut h := tt_start(backend, limits)!
 	defer {
 		h.stop()
 	}
@@ -242,8 +279,8 @@ fn check_tls_silent_connect(limits server.Limits) ! {
 
 // A handshake that stalls (a ClientHello record that never completes) is
 // bounded by the accept-time read deadline.
-fn check_tls_stalled_handshake() ! {
-	mut h := tt_start(server.Limits{
+fn check_tls_stalled_handshake(backend server.IOBackend) ! {
+	mut h := tt_start(backend, server.Limits{
 		read_timeout_ms: 400
 	})!
 	defer {
@@ -273,8 +310,8 @@ fn check_tls_stalled_handshake() ! {
 
 // After a served request, a keep-alive TLS connection whose peer goes quiet
 // is closed silently once the idle deadline passes.
-fn check_tls_idle_keepalive(limits server.Limits) ! {
-	mut h := tt_start(limits)!
+fn check_tls_idle_keepalive(backend server.IOBackend, limits server.Limits) ! {
+	mut h := tt_start(backend, limits)!
 	defer {
 		h.stop()
 	}
@@ -294,8 +331,8 @@ fn check_tls_idle_keepalive(limits server.Limits) ! {
 // The production lockout: silent connections fill max_connections; once
 // their accept-time deadlines reap them, a TLS request must be SERVED, not
 // refused at accept.
-fn check_tls_reaped_slots_free_max_connections() ! {
-	mut h := tt_start(server.Limits{
+fn check_tls_reaped_slots_free_max_connections(backend server.IOBackend) ! {
+	mut h := tt_start(backend, server.Limits{
 		max_connections: 2
 		read_timeout_ms: 300
 	})!
@@ -320,8 +357,8 @@ fn check_tls_reaped_slots_free_max_connections() ! {
 // own (longer) read deadline. The witness is the server's clock: connection
 // B's idle reap (300ms after ITS response, which comes after A sent part of
 // request 2) proves A outlived its own idle deadline — A must still be served.
-fn check_tls_keepalive_within_idle() ! {
-	mut h := tt_start(server.Limits{
+fn check_tls_keepalive_within_idle(backend server.IOBackend) ! {
+	mut h := tt_start(backend, server.Limits{
 		read_timeout_ms: 3000
 		idle_timeout_ms: 300
 	})!
@@ -363,8 +400,8 @@ fn check_tls_keepalive_within_idle() ! {
 // server's accept-time deadline — by then the response has long been parked
 // with nothing armed on it but write_timeout_ms (0 here). Then it reads the
 // whole response and goes quiet: the idle deadline must reap it.
-fn check_tls_idle_after_parked_drain() ! {
-	mut h := tt_start(server.Limits{
+fn check_tls_idle_after_parked_drain(backend server.IOBackend) ! {
+	mut h := tt_start(backend, server.Limits{
 		read_timeout_ms: 300
 	})!
 	defer {
@@ -395,8 +432,8 @@ fn check_tls_idle_after_parked_drain() ! {
 // The witness is a silent connection fired after A went idle: its accept-time
 // read deadline fires at least read_timeout_ms later, and A must still serve
 // its next request.
-fn check_tls_idle_opt_out() ! {
-	mut h := tt_start(server.Limits{
+fn check_tls_idle_opt_out(backend server.IOBackend) ! {
+	mut h := tt_start(backend, server.Limits{
 		read_timeout_ms: 400
 		idle_timeout_ms: -1
 	})!
@@ -421,9 +458,13 @@ fn check_tls_idle_opt_out() ! {
 // A partial HTTP head over an established TLS connection is still reaped by
 // read_timeout_ms, silently — for the first request (the deadline armed at
 // accept) and for a later one (armed at its first byte; idle is opted out so
-// only the read deadline can fire).
-fn check_tls_partial_request(limits server.Limits, served_first bool) ! {
-	mut h := tt_start(limits)!
+// only the read deadline can fire). Silently is checked on the socket itself:
+// at most a close_notify travels before the close. The plain path answers 408
+// here, and a 408 written to a TLS connection's socket is plaintext in the
+// middle of the record stream, which a TLS client only reports as a failed
+// read: read through the client, it would pass for a silent close.
+fn check_tls_partial_request(backend server.IOBackend, limits server.Limits, served_first bool) ! {
+	mut h := tt_start(backend, limits)!
 	defer {
 		h.stop()
 	}
@@ -437,9 +478,10 @@ fn check_tls_partial_request(limits server.Limits, served_first bool) ! {
 	}
 	sw := time.new_stopwatch()
 	tt_write(mut c, tt_partial_head)!
-	after := tt_read_until_close(mut c)
+	raw := tt_raw_until_close(mut c)
 	elapsed := sw.elapsed().milliseconds()
-	assert after == '', 'a partial request over TLS must be closed silently, got: ${after}'
+	assert tt_only_tls_records(raw), 'a partial request over TLS must be closed silently, but ${raw.len} bytes that are not TLS records reached the socket: ${raw.bytestr()}'
+	assert raw.len <= tt_alert_record_len, 'a partial request over TLS must be closed silently, but ${raw.len} bytes of records came before the close (a close_notify is at most ${tt_alert_record_len})'
 	assert elapsed < tt_reap_bound_ms, 'partial TLS request should be reaped promptly, took ${elapsed}ms (${tt_backstop.milliseconds()}ms = not reaped)'
 }
 
@@ -450,8 +492,8 @@ fn check_tls_partial_request(limits server.Limits, served_first bool) ! {
 // first byte, so a clock that only started at that byte would run past the
 // bound. For a later request it starts at the first byte (idle is opted out,
 // so only the read deadline can fire).
-fn check_tls_trickled_request(served_first bool) ! {
-	mut h := tt_start(server.Limits{
+fn check_tls_trickled_request(backend server.IOBackend, served_first bool) ! {
+	mut h := tt_start(backend, server.Limits{
 		read_timeout_ms: 1000
 		idle_timeout_ms: -1
 	})!
@@ -478,6 +520,9 @@ fn check_tls_trickled_request(served_first bool) ! {
 }
 
 // --- tests -------------------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on every OS (tests/backend_behaviors_test.v does the
+// same).
 
 // GcStorm forces a garbage collection every 20 ms until stopped. Each Boehm
 // collection stops every thread with a signal, so each worker's blocking wait
@@ -497,13 +542,26 @@ fn gc_storm(mut s GcStorm) {
 	}
 }
 
-fn test_tls_silent_connect_reaped() ! {
-	$if linux {
+fn test_kqueue_tls_silent_connect_reaped() ! {
+	$if macos {
 		$if vanilla_tls ? {
-			check_tls_silent_connect(server.Limits{
+			check_tls_silent_connect(unsafe { server.IOBackend(0) }, server.Limits{
 				read_timeout_ms: 400
 			})!
-			check_tls_silent_connect(server.Limits{
+			check_tls_silent_connect(unsafe { server.IOBackend(0) }, server.Limits{
+				idle_timeout_ms: 400
+			})!
+		}
+	}
+}
+
+fn test_epoll_tls_silent_connect_reaped() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_silent_connect(.epoll, server.Limits{
+				read_timeout_ms: 400
+			})!
+			check_tls_silent_connect(.epoll, server.Limits{
 				idle_timeout_ms: 400
 			})!
 		}
@@ -513,7 +571,23 @@ fn test_tls_silent_connect_reaped() ! {
 // The worker's sweep must survive a stream of EINTRs (GC stop-the-world
 // signals every 20 ms, against a 100 ms sweep interval): a silent connection
 // is still reaped.
-fn test_tls_silent_connect_reaped_under_gc_signals() ! {
+fn test_kqueue_tls_silent_connect_reaped_under_gc_signals() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			mut storm := &GcStorm{}
+			t := spawn gc_storm(mut storm)
+			defer {
+				stdatomic.store_i64(&storm.stop, 1)
+				t.wait()
+			}
+			check_tls_silent_connect(unsafe { server.IOBackend(0) }, server.Limits{
+				read_timeout_ms: 400
+			})!
+		}
+	}
+}
+
+fn test_epoll_tls_silent_connect_reaped_under_gc_signals() ! {
 	$if linux {
 		$if vanilla_tls ? {
 			mut storm := &GcStorm{}
@@ -522,73 +596,126 @@ fn test_tls_silent_connect_reaped_under_gc_signals() ! {
 				stdatomic.store_i64(&storm.stop, 1)
 				t.wait()
 			}
-			check_tls_silent_connect(server.Limits{
+			check_tls_silent_connect(.epoll, server.Limits{
 				read_timeout_ms: 400
 			})!
 		}
 	}
 }
 
-fn test_tls_stalled_handshake_reaped() ! {
-	$if linux {
+fn test_kqueue_tls_stalled_handshake_reaped() ! {
+	$if macos {
 		$if vanilla_tls ? {
-			check_tls_stalled_handshake()!
+			check_tls_stalled_handshake(unsafe { server.IOBackend(0) })!
 		}
 	}
 }
 
-fn test_tls_idle_keepalive_reaped() ! {
+fn test_epoll_tls_stalled_handshake_reaped() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_tls_idle_keepalive(server.Limits{
+			check_tls_stalled_handshake(.epoll)!
+		}
+	}
+}
+
+fn test_kqueue_tls_idle_keepalive_reaped() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_tls_idle_keepalive(unsafe { server.IOBackend(0) }, server.Limits{
 				read_timeout_ms: 400
 			})!
-			check_tls_idle_keepalive(server.Limits{
+			check_tls_idle_keepalive(unsafe { server.IOBackend(0) }, server.Limits{
 				idle_timeout_ms: 400
 			})!
 		}
 	}
 }
 
-fn test_tls_reaped_slots_free_max_connections() ! {
+fn test_epoll_tls_idle_keepalive_reaped() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_tls_reaped_slots_free_max_connections()!
+			check_tls_idle_keepalive(.epoll, server.Limits{
+				read_timeout_ms: 400
+			})!
+			check_tls_idle_keepalive(.epoll, server.Limits{
+				idle_timeout_ms: 400
+			})!
 		}
 	}
 }
 
-fn test_tls_keepalive_within_idle_window() ! {
-	$if linux {
+fn test_kqueue_tls_reaped_slots_free_max_connections() ! {
+	$if macos {
 		$if vanilla_tls ? {
-			check_tls_keepalive_within_idle()!
+			check_tls_reaped_slots_free_max_connections(unsafe { server.IOBackend(0) })!
 		}
 	}
 }
 
-fn test_tls_idle_after_parked_drain() ! {
+fn test_epoll_tls_reaped_slots_free_max_connections() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_tls_idle_after_parked_drain()!
+			check_tls_reaped_slots_free_max_connections(.epoll)!
 		}
 	}
 }
 
-fn test_tls_idle_opt_out() ! {
-	$if linux {
+fn test_kqueue_tls_keepalive_within_idle_window() ! {
+	$if macos {
 		$if vanilla_tls ? {
-			check_tls_idle_opt_out()!
+			check_tls_keepalive_within_idle(unsafe { server.IOBackend(0) })!
 		}
 	}
 }
 
-fn test_tls_partial_request_reaped() ! {
+fn test_epoll_tls_keepalive_within_idle_window() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_tls_partial_request(server.Limits{
+			check_tls_keepalive_within_idle(.epoll)!
+		}
+	}
+}
+
+fn test_kqueue_tls_idle_after_parked_drain() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_tls_idle_after_parked_drain(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_epoll_tls_idle_after_parked_drain() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_idle_after_parked_drain(.epoll)!
+		}
+	}
+}
+
+fn test_kqueue_tls_idle_opt_out() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_tls_idle_opt_out(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_epoll_tls_idle_opt_out() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_idle_opt_out(.epoll)!
+		}
+	}
+}
+
+fn test_kqueue_tls_partial_request_reaped() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_tls_partial_request(unsafe { server.IOBackend(0) }, server.Limits{
 				read_timeout_ms: 400
 			}, false)!
-			check_tls_partial_request(server.Limits{
+			check_tls_partial_request(unsafe { server.IOBackend(0) }, server.Limits{
 				read_timeout_ms: 400
 				idle_timeout_ms: -1
 			}, true)!
@@ -596,11 +723,34 @@ fn test_tls_partial_request_reaped() ! {
 	}
 }
 
-fn test_tls_trickled_request_reaped() ! {
+fn test_epoll_tls_partial_request_reaped() ! {
 	$if linux {
 		$if vanilla_tls ? {
-			check_tls_trickled_request(false)!
-			check_tls_trickled_request(true)!
+			check_tls_partial_request(.epoll, server.Limits{
+				read_timeout_ms: 400
+			}, false)!
+			check_tls_partial_request(.epoll, server.Limits{
+				read_timeout_ms: 400
+				idle_timeout_ms: -1
+			}, true)!
+		}
+	}
+}
+
+fn test_kqueue_tls_trickled_request_reaped() ! {
+	$if macos {
+		$if vanilla_tls ? {
+			check_tls_trickled_request(unsafe { server.IOBackend(0) }, false)!
+			check_tls_trickled_request(unsafe { server.IOBackend(0) }, true)!
+		}
+	}
+}
+
+fn test_epoll_tls_trickled_request_reaped() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_trickled_request(.epoll, false)!
+			check_tls_trickled_request(.epoll, true)!
 		}
 	}
 }

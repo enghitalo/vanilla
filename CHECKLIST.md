@@ -170,16 +170,26 @@ concatenates, interpolates or allocates per request. The
   is out (no 8 MiB write-cap truncation). The plaintext path did not get
   slower: callgrind counts 792 → 789 instructions per request. PRs #96,
   #158, #159, #160, #181, #182, #320.
+- **kqueue (macOS):** the same design on the kqueue worker:
+  `server/tls_darwin.c.v` adds the handshake and the record I/O behind
+  `conn_recv` / `conn_send`, on the worker's own connection state, parked
+  writes and deadline sweep. Userspace Mbed TLS only (macOS has no kTLS), and
+  no `core.queue_file` on an HTTPS connection (handlers append the body). It
+  covers what that worker serves for plain HTTP: pipelining, `.suspend` on a
+  watched fd, streamed uploads, `Expect: 100-continue`, flush-then-close, the
+  timeouts and shutdown.
 - **Testing:** `tests/tls_async_test.v` (the async features above, over
   userspace TLS and kTLS), `tls_pipelining_test.v`, `tls_static_test.v`,
   `tls_timeouts_test.v`, `tls_workers_test.v` (`.github/workflows/tls_backend.yml`).
+  The same files run their `test_kqueue_*` cases on macOS (the `tls` job of
+  `.github/workflows/build_test_examples_on_darwin.yml`).
 - **Also done:** `new_server` refuses `tls_config` on every backend but
-  epoll, before it binds anything; io_uring and kqueue used to accept it and
-  serve plaintext ([#156](https://github.com/enghitalo/vanilla/issues/156)).
+  epoll and kqueue, before it binds anything; io_uring and kqueue used to
+  accept it and serve plaintext ([#156](https://github.com/enghitalo/vanilla/issues/156)).
   Tested by `test_new_server_refuses_tls_where_it_is_not_served` in
   `server/server_test.v`, on Linux, Windows and in a macOS job.
 - **Remains:**
-  - TLS on io_uring and kqueue (refused for now), and on IOCP ([#115](https://github.com/enghitalo/vanilla/issues/115)),
+  - TLS on io_uring (refused for now), and on IOCP ([#115](https://github.com/enghitalo/vanilla/issues/115)),
     HTTP/2 over TLS + ALPN ([#142](https://github.com/enghitalo/vanilla/issues/142)),
     kTLS + `sendfile` for every static path ([#76](https://github.com/enghitalo/vanilla/issues/76)).
 
@@ -273,7 +283,7 @@ concatenates, interpolates or allocates per request. The
   `check_idle_keepalive_timeout`, `check_idle_opt_out`,
   `check_reaped_slots_free_max_connections`, `check_keepalive_under_timeouts`,
   run as `test_{epoll,iouring,poll,iocp,kqueue}_*`; `tests/tls_timeouts_test.v` for
-  the HTTPS path (`-d vanilla_tls`, `.github/workflows/tls_backend.yml`);
+  the HTTPS path on epoll and kqueue (`-d vanilla_tls`, `.github/workflows/tls_backend.yml`);
   end to end through an example in `examples/request_limits/src/main_test.v`;
   `core/limits_test.v` for the `idle_ms()` / `sweep_interval_ms()` rules.
 
@@ -603,7 +613,7 @@ Open and partial items only.
 
 ### Phase 2: TLS/HTTPS
 - [x] #15 - TLS bindings
-- [ ] #16 - TLS on io_uring, kqueue and IOCP, h2 over TLS (#156 and async over TLS done)
+- [ ] #16 - TLS on io_uring and IOCP, h2 over TLS (#156, async over TLS and kqueue done)
 - [x] #17 - Self-signed certificates
 - [x] #34 - HTTPS example
 

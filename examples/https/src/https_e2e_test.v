@@ -1,13 +1,14 @@
-// vtest build: linux && vanilla_tls?
+// vtest build: !windows && vanilla_tls?
 module main
 
 // The example served over HTTPS, end to end, with a client that VERIFIES the
 // certificate: what `curl --cacert certs/cert.pem` does. Only with
-// `-d vanilla_tls` on Linux (Mbed TLS is opt-in, and TLS is the epoll
-// backend's); the build constraint on line 1 makes a default `v test` skip
-// the file:
+// `-d vanilla_tls` (Mbed TLS is opt-in), on the platform's default backend:
+// epoll on Linux, kqueue on macOS, the two that serve TLS. The build
+// constraint on line 1 makes a default `v test` skip the file:
 //
-//   v -cc gcc -d vanilla_tls test examples/https/src
+//   v -cc gcc -d vanilla_tls test examples/https/src   # Linux
+//   v -d vanilla_tls test examples/https/src           # macOS
 //
 // The client is vlib's net.openssl (not net.mbedtls: its bundled Mbed TLS
 // objects clash with the system -lmbedtls the server links).
