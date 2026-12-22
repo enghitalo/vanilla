@@ -27,17 +27,30 @@
 #include <errno.h>
 #include <pthread.h> /* the crypto lock (see VTLS_LOCK) */
 
-/* kTLS: hand record crypto to the kernel after the userspace handshake. */
+/* kTLS: hand record crypto to the kernel after the userspace handshake.
+ * Linux only (VTLS_KTLS): elsewhere (macOS) every session stays on userspace
+ * Mbed TLS, and vtls_enable_ktls only ends the handshake's exact reads. */
+#if defined(__linux__)
+#define VTLS_KTLS 1
 #include <linux/tls.h>
 #include <netinet/tcp.h> /* TCP_ULP, SOL_TCP */
+#endif
 #include <sys/socket.h>  /* setsockopt, SOL_TLS (via bits/socket.h) */
 #include <arpa/inet.h>   /* inet_pton for IP: SAN entries */
 #include <netdb.h>       /* getaddrinfo: is a client's host an IP address (ip_host) */
+#if defined(VTLS_KTLS)
 #ifndef SOL_TLS
 #define SOL_TLS 282
 #endif
 #ifndef TLS_RX_EXPECT_NO_PAD
 #define TLS_RX_EXPECT_NO_PAD 4 /* linux/tls.h since 6.0; older headers lack it */
+#endif
+#endif
+/* macOS SDKs before 14 have no MSG_NOSIGNAL (see vtls_bio_send). There the
+ * sockets a session is bound to raise no SIGPIPE themselves: SO_NOSIGPIPE, set
+ * by socket.accept_client and transport.dial_addr. */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
 #endif
 /* The one-time log flags and ktls_off use the generic __atomic builtins
  * (__atomic_load/_store/_exchange): V's bundled tcc has those but not the
@@ -971,6 +984,8 @@ void vtls_error_string(int err, char *buf, size_t len) {
 
 // ---- kTLS handoff -----------------------------------------------------------
 
+#if defined(VTLS_KTLS)
+
 // HKDF-Expand-Label (RFC 8446 §7.1) over a TLS 1.3 traffic secret (already a PRK):
 // SHA-256, empty context. Driven by the PSA key-derivation API (no mbedtls/hkdf.h
 // on the target). Returns 0 on success.
@@ -1169,6 +1184,22 @@ done:
     return s->ktls;
 }
 
+#else /* !VTLS_KTLS */
+
+// No kernel TLS on this platform: the session stays on userspace Mbed TLS,
+// silently (there is nothing to fall back from, so nothing is logged). What
+// the call still does is what every session needs once its handshake is
+// over: scrub the captured traffic secrets, and read ahead from now on (see
+// vtls_bio_recv).
+static int enable_ktls(vtls_session *s, int fd) {
+    (void)fd;
+    memset(&s->keys, 0, sizeof(s->keys));
+    s->readahead = 1;
+    return 0;
+}
+
+#endif /* VTLS_KTLS */
+
 int vtls_enable_ktls(void *sess, int fd) {
     VTLS_LOCK(); // the key derivation runs on PSA
     int ret = enable_ktls((vtls_session *)sess, fd);
@@ -1188,6 +1219,7 @@ int vtls_ktls_failed(void *sess) { return ((vtls_session *)sess)->ktls_failed; }
 // shutdown(SHUT_WR) pushes it). Best effort: errors are ignored, the caller
 // closes next. A no-op on a userspace session.
 void vtls_ktls_abort(void *sess) {
+#if defined(VTLS_KTLS)
     vtls_session *s = (vtls_session *)sess;
     if (!s || !s->ktls) return;
     unsigned char alert[2] = { 2, 80 }; // level fatal, internal_error
@@ -1212,4 +1244,7 @@ void vtls_ktls_abort(void *sess) {
     *CMSG_DATA(cm) = 21; // content type: alert
     // Never MSG_MORE: the ULP rejects it alongside a record type.
     (void)sendmsg(s->net.fd, &msg, MSG_NOSIGNAL);
+#else
+    (void)sess; // never a kTLS session here
+#endif
 }
