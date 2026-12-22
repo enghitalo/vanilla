@@ -16,9 +16,8 @@
 // process. The id is 0, unknown, where there is no connection (on_worker_start,
 // a tombstone's run) and on a worker that does not track connections
 // (io_uring here). The same checks run on the epoll worker (Linux) and the
-// kqueue worker (macOS), but for what kqueue does not have: park deadlines,
-// two requests parked on one fd, on_worker_start and server push. Takeover
-// is inert under tcc (#173): run with gcc or clang.
+// kqueue worker (macOS). Takeover is inert under tcc (#173): run with gcc or
+// clang.
 import server
 import core
 import socket
@@ -549,53 +548,51 @@ fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park
 }
 
 // Requests parked on one shared fd, as on a pooled database connection
-// (watch_fd_persistent): the epoll worker resumes them in order from one
-// readiness edge (drain_pipelined), and each continuation gets its own
-// connection's id. And on_worker_start, with no client at all, sees 0.
-fn test_epoll_conn_id_in_queued_runs() ! {
-	$if linux {
-		ci_reset()
-		mut fds := [2]i32{}
-		assert C.pipe(&fds[0]) == 0
-		C.fcntl(int(fds[0]), C.F_SETFL, C.O_NONBLOCK) // a continuation that finds no byte re-parks
-		mut s := unsafe { ci }
-		stdatomic.store_i64(&s.pipe_r, i64(fds[0]))
-		stdatomic.store_i64(&s.pipe_w, i64(fds[1]))
-		mut h := vtest.start(ci_config(.epoll, 1, server.Limits{}, true))!
-		defer {
-			h.stop()
-			C.close(int(fds[0]))
-			C.close(int(fds[1]))
-		}
-		assert ci_until(&s.start_runs, 1, 3000) == 1
-		assert stdatomic.load_i64(&s.start_id) == 0, 'on_worker_start has no connection'
-		mut a := ci_dial(h.port())!
-		defer {
-			a.close()
-		}
-		mut b := ci_dial(h.port())!
-		defer {
-			b.close()
-		}
-		a.send(ci_get('/id'))!
-		b.send(ci_get('/id'))!
-		assert a.reports(1, 3000).len == 1, a.acc.bytestr()
-		assert b.reports(1, 3000).len == 1, b.acc.bytestr()
-		// a parks first, b queues behind it; one write is both replies.
-		a.send(ci_get('/queue'))!
-		assert ci_until(&s.parked, 1, 3000) == 1
-		b.send(ci_get('/queue'))!
-		assert ci_until(&s.parked, 2, 3000) == 2
-		two := [u8(`a`), `b`]!
-		assert C.vanilla_write(int(fds[1]), &two[0], 2) == 2
-		qa := a.reports(2, 3000)
-		qb := b.reports(2, 3000)
-		got := a.acc.bytestr() + ' / ' + b.acc.bytestr()
-		assert qa.len == 2 && qb.len == 2 && got.count('queued id=') == 2, got
-		assert qa[0] != 0 && qa[1] == qa[0], 'a queued continuation got another id: ${got}'
-		assert qb[0] != 0 && qb[1] == qb[0], 'a queued continuation got another id: ${got}'
-		assert qa[0] != qb[0], got
+// (watch_fd_persistent): the worker resumes them in order (the epoll worker
+// from one readiness edge, drain_pipelined), and each continuation gets its
+// own connection's id. And on_worker_start, with no client at all, sees 0.
+fn check_conn_id_in_queued_runs(backend server.IOBackend) ! {
+	ci_reset()
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	C.fcntl(int(fds[0]), C.F_SETFL, C.O_NONBLOCK) // a continuation that finds no byte re-parks
+	mut s := unsafe { ci }
+	stdatomic.store_i64(&s.pipe_r, i64(fds[0]))
+	stdatomic.store_i64(&s.pipe_w, i64(fds[1]))
+	mut h := vtest.start(ci_config(backend, 1, server.Limits{}, true))!
+	defer {
+		h.stop()
+		C.close(int(fds[0]))
+		C.close(int(fds[1]))
 	}
+	assert ci_until(&s.start_runs, 1, 3000) == 1
+	assert stdatomic.load_i64(&s.start_id) == 0, 'on_worker_start has no connection'
+	mut a := ci_dial(h.port())!
+	defer {
+		a.close()
+	}
+	mut b := ci_dial(h.port())!
+	defer {
+		b.close()
+	}
+	a.send(ci_get('/id'))!
+	b.send(ci_get('/id'))!
+	assert a.reports(1, 3000).len == 1, a.acc.bytestr()
+	assert b.reports(1, 3000).len == 1, b.acc.bytestr()
+	// a parks first, b queues behind it; one write is both replies.
+	a.send(ci_get('/queue'))!
+	assert ci_until(&s.parked, 1, 3000) == 1
+	b.send(ci_get('/queue'))!
+	assert ci_until(&s.parked, 2, 3000) == 2
+	two := [u8(`a`), `b`]!
+	assert C.vanilla_write(int(fds[1]), &two[0], 2) == 2
+	qa := a.reports(2, 3000)
+	qb := b.reports(2, 3000)
+	got := a.acc.bytestr() + ' / ' + b.acc.bytestr()
+	assert qa.len == 2 && qb.len == 2 && got.count('queued id=') == 2, got
+	assert qa[0] != 0 && qa[1] == qa[0], 'a queued continuation got another id: ${got}'
+	assert qb[0] != 0 && qb[1] == qb[0], 'a queued continuation got another id: ${got}'
+	assert qa[0] != qb[0], got
 }
 
 // A client that leaves while parked on a caller-owned fd
@@ -730,6 +727,12 @@ fn test_epoll_conn_id_is_one_per_keep_alive_connection() ! {
 	}
 }
 
+fn test_epoll_conn_id_in_queued_runs() ! {
+	$if linux {
+		check_conn_id_in_queued_runs(.epoll)!
+	}
+}
+
 fn test_epoll_conn_id_in_tombstone_run() ! {
 	$if linux {
 		check_conn_id_in_tombstone_run(.epoll)!
@@ -751,8 +754,7 @@ fn test_epoll_conn_id_unique_across_servers() ! {
 // --- kqueue (macOS) ----------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
 // this file compiling on every OS (tests/backend_behaviors_test.v does the
-// same). kqueue has no park deadlines yet: that part of the keep-alive check
-// is the epoll worker's.
+// same).
 
 fn test_kqueue_conn_id_differs_on_a_reused_fd() ! {
 	$if macos {
@@ -763,7 +765,13 @@ fn test_kqueue_conn_id_differs_on_a_reused_fd() ! {
 fn test_kqueue_conn_id_is_one_per_keep_alive_connection() ! {
 	$if macos {
 		check_conn_id_is_one_per_keep_alive_connection(unsafe { server.IOBackend(0) },
-			false)!
+			true)!
+	}
+}
+
+fn test_kqueue_conn_id_in_queued_runs() ! {
+	$if macos {
+		check_conn_id_in_queued_runs(unsafe { server.IOBackend(0) })!
 	}
 }
 
