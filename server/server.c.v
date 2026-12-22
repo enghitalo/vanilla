@@ -50,7 +50,7 @@ pub mut:
 	// Optional per-worker state; see ServerConfig. make_state runs once per worker
 	// thread, its result reaches every handler call as the worker_state parameter.
 	make_state fn () voidptr = unsafe { nil }
-	// on_worker_start runs once per epoll worker (ServerConfig.on_worker_start).
+	// on_worker_start runs once per epoll or kqueue worker (ServerConfig.on_worker_start).
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// Runs ONCE on the main thread the instant the server is accepting (all
 	// listeners bound + workers spawned), right before run() blocks. See
@@ -245,7 +245,7 @@ pub:
 	// on_worker_start runs once per worker (after make_state, before the loop) to
 	// arm CLIENTLESS background watches — e.g. a periodic timerfd that refreshes
 	// per-worker state with no shared state and no extra thread. Linux/epoll
-	// only, with or without TLS. See core.WorkerStartFn.
+	// (with or without TLS) and macOS/kqueue. See core.WorkerStartFn.
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// after_server_start runs ONCE on the main thread the moment the server is
 	// accepting connections (all listeners bound + listening, workers spawned),
@@ -308,14 +308,17 @@ pub fn new_server(config ServerConfig) !Server {
 		return error('provide a handler')
 	}
 	// on_worker_start arms clientless background watches on the epoll worker's
-	// reactor (plain HTTP or HTTPS); no other backend runs it.
+	// reactor (plain HTTP or HTTPS) and on the kqueue worker's; no other
+	// backend runs it.
 	if config.on_worker_start != unsafe { nil } {
 		$if linux {
 			if config.io_multiplexing != .epoll {
 				return error('on_worker_start requires the epoll backend')
 			}
+		} $else $if darwin {
+			// kqueue, the only backend here (checked below), runs it.
 		} $else {
-			return error('on_worker_start is only supported on the Linux epoll backend')
+			return error('on_worker_start is only supported on the Linux epoll and macOS kqueue backends')
 		}
 	}
 

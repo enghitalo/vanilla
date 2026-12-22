@@ -1,6 +1,6 @@
-// vtest build: linux
-// main.v arms its watch from on_worker_start, which only the Linux epoll
-// backend runs.
+// vtest build: !windows
+// main.v arms its watch from on_worker_start, which the Linux epoll and the
+// macOS kqueue workers run.
 module main
 
 import time
@@ -66,7 +66,6 @@ fn process_cpu_ms() i64 {
 // would burn a whole core for the entire wait.
 fn test_server_serves_and_idles_after_the_hangup() ! {
 	mut h := vtest.start(server.ServerConfig{
-		io_multiplexing: .epoll
 		handler:         handle
 		on_worker_start: on_start
 		limits:          server.Limits{

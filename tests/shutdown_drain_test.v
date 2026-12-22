@@ -8,8 +8,7 @@
 // holds one count from its park until it resumes or closes.
 //
 // The checks, per backend (epoll; io_uring where io_uring_setup is allowed;
-// kqueue on macOS, which enforces no park deadline and parks one request per
-// watched fd, so it runs neither the deadline check nor the last one):
+// kqueue on macOS):
 //   * a handler still running is waited for (io_uring counted only posted
 //     sends, so shutdown() did not wait for it either);
 //   * shutdown() returns only once the parked response was written;
@@ -598,8 +597,7 @@ fn test_iouring_shutdown_waits_for_pipelined_parks() ! {
 // --- kqueue (macOS) -----------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
 // this file compiling on every OS. A parked client that leaves is seen at
-// once, as on epoll. Not here: the park deadline (not enforced on kqueue) and
-// the clients queued on one fd (one request per watched fd there).
+// once, as on epoll.
 
 fn test_kqueue_shutdown_waits_for_running() ! {
 	$if macos {
@@ -629,5 +627,17 @@ fn test_kqueue_shutdown_after_parked_client_left() ! {
 fn test_kqueue_shutdown_waits_for_reparked_chain() ! {
 	$if macos {
 		check_shutdown_waits_for_reparked_chain(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_shutdown_bounded_by_park_deadline() ! {
+	$if macos {
+		check_shutdown_bounded_by_park_deadline(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_shutdown_waits_for_pipelined_parks() ! {
+	$if macos {
+		check_shutdown_waits_for_pipelined_parks(unsafe { server.IOBackend(0) }, true)!
 	}
 }

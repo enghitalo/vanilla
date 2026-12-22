@@ -58,6 +58,8 @@ kqueue_locals=(
     server__KqWorker__drain_takeover:event_loop
     server__KqWorker__deliver_wake:el
     server__KqWorker__notify_closed:el
+    server__KqWorker__run_background:bg_loop
+    server__KqWorker__start_background:startup_loop
 )
 
 status=0

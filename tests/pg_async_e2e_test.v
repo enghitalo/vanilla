@@ -1,5 +1,5 @@
-// vtest build: linux
-// pg_async parked on vanilla's epoll reactor, end to end, against the fake
+// vtest build: !windows
+// pg_async parked on vanilla's epoll and kqueue workers, end to end, against the fake
 // PostgreSQL (pg_async/testdata/fake_pg.py, python3 + stdlib): two workers,
 // two pooled connections each, many clients each pipelining several requests,
 // every query pipelined on a shared connection (acquire_pipelined). Each
@@ -148,7 +148,7 @@ fn q(n int) []u8 {
 	return 'GET /q/${n} HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 }
 
-fn test_pg_async_pipelined_queries_answer_their_own_requests() ! {
+fn check_pipelined_queries_answer_their_own_requests(backend server.IOBackend) ! {
 	if !testkit.fake_pg_available() {
 		eprintln('skipping: python3 not found (the fake PostgreSQL needs it)')
 		return
@@ -158,13 +158,16 @@ fn test_pg_async_pipelined_queries_answer_their_own_requests() ! {
 		fake.stop()
 	}
 	os.setenv('PG_E2E_FAKE_PORT', fake.port.str(), true)
-	drive_pipelined(false)!
+	drive_pipelined(backend, false)!
 	assert fake.stat('authenticated') == 4
 }
 
 // The same over TLS (verify_full): every reply comes behind a TLS 1.3
 // NewSessionTicket, and some are 20000 rows (~300 KB, dozens of TLS records).
-fn test_pg_async_pipelined_queries_over_tls() ! {
+// epoll only so far: Mbed TLS refuses the test CA that gen_test_ca.sh makes
+// with macOS's own openssl (LibreSSL; -0x3d00, a key format error), so the
+// pool fails at bring-up, before any request parks.
+fn check_pipelined_queries_over_tls(backend server.IOBackend) ! {
 	$if !vanilla_tls ? {
 		return
 	}
@@ -187,7 +190,7 @@ fn test_pg_async_pipelined_queries_over_tls() ! {
 	defer {
 		os.unsetenv('PG_E2E_CA')
 	}
-	drive_pipelined(true)!
+	drive_pipelined(backend, true)!
 	assert fake.stat('tls_handshakes') == 4
 	assert fake.stat('authenticated') == 4
 	assert fake.stat('tickets') == fake.stat('queries')
@@ -199,7 +202,7 @@ fn test_pg_async_pipelined_queries_over_tls() ! {
 // interleave on each connection's pipeline. Accept spreads the 24
 // round-robin, 12 per worker: within a worker's 2 x max_inflight (16)
 // pipeline slots, so nothing is shed (503) and every answer is exact.
-fn drive_pipelined(big bool) ! {
+fn drive_pipelined(backend server.IOBackend, big bool) ! {
 	mut scripts := []vtest.Script{}
 	for c in 0 .. 24 {
 		mut send := []u8{}
@@ -224,7 +227,7 @@ fn drive_pipelined(big bool) ! {
 		handler:         pg_e2e_handler
 		make_state:      pg_e2e_state
 		workers:         2
-		io_multiplexing: .epoll
+		io_multiplexing: backend
 	}, scripts)!
 	assert out.conns.len == 24
 	for c, conn in out.conns {
@@ -267,7 +270,8 @@ fn pg_e2e_maintenance(worker_state voidptr, mut event_loop core.EventLoop) {
 // advances a re-dial, while each lookup the Resolver makes takes 2 s on its
 // thread. Every request still answers within milliseconds: 200, or 503 while
 // both connections are re-dialing, and the re-dials keep completing.
-fn test_pg_async_redial_does_not_wait_for_the_resolver() ! {
+// Linux only: the pool's start_maintenance needs a timerfd.
+fn check_redial_does_not_wait_for_the_resolver(backend server.IOBackend) ! {
 	if !testkit.fake_pg_available() {
 		return
 	}
@@ -312,7 +316,7 @@ fn test_pg_async_redial_does_not_wait_for_the_resolver() ! {
 		}
 		on_worker_start: pg_e2e_maintenance
 		workers:         1
-		io_multiplexing: .epoll
+		io_multiplexing: backend
 	})!
 	defer {
 		h.stop()
@@ -360,4 +364,34 @@ fn test_pg_async_redial_does_not_wait_for_the_resolver() ! {
 	assert worst < 500, 'a request waited ${worst} ms: the worker resolved'
 	assert ok >= 10, 'the re-dials did not complete'
 	assert fake.stat('authenticated') >= ok // every query had a connection of its own
+}
+
+// --- kqueue (macOS) ----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on Linux, where the member does not exist.
+
+fn test_kqueue_pg_async_pipelined_queries_answer_their_own_requests() ! {
+	$if macos {
+		check_pipelined_queries_answer_their_own_requests(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_pg_async_pipelined_queries_answer_their_own_requests() ! {
+	$if linux {
+		check_pipelined_queries_answer_their_own_requests(.epoll)!
+	}
+}
+
+fn test_epoll_pg_async_pipelined_queries_over_tls() ! {
+	$if linux {
+		check_pipelined_queries_over_tls(.epoll)!
+	}
+}
+
+fn test_epoll_pg_async_redial_does_not_wait_for_the_resolver() ! {
+	$if linux {
+		check_redial_does_not_wait_for_the_resolver(.epoll)!
+	}
 }

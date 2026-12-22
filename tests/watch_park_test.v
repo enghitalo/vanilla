@@ -18,7 +18,9 @@
 //   - a request parked on its own socket's writability resumes, and the
 //     worker sleeps afterwards;
 //   - a .suspend that armed no watch sends what was appended, then closes;
-//   - a continuation that appends and parks again has that piece sent at once.
+//   - a continuation that appends and parks again has that piece sent at once;
+//   - a clientless watch armed in on_worker_start runs when its fd is ready,
+//     as often as it watches again, and its fd is closed once it is done.
 //
 // The raw-socket checks read until the server closes, with no deadline of
 // their own, like the rest of the suite: a hang is a failure, and the CI
@@ -87,6 +89,9 @@ mut:
 	pool_r  i64 // the caller-owned fd /pool parks on, and its other end
 	pool_w  i64
 	orphans i64 // /pool continuations that ran orphaned
+	bg_r    i64 // the fd wp_on_start watches, with no client
+	bg_runs i64 // runs of its continuation
+	bg_last i64 // the byte the last one read
 }
 
 const wp = &WpState{}
@@ -98,6 +103,9 @@ fn wp_reset() {
 	stdatomic.store_i64(&s.pool_r, -1)
 	stdatomic.store_i64(&s.pool_w, -1)
 	stdatomic.store_i64(&s.orphans, 0)
+	stdatomic.store_i64(&s.bg_r, -1)
+	stdatomic.store_i64(&s.bg_runs, 0)
+	stdatomic.store_i64(&s.bg_last, 0)
 }
 
 // wp_target_is reports whether the request line's target is exactly `target`.
@@ -218,6 +226,28 @@ fn wp_pool_done(mut res []u8, ready_fd int, _ready_fd_error bool, _watch_payload
 fn wp_self_done(mut res []u8, _ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
 	res << wp_self
 	return .done
+}
+
+// wp_on_start is the worker's on_worker_start: it arms a clientless watch on
+// the fd the check made.
+fn wp_on_start(_worker_state voidptr, mut event_loop core.EventLoop) {
+	mut s := unsafe { wp }
+	event_loop.watch_fd(int(stdatomic.load_i64(&s.bg_r)), .readable, wp_bg_step, unsafe { nil })
+}
+
+// wp_bg_step is that watch's continuation: it takes one byte and watches
+// again, or ends the watch on `e` (.done: the runtime closes the fd).
+fn wp_bg_step(mut _res []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut s := unsafe { wp }
+	mut b := u8(0)
+	C.vanilla_read(ready_fd, &b, 1)
+	stdatomic.store_i64(&s.bg_last, i64(b))
+	stdatomic.add_i64(&s.bg_runs, 1)
+	if b == `e` {
+		return .done
+	}
+	event_loop.watch_fd(ready_fd, .readable, wp_bg_step, unsafe { nil })
+	return .suspend
 }
 
 // wp_start brings up a one-worker server on `backend`.
@@ -582,6 +612,68 @@ fn check_stream_as_you_go(backend server.IOBackend) ! {
 	assert done.inflight_after == 0
 }
 
+// A clientless watch armed in on_worker_start (ServerConfig.on_worker_start)
+// runs on the worker's loop when its fd is ready, once per readiness for as
+// long as it watches again, beside the requests the worker serves and
+// without spinning in between. When its continuation returns .done the
+// runtime closes the fd.
+fn check_worker_start_watch(backend server.IOBackend) ! {
+	wp_reset()
+	C.signal(C.SIGPIPE, C.SIG_IGN)
+	mut s := unsafe { wp }
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	bg_w := int(fds[1])
+	defer {
+		C.close(bg_w)
+	}
+	stdatomic.store_i64(&s.bg_r, i64(fds[0]))
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         wp_handler
+		on_worker_start: wp_on_start
+		workers:         1
+	})!
+	defer {
+		h.stop()
+	}
+	a := u8(`a`)
+	assert C.vanilla_write(bg_w, &a, 1) == 1
+	assert wp_until(&s.bg_runs, 1), '${backend}: the watch armed in on_worker_start never ran'
+	assert stdatomic.load_i64(&s.bg_last) == i64(`a`)
+	// The worker serves requests beside it, and sleeps while the fd is quiet.
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_ok_req
+			}]
+		},
+	])!
+	assert o.conns[0].frames.len == 1 && o.conns[0].frames[0] == wp_ok
+	idle_cpu := wp_idle_cpu()
+	assert idle_cpu <= wp_idle_cpu_ms, '${backend}: the server used ${idle_cpu} ms of CPU in ${wp_idle_ms} ms with a clientless watch armed'
+	assert stdatomic.load_i64(&s.bg_runs) == 1, '${backend}: the clientless watch ran with nothing to read'
+	b := u8(`b`)
+	assert C.vanilla_write(bg_w, &b, 1) == 1
+	assert wp_until(&s.bg_runs, 2), '${backend}: the watch did not run again after it re-armed'
+	// .done ends it: the runtime closes the read end, so a write then fails.
+	e := u8(`e`)
+	assert C.vanilla_write(bg_w, &e, 1) == 1
+	assert wp_until(&s.bg_runs, 3)
+	mut closed := false
+	for _ in 0 .. 2000 {
+		if C.vanilla_write(bg_w, &a, 1) == -1 {
+			closed = true
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	assert closed, '${backend}: the fd of a clientless watch that returned .done is still open'
+	assert stdatomic.load_i64(&s.bg_runs) == 3
+	again := h.send(o.group, wp_ok_req, vtest.frames(2))!
+	assert again.conns[0].frames.len == 2 && !again.conns[0].eof
+}
+
 // --- kqueue (macOS) ----------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
 // this file compiling on every OS (tests/backend_behaviors_test.v does the
@@ -635,6 +727,12 @@ fn test_kqueue_stream_as_you_go() ! {
 	}
 }
 
+fn test_kqueue_worker_start_watch() ! {
+	$if macos {
+		check_worker_start_watch(unsafe { server.IOBackend(0) })!
+	}
+}
+
 // --- epoll (Linux) -----------------------------------------------------------
 
 fn test_epoll_pipelined_behind_parked() ! {
@@ -682,5 +780,11 @@ fn test_epoll_suspend_without_watch() ! {
 fn test_epoll_stream_as_you_go() ! {
 	$if linux {
 		check_stream_as_you_go(.epoll)!
+	}
+}
+
+fn test_epoll_worker_start_watch() ! {
+	$if linux {
+		check_worker_start_watch(.epoll)!
 	}
 }

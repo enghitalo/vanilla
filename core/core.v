@@ -271,8 +271,8 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInte
 // chain, a reply that arrives in pieces) gets a fresh one, so pass the time
 // left to bound a whole request.
 //
-// Enforced by the epoll worker. Elsewhere (io_uring, kqueue) it is a
-// plain watch_fd: the deadline is not enforced and timed_out() stays false.
+// Enforced by the epoll and kqueue workers. On io_uring it is a plain
+// watch_fd: the deadline is not enforced and timed_out() stays false.
 // A clientless background watch (on_worker_start, watch_fd_background) has no
 // deadline.
 pub fn (mut event_loop EventLoop) watch_fd_deadline(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr, timeout_ms int) {
@@ -319,9 +319,9 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent_deadline(fd int, interest 
 //     abandon the work (pg_async: PgConn.cancel); to give up on the
 //     connection, shutdown(2) its socket (the tombstone then drains on the
 //     hangup). A close(2) there leaves no draining run: a closed fd
-//     reports nothing, and the epoll worker drops the tombstone once the
-//     number names another file (vanilla#342). Hand the connection back
-//     in this run then.
+//     reports nothing, and the epoll and kqueue workers drop the tombstone
+//     once the number names another file (vanilla#342). Hand the connection
+//     back in this run then.
 // Always false outside a continuation, and on backends that do not enforce
 // deadlines.
 @[inline]
@@ -357,11 +357,12 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 // The epoll worker runs every tombstone so. On io_uring, a client that
 // disconnects while parked is noticed only when its request resumes, so that
 // run is a live one (.ready) whose answer fails to send, and no park times
-// out (deadlines are the epoll worker's); a park rejected there, or a
-// pipelined one that suspends without a watch, runs orphaned. The kqueue
+// out (deadlines are the epoll and kqueue workers'); a park rejected there,
+// or a pipelined one that suspends without a watch, runs orphaned. The kqueue
 // worker runs its tombstones so too: a client that left while parked on a
-// caller-owned fd, and a park its handler rejected (no park times out there
-// either). Always false outside a continuation.
+// caller-owned fd or on a fd others wait on, a park its handler rejected, and
+// a park that timed out.
+// Always false outside a continuation.
 @[inline]
 pub fn (event_loop &EventLoop) orphaned() bool {
 	return event_loop.reason == .orphaned
@@ -375,8 +376,8 @@ pub fn (event_loop &EventLoop) orphaned() bool {
 // .suspend to keep watching; .done/.close and the runtime detaches AND closes
 // the fd. Fire-and-forget I/O tied to the worker, e.g. pg_async's
 // CancelRequest. Returns false, arming nothing, where the worker cannot run
-// clientless watches (every backend but the epoll worker): the fd is
-// then still the caller's to close.
+// clientless watches (every backend but the epoll and kqueue workers): the
+// fd is then still the caller's to close.
 pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) bool {
 	mut bg := EventLoop{
 		...event_loop
@@ -424,14 +425,14 @@ pub fn reject_register(mut event_loop EventLoop, ext_fd int, interest WatchInter
 //     or .close (do NOT re-arm) — a re-armed watch on a dead level-triggered
 //     fd busy-spins. (A timerfd never hangs up, so a refresh watch can ignore it.)
 //
-// The background watch shares the worker's epoll loop with normal request
-// handling. epoll backend only.
+// The background watch shares the worker's event loop with normal request
+// handling. The epoll and kqueue workers only.
 pub type WorkerStartFn = fn (worker_state voidptr, mut event_loop EventLoop)
 
 // AfterStartFn runs ONCE, on the main thread, the moment the server is accepting
 // connections — every listener is bound + listening and the worker threads are
 // spawned — right before run() blocks in its accept/idle loop. Unlike
-// WorkerStartFn (which is per-worker, on the worker thread, epoll-only), this is a
+// WorkerStartFn (which is per-worker, on the worker thread, epoll and kqueue only), this is a
 // single process-level lifecycle hook and works on EVERY backend.
 //
 // It takes no arguments: it is the "server is up" signal. Use it to log
@@ -481,7 +482,7 @@ pub:
 	// the earliest, so it fires within ~1 ms of its time and needs no other
 	// timeout set. Read, write and idle deadlines never apply to a parked
 	// request, so without it a park waits as long as its fd does. 0 ⇒ none.
-	// Epoll worker only (io_uring and kqueue do not enforce it).
+	// Enforced by the epoll and kqueue workers (io_uring does not).
 	park_timeout_ms int
 }
 

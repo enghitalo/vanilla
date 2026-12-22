@@ -25,7 +25,7 @@ per-request allocation.
 |---|---|---|---|
 | Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, TLS |
 | Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state` |
-| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, connection takeover, server push (subscriptions, mailbox), `make_state`, limits + timeouts, TLS, `core.queue_file` (`sendfile(2)`, plain HTTP) |
+| macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, limits + timeouts, TLS, `core.queue_file` (`sendfile(2)`, plain HTTP) |
 | Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.done`/`.close` only (`.suspend` closes), `make_state`, limits + timeouts |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, never a default |
 
@@ -51,9 +51,10 @@ per-request allocation.
   when that fd is ready, with `event_loop.orphaned()` true, to drain the reply
   (its answer is discarded). Linux epoll (plain HTTP and HTTPS) + io_uring and
   macOS/kqueue; on Windows/IOCP a `.suspend` closes the connection (no watch
-  reactor there yet). kqueue parks one request per watched fd: a second one
-  parking on an fd that already has a parked request is not armed, and its
-  connection is closed.
+  reactor there yet). Several requests may park on one fd (a pooled
+  connection carrying pipelined queries): on epoll and kqueue they are
+  resumed in the order they parked, one readiness serving as many as have
+  their reply.
 - **Bounding a wait** — a park lasts as long as its fd takes, unless it has a
   deadline: `Limits.park_timeout_ms` for every park, or one per watch with
   `event_loop.watch_fd_deadline(..., timeout_ms)` /
@@ -64,11 +65,11 @@ per-request allocation.
   event loop; a persistent fd keeps a tombstone that consumes the reply still
   due, in order, in a run that sees `event_loop.orphaned()` (see
   `core.EventLoop.timed_out`, `core.EventLoop.orphaned`). The epoll worker
-  enforces it, with or without TLS; on io_uring and kqueue a deadline watch is
-  a plain watch.
+  enforces it, with or without TLS, and so does kqueue; on io_uring a deadline
+  watch is a plain watch.
   `event_loop.watch_fd_background(...)` arms a clientless watch from a handler
   or continuation (fire-and-forget I/O on the worker, e.g. pg_async's
-  CancelRequest; epoll worker only, false elsewhere).
+  CancelRequest; the epoll and kqueue workers only, false elsewhere).
 - **Server push** — a taken-over connection (WebSocket, SSE, h2c) can
   `event_loop.subscribe(wake_fn, sub_state)`: it keeps reading its client,
   and its wake fn (a `core.WakeFn`, called on its own worker between client
@@ -110,7 +111,7 @@ per-request allocation.
 
 `on_worker_start` arms clientless background watches (e.g. a periodic timerfd that
 refreshes per-worker state with no extra thread). Linux/epoll, plain HTTP or
-HTTPS.
+HTTPS, and macOS/kqueue.
 
 ## Minimal server
 
@@ -179,8 +180,8 @@ Behind a load balancer that pools upstream connections, keep `idle_timeout_ms`
 longer than the balancer's own idle timeout, or it will reuse a connection the
 server is closing and answer 502.
 
-io_uring and kqueue (macOS) enforce every limit and timeout but the park
-deadlines.
+kqueue (macOS) enforces every limit and timeout; io_uring every one but the
+park deadlines.
 
 ### Running out of file descriptors
 

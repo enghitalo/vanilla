@@ -3,7 +3,8 @@ module main
 // Async-runtime example: detecting a watched-fd hangup via ready_fd_error.
 //
 // A clientless background watch (armed by on_worker_start) sits on the read end
-// of a pipe whose writer has gone away. epoll delivers that edge as EPOLLHUP; the
+// of a pipe whose writer has gone away. epoll delivers that edge as EPOLLHUP,
+// kqueue as EV_EOF; the
 // runtime surfaces it to the continuation as the portable ready_fd_error == true,
 // so the continuation RELEASES the fd (returns .close) instead of re-arming it.
 // Re-arming a level-triggered watch on a dead fd would busy-spin forever — this
@@ -34,7 +35,7 @@ fn on_start(worker_state voidptr, mut event_loop core.EventLoop) {
 		return
 	}
 	read_fd, write_fd := int(fds[0]), int(fds[1])
-	C.close(write_fd) // producer gone -> read_fd reports EPOLLHUP on the next poll
+	C.close(write_fd) // producer gone -> read_fd reports a hangup on the next poll
 	event_loop.watch_fd(read_fd, .readable, on_source_event, unsafe { nil })
 }
 
@@ -59,7 +60,6 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 fn main() {
 	mut srv := server.new_server(server.ServerConfig{
 		port:            8098
-		io_multiplexing: .epoll
 		handler:         handle
 		on_worker_start: on_start
 	})!

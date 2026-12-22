@@ -1,5 +1,6 @@
-// vtest build: linux
-// A query that hangs, end to end on the epoll reactor (vanilla#200): the
+// vtest build: !windows
+// A query that hangs, end to end on the platform's worker, epoll on Linux and
+// kqueue on macOS (vanilla#200): the
 // request parks on its pooled connection with a deadline
 // (watch_fd_persistent_deadline); when the deadline passes, the continuation
 // cancels the query (PgConn.cancel, a CancelRequest driven as a background
