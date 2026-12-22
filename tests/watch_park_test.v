@@ -18,6 +18,8 @@
 //   - a request parked on its own socket's writability resumes, and the
 //     worker sleeps afterwards;
 //   - a .suspend that armed no watch sends what was appended, then closes;
+//   - unless it is a continuation's, with other requests parked behind it on
+//     its fd: it keeps its place there, and its reply stays its own;
 //   - a continuation that appends and parks again has that piece sent at once;
 //   - a clientless watch armed in on_worker_start runs when its fd is ready,
 //     as often as it watches again, and its fd is closed once it is done.
@@ -58,6 +60,7 @@ const wp_pool_req = 'GET /pool HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_self_req = 'GET /self HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_nowatch_req = 'GET /nowatch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_stream_req = 'GET /stream HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_queued_req = 'GET /queued HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 
 const wp_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'.bytes()
 const wp_waited = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nwaited'.bytes()
@@ -89,6 +92,7 @@ mut:
 	pool_r  i64 // the caller-owned fd /pool parks on, and its other end
 	pool_w  i64
 	orphans i64 // /pool continuations that ran orphaned
+	lazy    i64 // runs of the first /queued continuation
 	bg_r    i64 // the fd wp_on_start watches, with no client
 	bg_runs i64 // runs of its continuation
 	bg_last i64 // the byte the last one read
@@ -103,6 +107,7 @@ fn wp_reset() {
 	stdatomic.store_i64(&s.pool_r, -1)
 	stdatomic.store_i64(&s.pool_w, -1)
 	stdatomic.store_i64(&s.orphans, 0)
+	stdatomic.store_i64(&s.lazy, 0)
 	stdatomic.store_i64(&s.bg_r, -1)
 	stdatomic.store_i64(&s.bg_runs, 0)
 	stdatomic.store_i64(&s.bg_last, 0)
@@ -131,6 +136,10 @@ fn wp_target_is(req []u8, target string) bool {
 //              readable, and the continuation answers wp_waited
 //   /pool    — parks on the check's caller-owned fd (watch_fd_persistent) and
 //              answers the byte its continuation read there
+//   /queued  — parks on that fd too, one request behind the other, and
+//              answers the byte its continuation read there; the first one's
+//              continuation suspends without a watch on its first run (a
+//              contract violation on purpose)
 //   /self    — parks on its own socket's writability, then answers wp_self
 //   /nowatch — appends wp_nowatch and suspends without a watch (a contract
 //              violation on purpose)
@@ -165,6 +174,14 @@ fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut 
 	if wp_target_is(req, '/pool') {
 		event_loop.watch_fd_persistent(int(stdatomic.load_i64(&s.pool_r)), .readable,
 			wp_pool_done, unsafe { nil })
+		stdatomic.add_i64(&s.parked, 1)
+		return .suspend
+	}
+	if wp_target_is(req, '/queued') {
+		// The payload marks the first request there.
+		first := stdatomic.load_i64(&s.parked) == 0
+		event_loop.watch_fd_persistent(int(stdatomic.load_i64(&s.pool_r)), .readable,
+			wp_queued_done, if first { voidptr(s) } else { unsafe { nil } })
 		stdatomic.add_i64(&s.parked, 1)
 		return .suspend
 	}
@@ -217,6 +234,24 @@ fn wp_pool_done(mut res []u8, ready_fd int, _ready_fd_error bool, _watch_payload
 	if event_loop.orphaned() {
 		stdatomic.add_i64(&s.orphans, 1)
 		return .done
+	}
+	res << wp_pool_head
+	res << b
+	return .done
+}
+
+// wp_queued_done answers the reply byte it reads on the shared fd, and waits
+// on while there is none. The first request's continuation (a payload)
+// suspends on its first run having read nothing and watched nothing.
+fn wp_queued_done(mut res []u8, ready_fd int, _ready_fd_error bool, watch_payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut s := unsafe { wp }
+	if watch_payload != unsafe { nil } && stdatomic.add_i64(&s.lazy, 1) == 1 {
+		return .suspend
+	}
+	mut b := u8(0)
+	if C.vanilla_read(ready_fd, &b, 1) != 1 {
+		event_loop.watch_fd_persistent(ready_fd, .readable, wp_queued_done, watch_payload)
+		return .suspend
 	}
 	res << wp_pool_head
 	res << b
@@ -577,6 +612,63 @@ fn check_suspend_without_watch(backend server.IOBackend) ! {
 	assert out.active_after == 0
 }
 
+// Two requests parked on one caller-owned fd, the first one's reply arrives,
+// and its continuation suspends without watching anything. It is the head of
+// the fd's queue: closed, or its place given to the request behind it, that
+// one would read the first one's reply. It keeps its place and runs again on
+// the fd's next report (the reply is still there), and the request behind it
+// waits for its own.
+fn check_queued_head_suspends_without_watch(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { wp }
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	pool_r := int(fds[0])
+	pool_w := int(fds[1])
+	defer {
+		C.close(pool_r)
+		C.close(pool_w)
+	}
+	// The request behind finds no reply of its own on the first one's event.
+	C.fcntl(pool_r, C.F_SETFL, C.fcntl(pool_r, C.F_GETFL, 0) | C.O_NONBLOCK)
+	stdatomic.store_i64(&s.pool_r, i64(pool_r))
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_queued_req
+				want: 0
+			}]
+		},
+	])!
+	wp_parked(backend, 1)!
+	o2 := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_queued_req
+				want: 0
+			}]
+		},
+	])!
+	wp_parked(backend, 2)!
+	a := u8(`A`)
+	assert C.vanilla_write(pool_w, &a, 1) == 1
+	first := h.wait(o.group, vtest.frames(1))!
+	mut want := wp_pool_head.clone()
+	want << `A`
+	c := first.conns[0]
+	assert c.frames.len == 1 && c.frames[0] == want, '${backend}: the head of the queue got ${c.raw.bytestr()} (eof ${c.eof})'
+	assert stdatomic.load_i64(&s.lazy) == 2, '${backend}: the head ran ${stdatomic.load_i64(&s.lazy)} times'
+	b := u8(`B`)
+	assert C.vanilla_write(pool_w, &b, 1) == 1
+	second := h.wait(o2.group, vtest.frames(1))!
+	want[want.len - 1] = `B`
+	c2 := second.conns[0]
+	assert c2.frames.len == 1 && c2.frames[0] == want, '${backend}: the request behind got ${c2.raw.bytestr()}'
+}
+
 // A continuation that appends a piece of the response and parks again has
 // that piece sent at once (a streamed response), not held until .done; the
 // connection then serves the next request.
@@ -721,6 +813,12 @@ fn test_kqueue_suspend_without_watch() ! {
 	}
 }
 
+fn test_kqueue_queued_head_suspends_without_watch() ! {
+	$if macos {
+		check_queued_head_suspends_without_watch(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_stream_as_you_go() ! {
 	$if macos {
 		check_stream_as_you_go(unsafe { server.IOBackend(0) })!
@@ -774,6 +872,12 @@ fn test_epoll_park_on_own_writability() ! {
 fn test_epoll_suspend_without_watch() ! {
 	$if linux {
 		check_suspend_without_watch(.epoll)!
+	}
+}
+
+fn test_epoll_queued_head_suspends_without_watch() ! {
+	$if linux {
+		check_queued_head_suspends_without_watch(.epoll)!
 	}
 }
 

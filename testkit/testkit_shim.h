@@ -38,10 +38,31 @@ static inline int testkit_kq_reads(int kq, int fd) {
 	EV_SET(&k, fd, EVFILT_READ, EV_ENABLE, 0, 0, 0);
 	return kevent(kq, &k, 1, 0, 0, 0) == 0;
 }
+// How many TCP sockets below `limit` kqueue kq reads: a worker's connections.
+// Only TCP sockets are asked about (testkit_kq_reads rewrites the udata of
+// the registration it finds, which is 0 for a connection and the watch's
+// generation for a watched fd), so a watched fd must not be a TCP socket
+// where this is used.
+static inline int testkit_kq_conns(int kq, int limit) {
+	int n = 0;
+	for (int fd = 0; fd < limit; fd++) {
+		struct sockaddr_storage ss;
+		socklen_t len = sizeof(ss);
+		if (getsockname(fd, (struct sockaddr *)&ss, &len) != 0) continue;
+		if (ss.ss_family != AF_INET && ss.ss_family != AF_INET6) continue;
+		n += testkit_kq_reads(kq, fd);
+	}
+	return n;
+}
 #else
 static inline int testkit_kq_reads(int kq, int fd) {
 	(void)kq;
 	(void)fd;
+	return 0;
+}
+static inline int testkit_kq_conns(int kq, int limit) {
+	(void)kq;
+	(void)limit;
 	return 0;
 }
 #endif

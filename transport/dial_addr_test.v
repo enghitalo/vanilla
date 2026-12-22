@@ -71,6 +71,11 @@ fn test_dial_addr_ipv4_and_ipv6() {
 			assert opt(fd, C.IPPROTO_TCP, C.TCP_KEEPCNT) == 3, ip
 			assert opt(fd, C.IPPROTO_TCP, C.TCP_USER_TIMEOUT) == 30_000, ip
 		}
+		$if macos {
+			// The user timeout, as the two options macOS has for it.
+			assert opt(fd, C.IPPROTO_TCP, C.TCP_CONNECTIONTIMEOUT) == 30, ip
+			assert opt(fd, C.IPPROTO_TCP, C.TCP_RXT_CONNDROPTIME) == 30, ip
+		}
 		close_fd(fd)
 		// 0 leaves an option at the OS default.
 		fd2 := dial_addr(&a, TcpOpts{
@@ -83,6 +88,17 @@ fn test_dial_addr_ipv4_and_ipv6() {
 		assert opt(fd2, C.SOL_SOCKET, C.SO_KEEPALIVE) == 0
 		$if linux {
 			assert opt(fd2, C.IPPROTO_TCP, C.TCP_USER_TIMEOUT) == 0
+		}
+		$if macos {
+			assert opt(fd2, C.IPPROTO_TCP, C.TCP_RXT_CONNDROPTIME) == 0
+			// 1500 ms rounds up: the bound is never shorter than asked for.
+			fd3 := dial_addr(&a, TcpOpts{
+				user_timeout_ms: 1500
+			})
+			assert fd3 >= 0
+			assert opt(fd3, C.IPPROTO_TCP, C.TCP_CONNECTIONTIMEOUT) == 2
+			assert opt(fd3, C.IPPROTO_TCP, C.TCP_RXT_CONNDROPTIME) == 2
+			close_fd(fd3)
 		}
 		close_fd(fd2)
 	}

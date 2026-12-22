@@ -191,9 +191,11 @@ mut:
 	late_shutdown  []KqLateShutdown
 	closed_q       []KqClosedNote
 	// Several waiters on one fd (watch_queue_darwin.c.v). run_src is the fd
-	// whose head runs with no client (run_orphan, run_background): a watch on
-	// it from that run is the head's own. orphan_step is the other caller-owned
-	// fd a tombstone's run last stepped to. drain_fd is the fd whose waiters
+	// whose head's continuation is running (resume, run_orphan,
+	// run_background), -1 once that head gave the fd up (gave_up): a watch on
+	// it from a run with no client is the head's own, and one from another
+	// caller may be on a new file under the number. orphan_step is the other
+	// caller-owned fd a tombstone's run last stepped to. drain_fd is the fd whose waiters
 	// on_watch_event is running. batch and batch_len are the events of the
 	// kevent() call being served, where a registration that is out of the
 	// kqueue may still have its event (event_pending).
@@ -1305,6 +1307,11 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 	// The slot's value for this caller: its connection, or a clientless watch.
 	slot_client := if client_fd < 0 { kq_watch_background } else { client_fd }
 	mut holder := w.watches[ext_fd].client_fd
+	if holder != slot_client && ext_fd == w.run_src && w.gave_up(ext_fd) {
+		// A watch for another caller, from the continuation of ext_fd's head,
+		// which is done with that fd: a fresh watch, not one behind it.
+		holder = kq_watch_free
+	}
 	if holder != kq_watch_free && (holder != slot_client || (client_fd < 0 && ext_fd != w.run_src)) {
 		// Someone else waits on ext_fd: this watch queues behind it, on the
 		// registration the fd has (join_watch).
@@ -1473,7 +1480,8 @@ fn (mut w KqWorker) leave_watch(ext_fd int, fd int, timed_out bool) {
 //   .suspend — it watched again (a multi-step chain, or the next piece of a
 //              streamed response): what it appended goes out now, and the
 //              request stays parked. With no watch armed nothing would
-//              resume it: what was appended goes out, then the close;
+//              resume it: what was appended goes out, then the close
+//              (unless others wait behind it on that fd: stays_head);
 //   .close   — what was appended goes out, then the close.
 @[direct_array_access]
 fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
@@ -1508,15 +1516,22 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	// response, another client's. The gate is closed around the call:
 	// queue_file refuses, and the continuation writes its body itself.
 	core.set_queue_file_allowed(false)
+	w.run_src = ext_fd // a waiter behind the head runs here too: gave_up tells
 	step := call_wake(cont, mut cs.write_buf, ext_fd, ready_err, udata, w.state, mut event_loop)
+	w.run_src = -1
 	core.set_queue_file_allowed(true)
 	mut armed := event_loop.last_watched
 	w.take_takeover(mut cs, step) // an upgrade whose handler parked first
-	if armed != ext_fd {
+	if armed < 0 && step == .suspend && w.stays_head(ext_fd, fd, timed_out, ready_err) {
+		// It watched nothing, with others waiting behind it: it keeps its
+		// place, and its fd is armed again for it.
+		armed = ext_fd
+	} else if armed != ext_fd {
 		// It stopped waiting on ext_fd. Before anything else is served: a
 		// request behind this one may park there.
 		w.leave_watch(ext_fd, fd, timed_out)
-	} else if step != .suspend && !timed_out && w.watches[ext_fd].queue.len > 0 {
+	} else if step != .suspend && !timed_out && w.watches[ext_fd].queue.len > 0
+		&& w.watches[ext_fd].client_fd == fd {
 		// It watched ext_fd again, yet is done: with others waiting behind it,
 		// it read its own reply and the next one is theirs, so it gives its
 		// place up (as the epoll worker's drain does) instead of leaving a

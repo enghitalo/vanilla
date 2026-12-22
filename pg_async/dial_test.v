@@ -49,6 +49,10 @@ fn assert_tuned(fd int) {
 		assert C.pg_async_getsockopt_int(fd, C.IPPROTO_TCP, C.TCP_KEEPCNT) == 3
 		assert C.pg_async_getsockopt_int(fd, C.IPPROTO_TCP, C.TCP_USER_TIMEOUT) == 30_000
 	}
+	$if macos {
+		assert C.pg_async_getsockopt_int(fd, C.IPPROTO_TCP, C.TCP_CONNECTIONTIMEOUT) == 30
+		assert C.pg_async_getsockopt_int(fd, C.IPPROTO_TCP, C.TCP_RXT_CONNDROPTIME) == 30
+	}
 }
 
 fn test_every_connection_is_tuned() {
