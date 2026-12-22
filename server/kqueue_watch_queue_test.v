@@ -207,6 +207,78 @@ fn test_next_head_promotes_in_order() {
 	assert w.watches[r].client_fd == kq_watch_free
 }
 
+// Promoting moves the waiters down in the buffer the queue has: nothing is
+// allocated per promoted waiter, and the next burst fills the same buffer.
+// (array.delete does that for a buffer no slice shares; one that reallocated
+// would fail here.)
+fn test_next_head_keeps_the_queue_buffer() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	for i in 0 .. 4 {
+		mut l := qt_loop(w, 100 + i)
+		l.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(i)))
+	}
+	buf := w.watches[r].queue.data
+	cap := w.watches[r].queue.cap
+	w.next_head(r)
+	w.next_head(r)
+	assert qt_queue(w, r) == [103]
+	assert w.watches[r].queue.data == buf && w.watches[r].queue.cap == cap
+	w.next_head(r)
+	assert w.watches[r].client_fd == 103 && w.watches[r].queue.len == 0
+	for i in 0 .. 2 {
+		mut l := qt_loop(w, 110 + i)
+		l.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(10 + i)))
+	}
+	assert qt_queue(w, r) == [110, 111]
+	assert w.watches[r].queue.data == buf && w.watches[r].queue.cap == cap
+}
+
+// A watch for another caller (watch_fd_background) made by the continuation
+// of a fd's head, on that fd's number. While the head's registration is in
+// the kqueue the newcomer waits behind it. Once it has reported and nobody
+// waits behind the head, the head is done with the fd (it closed it, and the
+// number is a new file's, or it hands it over): the newcomer is a watch of
+// its own, with a registration of its own.
+fn test_watch_for_another_caller_from_the_heads_run() {
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	c := qt_conn(mut w, r)
+	mut l := qt_loop(w, c)
+	l.watch_fd(r, .readable, qt_cont, voidptr(u64(1)))
+	w.run_src = r
+	mut bg := qt_loop(w, -1)
+	bg.watch_fd(r, .readable, qt_cont, voidptr(u64(2)))
+	assert bg.last_watched == r
+	assert w.watches[r].client_fd == c && qt_queue(w, r) == [kq_watch_background]
+	assert w.run_src == r
+	w.run_src = -1
+
+	r2, w2 := qt_pipe()
+	c2 := qt_conn(mut w, r2)
+	mut l2 := qt_loop(w, c2)
+	l2.watch_fd(r2, .readable, qt_cont, voidptr(u64(3)))
+	b := u8(`x`)
+	assert C.write(w2, &b, 1) == 1
+	mut events := [8]C.kevent{}
+	assert qt_wait(mut w, mut events) == 1
+	gen := w.watches[r2].gen
+	// As on_watch_event leaves it for the head's run.
+	w.watches[r2].armed = false
+	w.run_src = r2
+	mut bg2 := qt_loop(w, -1)
+	bg2.watch_fd(r2, .readable, qt_cont, voidptr(u64(4)))
+	assert bg2.last_watched == r2
+	assert w.watches[r2].client_fd == kq_watch_background
+	assert w.watches[r2].udata == voidptr(u64(4)) && w.watches[r2].queue.len == 0
+	assert w.watches[r2].armed && w.watches[r2].gen != gen
+	assert w.run_src == -1
+	// The readiness is the new watch's own: its registration reports.
+	assert qt_wait(mut w, mut events) == 1
+	assert int(events[0].ident) == r2 && u64(events[0].udata) == w.watches[r2].gen
+	_ = wr
+}
+
 // A waiter whose client goes keeps its place as a tombstone: the head of a
 // caller-owned fd, the head of any fd others wait on, a waiter behind the
 // head. The fd stays open. Only a request-owned fd nobody else waits on is

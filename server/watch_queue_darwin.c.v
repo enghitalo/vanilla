@@ -51,8 +51,34 @@ fn (mut w KqWorker) next_head(ext_fd int) {
 	w.watches[ext_fd].client_fd = w.watches[ext_fd].queue[0].client_fd
 	w.watches[ext_fd].cont = w.watches[ext_fd].queue[0].cont
 	w.watches[ext_fd].udata = w.watches[ext_fd].queue[0].udata
-	// In place: the queue's buffer is kept for the next burst.
+	// In place: the queue's buffer is kept for the next burst. array.delete
+	// moves the rest down in a buffer no slice shares, and nothing slices
+	// this one (kqueue_watch_queue_test.v holds it to that).
 	w.watches[ext_fd].queue.delete(0)
+}
+
+// gave_up reports whether the head of ext_fd's queue, whose continuation is
+// running (run_src), is done with that fd, now that the continuation watches
+// the number for another caller (watch_fd_background). It is when the head's
+// registration is gone (it reported, or a park deadline took it out) and
+// nobody waits behind it: the continuation closed the fd and the number is a
+// new file's (a cancel connection, a re-dial), or it hands the fd over. Either
+// way the new watch is a watch of its own. Queued behind the head it ran on
+// the head's event, with nothing to read, or waited behind a tombstone that
+// took its readiness. The head then loses the slot, and the run its fd: a
+// later watch on the number from that run is another caller's too.
+// Not when the registration is still in the kqueue (the head watched the fd
+// again, or a pooled fd's park timed out): join_watch probes it, and a closed
+// file fails the probe. Not when others wait behind the head either: after a
+// readiness nothing can tell a new file from the old one there, and the
+// newcomer queues (the epoll worker's MOD tells, and retires the waiters).
+@[direct_array_access; inline]
+fn (mut w KqWorker) gave_up(ext_fd int) bool {
+	if w.watches[ext_fd].armed || w.watches[ext_fd].queue.len > 0 {
+		return false
+	}
+	w.run_src = -1
+	return true
 }
 
 // rearm_head puts ext_fd back in the kqueue for the head it has, with the
@@ -70,6 +96,29 @@ fn (mut w KqWorker) rearm_head(ext_fd int) bool {
 	}
 	w.watches[ext_fd].gen = w.watch_gen
 	w.watches[ext_fd].armed = true
+	return true
+}
+
+// stays_head keeps connection fd's request at the head of ext_fd's queue
+// when its continuation suspended without watching anything while others wait
+// behind it: its reply is not there yet, so no later one is, and its place
+// given up would hand that reply to the next waiter. The fd is armed again
+// for it, with the continuation it had, as for a tombstone (run_orphan), and
+// as the epoll worker's drain_pipelined keeps such a head parked. It gets
+// Limits.park_timeout_ms: it asked for no deadline of its own.
+// False in every other case, and the request then ends as any that suspends
+// with no watch (resume): nobody behind it, a park deadline (a tombstone
+// takes the reply: leave_watch), a fd that failed (armed again it would
+// report at once, for ever), or one kqueue refuses.
+// Out of line: a contract violation, and rare.
+@[direct_array_access; noinline]
+fn (mut w KqWorker) stays_head(ext_fd int, fd int, timed_out bool, ready_err bool) bool {
+	if timed_out || ready_err || w.watches[ext_fd].queue.len == 0
+		|| w.watches[ext_fd].client_fd != fd || !w.rearm_head(ext_fd) {
+		return false
+	}
+	w.park_fd = fd
+	w.park_ms = 0
 	return true
 }
 
