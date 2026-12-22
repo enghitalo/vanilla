@@ -1,4 +1,4 @@
-// vtest build: linux
+// vtest build: !windows
 // A connection identity for plain HTTP/1.1 handlers (vanilla#350):
 // event_loop.conn_id() names the connection a handler or continuation
 // serves, so what belongs to the connection (peer credentials read once, the
@@ -14,10 +14,14 @@
 // one shared fd and resumed from one edge each get their own; and no two
 // connections share an id, across two workers or two servers in one
 // process. The id is 0, unknown, where there is no connection (on_worker_start,
-// a tombstone's run) and off the epoll worker (io_uring here). Takeover is
-// inert under tcc (#173): run with gcc.
+// a tombstone's run) and on a worker that does not track connections
+// (io_uring here). The same checks run on the epoll worker (Linux) and the
+// kqueue worker (macOS), but for what kqueue does not have: park deadlines,
+// two requests parked on one fd, on_worker_start and server push. Takeover
+// is inert under tcc (#173): run with gcc or clang.
 import server
 import core
+import socket
 import sync.stdatomic
 import time
 import transport
@@ -35,12 +39,14 @@ fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.close(fd int) int
 fn C.fcntl(fd int, cmd int, arg int) int
 
+const ci_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
+
 const ci_head = 'HTTP/1.1 200 OK\r\nContent-Length: '
 
 const ci_101 = 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: lines\r\nConnection: Upgrade\r\n\r\n'
 
-// POST /big's body: larger than backend_epoll's sm_stream_body_above (1
-// MiB), so it is streamed (drained) and its handler sees the head alone.
+// POST /big's body: larger than the workers' streaming threshold (1 MiB:
+// backend_epoll's sm_stream_body_above, kq_stream_body_above), so it is streamed (drained) and its handler sees the head alone.
 const ci_big_len = 2 * 1024 * 1024
 
 // CiWorker is one worker's state: its index (ci_state).
@@ -287,7 +293,9 @@ fn ci_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 	return .done
 }
 
-fn ci_config(backend server.IOBackend, workers int, limits server.Limits) server.ServerConfig {
+// ci_config is a server on `backend`; on_start adds the on_worker_start hook
+// (the epoll worker's).
+fn ci_config(backend server.IOBackend, workers int, limits server.Limits, on_start bool) server.ServerConfig {
 	cfg := server.ServerConfig{
 		io_multiplexing: backend
 		workers:         workers
@@ -295,8 +303,8 @@ fn ci_config(backend server.IOBackend, workers int, limits server.Limits) server
 		make_state:      ci_state
 		limits:          limits
 	}
-	if backend != .epoll {
-		return cfg // on_worker_start is the epoll worker's
+	if !on_start {
+		return cfg
 	}
 	return server.ServerConfig{
 		...cfg
@@ -312,8 +320,10 @@ mut:
 }
 
 fn ci_dial(port int) !CiClient {
+	fd := transport.dial_tcp('127.0.0.1', port)!
+	socket.set_nosigpipe(fd) // macOS has no MSG_NOSIGNAL; a no-op elsewhere
 	return CiClient{
-		fd: transport.dial_tcp('127.0.0.1', port)!
+		fd: fd
 	}
 }
 
@@ -323,7 +333,7 @@ fn (mut c CiClient) send(s string) ! {
 	deadline := time.sys_mono_now() + 10 * u64(time.second)
 	mut off := 0
 	for off < s.len {
-		n := C.vanilla_send(c.fd, unsafe { s.str + off }, u64(s.len - off), C.MSG_NOSIGNAL)
+		n := C.vanilla_send(c.fd, unsafe { s.str + off }, u64(s.len - off), ci_msg_nosignal)
 		if n > 0 {
 			off += n
 			continue
@@ -437,21 +447,21 @@ fn ci_once(port int) !CiConn {
 
 // Connections one after another on one worker: the kernel hands each the
 // number the previous one freed, and each gets an id of its own, never 0.
-// With accept-time births on (a read timeout) a connection's state is made
-// from the birth queue rather than at its first event: the same rule.
-fn test_epoll_conn_id_differs_on_a_reused_fd() ! {
+// With a read timeout a connection's deadline (on epoll, its whole state: an
+// accept-time birth) is set before its first event: the same rule.
+fn check_conn_id_differs_on_a_reused_fd(backend server.IOBackend) ! {
 	for limits in [server.Limits{}, server.Limits{
 		read_timeout_ms: 5000
 	}] {
 		ci_reset()
-		mut h := vtest.start(ci_config(.epoll, 1, limits))!
+		mut h := vtest.start(ci_config(backend, 1, limits, false))!
 		mut seen := map[u64]int{}
 		mut reused := 0
 		mut prev := -1
 		for _ in 0 .. 8 {
 			c := ci_once(h.port())!
-			assert c.id != 0, 'the epoll worker knows its connections (read_timeout_ms ${limits.read_timeout_ms})'
-			assert c.id !in seen, 'id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd} (read_timeout_ms ${limits.read_timeout_ms})'
+			assert c.id != 0, '${backend}: the worker knows its connections (read_timeout_ms ${limits.read_timeout_ms})'
+			assert c.id !in seen, '${backend}: id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd} (read_timeout_ms ${limits.read_timeout_ms})'
 			seen[c.id] = c.fd
 			if c.fd == prev {
 				reused++
@@ -459,19 +469,19 @@ fn test_epoll_conn_id_differs_on_a_reused_fd() ! {
 			prev = c.fd
 		}
 		h.stop()
-		assert reused > 0, 'no connection got the fd number of the one before it: nothing was checked'
+		assert reused > 0, '${backend}: no connection got the fd number of the one before it: nothing was checked'
 	}
 }
 
 // One keep-alive connection, one id: its requests one at a time and two
-// pipelined in one write, a park resumed by its fd and one ended by its
-// deadline (their continuations), a streamed upload's head, and a request
-// after all of them. A connection that upgrades keeps its upgrade request's
-// id in its ConnHandler and its wake fn, .closed included, and it is not the
-// first one's.
-fn test_epoll_conn_id_is_one_per_keep_alive_connection() ! {
+// pipelined in one write, a park resumed by its fd and (park_deadlines) one
+// ended by its deadline (their continuations), a streamed upload's head, and
+// a request after all of them. A connection that upgrades keeps its upgrade
+// request's id in its ConnHandler and (push) in its wake fn, .closed
+// included, and it is not the first one's.
+fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park_deadlines bool, push bool) ! {
 	ci_reset()
-	mut h := vtest.start(ci_config(.epoll, 1, server.Limits{}))!
+	mut h := vtest.start(ci_config(backend, 1, server.Limits{}, false))!
 	defer {
 		h.stop()
 	}
@@ -479,27 +489,36 @@ fn test_epoll_conn_id_is_one_per_keep_alive_connection() ! {
 	defer {
 		c.close()
 	}
+	mut n := 1
 	c.send(ci_get('/id'))!
-	assert c.reports(1, 3000).len == 1, c.acc.bytestr()
+	assert c.reports(n, 3000).len == n, c.acc.bytestr()
 	c.send(ci_get('/id') + ci_get('/id'))!
-	assert c.reports(3, 3000).len == 3, c.acc.bytestr()
+	n += 2
+	assert c.reports(n, 3000).len == n, c.acc.bytestr()
 	c.send(ci_get('/park'))!
-	assert c.reports(4, 3000).len == 4, c.acc.bytestr()
-	c.send(ci_get('/slow'))!
-	assert c.reports(5, 3000).len == 5, c.acc.bytestr()
+	n++
+	assert c.reports(n, 3000).len == n, c.acc.bytestr()
+	if park_deadlines {
+		c.send(ci_get('/slow'))!
+		n++
+		assert c.reports(n, 3000).len == n, c.acc.bytestr()
+	}
 	c.send('POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: ' + ci_big_len.str() + '\r\n\r\n')!
 	c.send('b'.repeat(ci_big_len))!
-	assert c.reports(6, 5000).len == 6, c.acc.bytestr()
+	n++
+	assert c.reports(n, 5000).len == n, c.acc.bytestr()
 	c.send(ci_get('/id'))!
-	ids := c.reports(7, 3000)
+	n++
+	ids := c.reports(n, 3000)
 	got := c.acc.bytestr()
-	assert ids.len == 7, got
-	for label in ['resumed id=', 'timeout id=', 'big id='] {
-		assert got.contains(label), 'no `${label}` report: ${got}'
+	assert ids.len == n, got
+	for label in ['resumed id=', 'big id='] {
+		assert got.contains(label), '${backend}: no `${label}` report: ${got}'
 	}
+	assert !park_deadlines || got.contains('timeout id='), '${backend}: no `timeout id=` report: ${got}'
 	assert ids[0] != 0, got
 	for id in ids {
-		assert id == ids[0], 'one connection, two ids: ${got}'
+		assert id == ids[0], '${backend}: one connection, two ids: ${got}'
 	}
 	$if tinyc {
 		eprintln('[test] takeover is inert under tcc; skipping its half')
@@ -509,32 +528,85 @@ fn test_epoll_conn_id_is_one_per_keep_alive_connection() ! {
 	u.send(ci_get('/up'))!
 	assert u.reports(1, 3000).len == 1, u.acc.bytestr()
 	u.send('id\n')!
-	assert u.reports(2, 3000).len == 2, u.acc.bytestr()
-	u.send('wait\n')!
-	ups := u.reports(3, 3000)
+	mut ups := u.reports(2, 3000)
+	assert ups.len == 2, u.acc.bytestr()
+	if push {
+		u.send('wait\n')!
+		ups = u.reports(3, 3000)
+		assert ups.len == 3, u.acc.bytestr()
+		assert u.acc.bytestr().contains('wake id='), u.acc.bytestr()
+	}
 	up := u.acc.bytestr()
-	assert ups.len == 3, up
-	assert up.contains('lines id=') && up.contains('wake id='), up
+	assert up.contains('up id=') && up.contains('lines id='), up
 	assert ups[0] != 0, up
 	for id in ups {
-		assert id == ups[0], 'one taken-over connection, two ids: ${up}'
+		assert id == ups[0], '${backend}: one taken-over connection, two ids: ${up}'
 	}
-	assert ups[0] != ids[0], 'two connections, one id: ${got} / ${up}'
-	// Its last call names it too: drop what is kept under the id there.
+	assert ups[0] != ids[0], '${backend}: two connections, one id: ${got} / ${up}'
 	u.close()
-	s := unsafe { ci }
-	assert ci_until(&s.closed_runs, 1, 3000) == 1, 'no .closed'
-	assert u64(stdatomic.load_i64(&s.closed_id)) == ups[0], '.closed names the connection that closed'
+	if push {
+		// Its last call names it too: drop what is kept under the id there.
+		s := unsafe { ci }
+		assert ci_until(&s.closed_runs, 1, 3000) == 1, '${backend}: no .closed'
+		assert u64(stdatomic.load_i64(&s.closed_id)) == ups[0], '${backend}: .closed names the connection that closed'
+	}
 }
 
 // Requests parked on one shared fd, as on a pooled database connection
-// (watch_fd_persistent): the worker resumes them in order from one readiness
-// edge (drain_pipelined), and each continuation gets its own connection's id.
-// A client that leaves while parked there still has its reply taken, by a
-// tombstone's run, which has no connection: 0, even when its old fd number
-// is a live connection's by then. And on_worker_start, with no client at
-// all, sees 0.
-fn test_epoll_conn_id_in_queued_and_tombstone_runs() ! {
+// (watch_fd_persistent): the epoll worker resumes them in order from one
+// readiness edge (drain_pipelined), and each continuation gets its own
+// connection's id. And on_worker_start, with no client at all, sees 0.
+fn test_epoll_conn_id_in_queued_runs() ! {
+	$if linux {
+		ci_reset()
+		mut fds := [2]i32{}
+		assert C.pipe(&fds[0]) == 0
+		C.fcntl(int(fds[0]), C.F_SETFL, C.O_NONBLOCK) // a continuation that finds no byte re-parks
+		mut s := unsafe { ci }
+		stdatomic.store_i64(&s.pipe_r, i64(fds[0]))
+		stdatomic.store_i64(&s.pipe_w, i64(fds[1]))
+		mut h := vtest.start(ci_config(.epoll, 1, server.Limits{}, true))!
+		defer {
+			h.stop()
+			C.close(int(fds[0]))
+			C.close(int(fds[1]))
+		}
+		assert ci_until(&s.start_runs, 1, 3000) == 1
+		assert stdatomic.load_i64(&s.start_id) == 0, 'on_worker_start has no connection'
+		mut a := ci_dial(h.port())!
+		defer {
+			a.close()
+		}
+		mut b := ci_dial(h.port())!
+		defer {
+			b.close()
+		}
+		a.send(ci_get('/id'))!
+		b.send(ci_get('/id'))!
+		assert a.reports(1, 3000).len == 1, a.acc.bytestr()
+		assert b.reports(1, 3000).len == 1, b.acc.bytestr()
+		// a parks first, b queues behind it; one write is both replies.
+		a.send(ci_get('/queue'))!
+		assert ci_until(&s.parked, 1, 3000) == 1
+		b.send(ci_get('/queue'))!
+		assert ci_until(&s.parked, 2, 3000) == 2
+		two := [u8(`a`), `b`]!
+		assert C.vanilla_write(int(fds[1]), &two[0], 2) == 2
+		qa := a.reports(2, 3000)
+		qb := b.reports(2, 3000)
+		got := a.acc.bytestr() + ' / ' + b.acc.bytestr()
+		assert qa.len == 2 && qb.len == 2 && got.count('queued id=') == 2, got
+		assert qa[0] != 0 && qa[1] == qa[0], 'a queued continuation got another id: ${got}'
+		assert qb[0] != 0 && qb[1] == qb[0], 'a queued continuation got another id: ${got}'
+		assert qa[0] != qb[0], got
+	}
+}
+
+// A client that leaves while parked on a caller-owned fd
+// (watch_fd_persistent) still has its reply taken, by a tombstone's run,
+// which has no connection: 0, even when its old fd number is a live
+// connection's by then.
+fn check_conn_id_in_tombstone_run(backend server.IOBackend) ! {
 	ci_reset()
 	mut fds := [2]i32{}
 	assert C.pipe(&fds[0]) == 0
@@ -542,40 +614,12 @@ fn test_epoll_conn_id_in_queued_and_tombstone_runs() ! {
 	mut s := unsafe { ci }
 	stdatomic.store_i64(&s.pipe_r, i64(fds[0]))
 	stdatomic.store_i64(&s.pipe_w, i64(fds[1]))
-	mut h := vtest.start(ci_config(.epoll, 1, server.Limits{}))!
+	mut h := vtest.start(ci_config(backend, 1, server.Limits{}, false))!
 	defer {
 		h.stop()
 		C.close(int(fds[0]))
 		C.close(int(fds[1]))
 	}
-	assert ci_until(&s.start_runs, 1, 3000) == 1
-	assert stdatomic.load_i64(&s.start_id) == 0, 'on_worker_start has no connection'
-	mut a := ci_dial(h.port())!
-	defer {
-		a.close()
-	}
-	mut b := ci_dial(h.port())!
-	defer {
-		b.close()
-	}
-	a.send(ci_get('/id'))!
-	b.send(ci_get('/id'))!
-	assert a.reports(1, 3000).len == 1, a.acc.bytestr()
-	assert b.reports(1, 3000).len == 1, b.acc.bytestr()
-	// a parks first, b queues behind it; one write is both replies.
-	a.send(ci_get('/queue'))!
-	assert ci_until(&s.parked, 1, 3000) == 1
-	b.send(ci_get('/queue'))!
-	assert ci_until(&s.parked, 2, 3000) == 2
-	two := [u8(`a`), `b`]!
-	assert C.vanilla_write(int(fds[1]), &two[0], 2) == 2
-	qa := a.reports(2, 3000)
-	qb := b.reports(2, 3000)
-	got := a.acc.bytestr() + ' / ' + b.acc.bytestr()
-	assert qa.len == 2 && qb.len == 2 && got.count('queued id=') == 2, got
-	assert qa[0] != 0 && qa[1] == qa[0], 'a queued continuation got another id: ${got}'
-	assert qb[0] != 0 && qb[1] == qb[0], 'a queued continuation got another id: ${got}'
-	assert qa[0] != qb[0], got
 	// c parks on the pipe and leaves: its watch becomes a tombstone, which
 	// runs when its reply comes. By then d has c's fd number: the run's
 	// client_fd names a live connection that is not its own.
@@ -585,16 +629,16 @@ fn test_epoll_conn_id_in_queued_and_tombstone_runs() ! {
 	c_fd := ci_fields(c.acc.bytestr(), ' fd=')
 	assert cr.len == 1 && c_fd.len == 1, c.acc.bytestr()
 	c.send(ci_get('/orphan'))!
-	assert ci_until(&s.parked, 3, 3000) == 3
+	assert ci_until(&s.parked, 1, 3000) == 1
 	c.close()
 	srv := h.server_ref()
 	for _ in 0 .. 3000 {
-		if stdatomic.load_i64(&srv.active_conns.n) <= 2 {
+		if stdatomic.load_i64(&srv.active_conns.n) == 0 {
 			break // c is closed, its watch a tombstone
 		}
 		time.sleep(time.millisecond)
 	}
-	assert stdatomic.load_i64(&srv.active_conns.n) == 2
+	assert stdatomic.load_i64(&srv.active_conns.n) == 0
 	mut d := ci_dial(h.port())!
 	defer {
 		d.close()
@@ -603,12 +647,12 @@ fn test_epoll_conn_id_in_queued_and_tombstone_runs() ! {
 	dr := d.reports(1, 3000)
 	d_fd := ci_fields(d.acc.bytestr(), ' fd=')
 	assert dr.len == 1 && d_fd.len == 1, d.acc.bytestr()
-	assert d_fd[0] == c_fd[0], 'd did not get the number c freed: nothing was checked'
+	assert d_fd[0] == c_fd[0], '${backend}: d did not get the number c freed: nothing was checked'
 	assert dr[0] != cr[0]
 	one := u8(`c`)
 	assert C.vanilla_write(int(fds[1]), &one, 1) == 1
-	assert ci_until(&s.dead_runs, 1, 3000) == 1, 'the tombstone did not run'
-	assert stdatomic.load_i64(&s.dead_id) == 0, 'a tombstone run has no connection, even on a live number'
+	assert ci_until(&s.dead_runs, 1, 3000) == 1, '${backend}: the tombstone did not run'
+	assert stdatomic.load_i64(&s.dead_id) == 0, '${backend}: a tombstone run has no connection, even on a live number'
 	// d is untouched: same id, and its answer is its own.
 	d.send(ci_get('/id'))!
 	assert d.reports(2, 3000) == [dr[0], dr[0]], d.acc.bytestr()
@@ -617,9 +661,9 @@ fn test_epoll_conn_id_in_queued_and_tombstone_runs() ! {
 // Two workers: accept round-robins, so a number one worker's connection
 // freed goes to the next connection, on the other worker. The ids never
 // repeat across them.
-fn test_epoll_conn_id_unique_across_workers() ! {
+fn check_conn_id_unique_across_workers(backend server.IOBackend) ! {
 	ci_reset()
-	mut h := vtest.start(ci_config(.epoll, 2, server.Limits{}))!
+	mut h := vtest.start(ci_config(backend, 2, server.Limits{}, false))!
 	defer {
 		h.stop()
 	}
@@ -628,22 +672,22 @@ fn test_epoll_conn_id_unique_across_workers() ! {
 	for _ in 0 .. 12 {
 		c := ci_once(h.port())!
 		assert c.id != 0
-		assert c.id !in seen, 'id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd} on worker ${c.worker}'
+		assert c.id !in seen, '${backend}: id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd} on worker ${c.worker}'
 		seen[c.id] = c.fd
 		workers_of[c.fd] = workers_of[c.fd] | (1 << c.worker)
 	}
-	assert workers_of.values().any(it == 3), 'no fd number was served by both workers: nothing was checked (${workers_of})'
+	assert workers_of.values().any(it == 3), '${backend}: no fd number was served by both workers: nothing was checked (${workers_of})'
 }
 
 // Two servers in one process: the numbers one frees go to the other's next
 // connection, and the ids still never repeat.
-fn test_epoll_conn_id_unique_across_servers() ! {
+fn check_conn_id_unique_across_servers(backend server.IOBackend) ! {
 	ci_reset()
-	mut a := vtest.start(ci_config(.epoll, 1, server.Limits{}))!
+	mut a := vtest.start(ci_config(backend, 1, server.Limits{}, false))!
 	defer {
 		a.stop()
 	}
-	mut b := vtest.start(ci_config(.epoll, 1, server.Limits{}))!
+	mut b := vtest.start(ci_config(backend, 1, server.Limits{}, false))!
 	defer {
 		b.stop()
 	}
@@ -652,24 +696,95 @@ fn test_epoll_conn_id_unique_across_servers() ! {
 	for i in 0 .. 8 {
 		c := ci_once(if i % 2 == 0 { a.port() } else { b.port() })!
 		assert c.id != 0
-		assert c.id !in seen, 'id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd}'
+		assert c.id !in seen, '${backend}: id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd}'
 		seen[c.id] = c.fd
 		servers_of[c.fd] = servers_of[c.fd] | (1 << (i % 2))
 	}
-	assert servers_of.values().any(it == 3), 'no fd number was served by both servers: nothing was checked (${servers_of})'
+	assert servers_of.values().any(it == 3), '${backend}: no fd number was served by both servers: nothing was checked (${servers_of})'
 }
 
 // io_uring does not track connections: the id is 0, unknown, don't cache.
 fn test_iouring_conn_id_is_unknown() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
-		return
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+			return
+		}
+		ci_reset()
+		mut h := vtest.start(ci_config(.io_uring, 1, server.Limits{}, false))!
+		defer {
+			h.stop()
+		}
+		c := ci_once(h.port())!
+		assert c.id == 0
 	}
-	ci_reset()
-	mut h := vtest.start(ci_config(.io_uring, 1, server.Limits{}))!
-	defer {
-		h.stop()
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_conn_id_differs_on_a_reused_fd() ! {
+	$if linux {
+		check_conn_id_differs_on_a_reused_fd(.epoll)!
 	}
-	c := ci_once(h.port())!
-	assert c.id == 0
+}
+
+fn test_epoll_conn_id_is_one_per_keep_alive_connection() ! {
+	$if linux {
+		check_conn_id_is_one_per_keep_alive_connection(.epoll, true, true)!
+	}
+}
+
+fn test_epoll_conn_id_in_tombstone_run() ! {
+	$if linux {
+		check_conn_id_in_tombstone_run(.epoll)!
+	}
+}
+
+fn test_epoll_conn_id_unique_across_workers() ! {
+	$if linux {
+		check_conn_id_unique_across_workers(.epoll)!
+	}
+}
+
+fn test_epoll_conn_id_unique_across_servers() ! {
+	$if linux {
+		check_conn_id_unique_across_servers(.epoll)!
+	}
+}
+
+// --- kqueue (macOS) ----------------------------------------------------------
+// On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
+// this file compiling on every OS (tests/backend_behaviors_test.v does the
+// same). kqueue has no park deadlines and no server push yet: those two parts
+// of the keep-alive check are the epoll worker's.
+
+fn test_kqueue_conn_id_differs_on_a_reused_fd() ! {
+	$if macos {
+		check_conn_id_differs_on_a_reused_fd(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_conn_id_is_one_per_keep_alive_connection() ! {
+	$if macos {
+		check_conn_id_is_one_per_keep_alive_connection(unsafe { server.IOBackend(0) },
+			false, false)!
+	}
+}
+
+fn test_kqueue_conn_id_in_tombstone_run() ! {
+	$if macos {
+		check_conn_id_in_tombstone_run(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_conn_id_unique_across_workers() ! {
+	$if macos {
+		check_conn_id_unique_across_workers(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_conn_id_unique_across_servers() ! {
+	$if macos {
+		check_conn_id_unique_across_servers(unsafe { server.IOBackend(0) })!
+	}
 }

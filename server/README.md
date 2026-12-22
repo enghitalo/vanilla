@@ -104,8 +104,8 @@ per-request allocation.
   headers establish (`Authorization`, cookies): a proxy's pooled connection
   carries many users' requests. It is a field load; each worker takes ids
   from one process-wide counter 65,536 at a time, when a connection's state
-  is made. Epoll worker only (plain HTTP and HTTPS); elsewhere, and where
-  there is no client, it is 0: unknown, don't cache.
+  is made. The epoll worker (plain HTTP and HTTPS) and the kqueue worker;
+  elsewhere, and where there is no client, it is 0: unknown, don't cache.
 
 `on_worker_start` arms clientless background watches (e.g. a periodic timerfd that
 refreshes per-worker state with no extra thread). Linux/epoll, plain HTTP or

@@ -164,7 +164,7 @@ jobs:
           v test transport/
 
   # Connection takeover on kqueue (core.queue_takeover): the takeover suite,
-  # then WebSocket and h2c end to end. The seam is inert under tcc (#173),
+  # connection identity, then WebSocket and h2c end to end. The seam is inert under tcc (#173),
   # which a plain `v test` uses here, so this job builds with clang.
   takeover:
     runs-on: macos-latest
@@ -185,6 +185,12 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/takeover_test.v
+      # Connection identity (event_loop.conn_id), a taken-over connection's
+      # included.
+      - name: Connection ids on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/conn_id_test.v
       - name: WebSocket echo on kqueue
         shell: bash
         run: |

@@ -96,12 +96,7 @@ fn (mut w KqWorker) grow_takeover_buf(fd int, mut cs KqConn) bool {
 // Returns false when the connection is now closing (begin_close).
 @[direct_array_access]
 fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
-	mut event_loop := core.EventLoop{
-		client_fd: fd
-		loop_fd:   w.kq
-		reactor:   unsafe { voidptr(w) }
-		register:  kqueue_async_register
-	}
+	mut event_loop := w.conn_loop(fd, cs)
 	mut pos := 0
 	mut alive := true
 	mut flood := false

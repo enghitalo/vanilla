@@ -93,6 +93,9 @@ mut:
 	// this ConnHandler instead, with the caller's per-connection state.
 	takeover       core.ConnHandler = unsafe { nil }
 	takeover_state voidptr
+	// conn_id is the connection's identity (core.EventLoop.conn_id), drawn
+	// when this state is given to a connection (conn_for).
+	conn_id u64
 }
 
 // KqWatch is the watch on one fd (KqWorker.watches[fd]): the request parked on
@@ -138,6 +141,10 @@ mut:
 	orphan    bool
 	orphan_fd int = -1
 	scratch   []u8
+	// The connection identities this worker hands out (take_conn_id):
+	// next_conn_id up to end_conn_id, a block of kq_conn_ids.
+	next_conn_id u64
+	end_conn_id  u64
 }
 
 // process_kqueue_worker is the worker loop (one per worker thread). Client
@@ -280,6 +287,7 @@ fn (mut w KqWorker) conn_for(fd int) &KqConn {
 		}
 	}
 	w.conns[fd] = cs
+	cs.conn_id = w.take_conn_id()
 	if fd < w.watches.len {
 		// The number is a new socket's, so whatever a watch on it was for is
 		// closed: a tombstone whose fd the app closed would refuse a watch on
@@ -661,12 +669,7 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 	mut pos := 0
 	// ONE EventLoop handle per burst, not per request: only last_watched is
 	// reset before each handler call.
-	mut event_loop := core.EventLoop{
-		client_fd: fd
-		loop_fd:   w.kq
-		reactor:   unsafe { voidptr(w) }
-		register:  kqueue_async_register
-	}
+	mut event_loop := w.conn_loop(fd, cs)
 	mut alive := true
 	for pos < cs.read_buf.len {
 		total := request_parser.frame_request_length_lim_idx(kq_buf_view(cs.read_buf,
@@ -753,6 +756,7 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 		loop_fd:   w.kq
 		reactor:   unsafe { voidptr(w) }
 		register:  kqueue_async_register
+		conn_id:   cs.conn_id
 	}
 	// The reply appended here is held until the body drains; while it is, the
 	// sweep may answer a stalled body with a 408 in its place (sweep_timeouts).
@@ -1158,12 +1162,7 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 		stdatomic.add_i64(&w.inflight.n, -1)
 	}
 	w.park(mut cs, -1)
-	mut event_loop := core.EventLoop{
-		client_fd: fd
-		loop_fd:   w.kq
-		reactor:   unsafe { voidptr(w) }
-		register:  kqueue_async_register
-	}
+	mut event_loop := w.conn_loop(fd, cs)
 	step := call_wake(watch.cont, mut cs.write_buf, ext_fd, ready_err, watch.udata, w.state, mut
 		event_loop)
 	armed := event_loop.last_watched
