@@ -1815,6 +1815,18 @@ fn test_epoll_queue_file_refused_in_conn_handler() ! {
 	}
 }
 
+// The kqueue worker's ConnHandlers run behind the same closed gate
+// (server/takeover_darwin.c.v). clang only, as above.
+fn test_kqueue_queue_file_refused_in_conn_handler() ! {
+	$if macos {
+		$if tinyc {
+			eprintln('[test] takeover is inert under tcc; skipping')
+			return
+		}
+		check_queue_file_refused_in_conn_handler(unsafe { server.IOBackend(0) })!
+	}
+}
+
 // Under tcc queue_file is refused and the handler writes the short region
 // itself, so nothing on the worker side is exercised (and the keep-alive
 // connection would never close): only real compilers run it.

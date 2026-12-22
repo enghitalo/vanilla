@@ -18,9 +18,11 @@
 // ordering and atomicity from two producer threads; backpressure (.full, the
 // push watermark, a .close whose flush parks); wake_after liveness with
 // default Limits, a timer re-armed, cancelled, and one whose connection
-// closes; .shutdown, with the mailbox on and off; the unsupported paths; and
+// closes; .shutdown, with the mailbox on and off; the unsupported paths; a
+// wake fn that tries to hand a file off (core.queue_file) is refused; and
 // no allocation per post under -gc none. Takeover is inert under tcc (#173):
 // run with gcc or clang.
+import os
 import server
 import core
 import socket
@@ -68,6 +70,12 @@ const cp_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
 // cp_tag_bye: a post with this tag makes the wake fn say `bye` and close.
 const cp_tag_bye = u64(0xb7e)
 
+// cp_tag_file: a post with this tag makes the wake fn try core.queue_file.
+const cp_tag_file = u64(0xf11e)
+
+// The file a wake fn tries to hand off (check_push_wake_fn_cannot_queue_a_file).
+const cp_file_data = 'a file region no wake fn may hand off|'
+
 const cp_101 = 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: lines\r\nConnection: Upgrade\r\n\r\n'
 
 const cp_ok_head = 'HTTP/1.1 200 OK\r\nContent-Length: '
@@ -100,6 +108,8 @@ mut:
 	next_worker i64
 	park_runs   i64 // runs of the `park` continuation
 	park_w      i64 = -1 // the write end of the last `park`'s pipe: the test's to write and close
+	file_fd     i64 = -1 // the file cp_try_file hands off (-1: none, it does nothing)
+	file_taken  i64 // hand-offs core.queue_file accepted from a wake fn
 }
 
 const cp_reg = &CpRegistry{}
@@ -148,6 +158,8 @@ fn cp_reset() {
 	stdatomic.store_i64(&c.next_worker, 0)
 	stdatomic.store_i64(&c.park_runs, 0)
 	stdatomic.store_i64(&c.park_w, -1)
+	stdatomic.store_i64(&c.file_fd, -1)
+	stdatomic.store_i64(&c.file_taken, 0)
 }
 
 // cp_close_park closes the last `park` pipe's write end (after the server
@@ -303,6 +315,16 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 	return consumed, core.Step.done
 }
 
+// cp_try_file hands the check's file off with core.queue_file, which a wake
+// fn must be refused, and counts a hand-off that was accepted.
+fn cp_try_file() {
+	mut c := unsafe { cp }
+	file_fd := int(stdatomic.load_i64(&c.file_fd))
+	if file_fd >= 0 && core.queue_file(file_fd, 0, cp_file_data.len) {
+		stdatomic.add_i64(&c.file_taken, 1)
+	}
+}
+
 // cp_wake is the subscription's wake fn.
 fn cp_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	mut c := unsafe { cp }
@@ -311,6 +333,11 @@ fn cp_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 			if event_loop.post_tag() == cp_tag_bye {
 				core.append_str(mut out, 'bye\n')
 				return .close
+			}
+			if event_loop.post_tag() == cp_tag_file {
+				cp_try_file()
+				core.append_str(mut out, 'tried\n')
+				return .done
 			}
 			data := event_loop.post_data()
 			if data.len == 0 {
@@ -337,6 +364,7 @@ fn cp_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 			return .close
 		}
 		.closed {
+			cp_try_file()
 			stdatomic.add_i64(&c.closed, 1)
 			if watch_payload != unsafe { nil } {
 				sub := unsafe { &CpSub(watch_payload) }
@@ -1253,6 +1281,54 @@ fn check_push_close_while_parked(backend server.IOBackend) ! {
 // The unsupported paths: a plain EventLoop (unit tests) and an HTTP/1.1
 // connection subscribe to nothing; the nil handle and a handle without a
 // mailbox post nothing.
+// cp_two_ok asks GET / twice on a fresh connection and returns what came
+// back, with whatever followed the two answers.
+fn cp_two_ok(port int) !string {
+	mut c := cp_dial(port, 'GET / HTTP/1.1\r\nHost: x\r\n\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+	c.until('ok' + cp_ok_head + '2\r\n\r\nok', 3000)
+	c.until(cp_file_data, 150) // what a leaked region would add
+	c.close()
+	return c.acc.bytestr()
+}
+
+// A wake fn cannot hand a file off: nothing takes the worker's
+// core.queue_file slot after it (the worker takes it after a core.Handler
+// call), so the region would follow the next response that worker writes,
+// another client's. queue_file must refuse, for a post and for .closed, and
+// the next requests on the worker (there is one) get their own bytes only.
+fn check_push_wake_fn_cannot_queue_a_file(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	path := os.join_path(os.temp_dir(), 'vanilla_cp_file_${os.getpid()}.txt')
+	os.write_file(path, cp_file_data)!
+	mut f := os.open(path)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut c := unsafe { cp }
+	stdatomic.store_i64(&c.file_fd, f.fd)
+	mut h := vtest.start(cp_config(backend, 1, 64, 0))!
+	defer {
+		h.stop()
+	}
+	two := (cp_ok_head + '2\r\n\r\nok').repeat(2)
+	mut a, idx, _ := cp_sub(h.port(), '/sub')!
+	assert cp_reg_get(idx).post_wake(cp_tag_file) == .ok
+	assert a.until('tried\n', 3000), '${backend}: the post was not delivered'
+	after_post := cp_two_ok(h.port())!
+	assert after_post == two, '${backend}: a region queued by a wake fn (.posted) went out to another connection: ${after_post}'
+	a.close()
+	assert cp_until(&c.closed, 1, 3000) == 1
+	after_closed := cp_two_ok(h.port())!
+	assert after_closed == two, '${backend}: a region queued by a wake fn (.closed) went out to another connection: ${after_closed}'
+	taken := stdatomic.load_i64(&c.file_taken)
+	assert taken == 0, '${backend}: queue_file accepted ${taken} hand-off(s) from a wake fn'
+	assert a.acc.bytestr() == 'tried\n', '${backend}: ${a.acc.bytestr()}'
+}
+
 fn check_push_unsupported_paths(backend server.IOBackend) ! {
 	mut el := core.EventLoop{}
 	nh := el.subscribe(cp_wake, unsafe { nil })
@@ -1552,6 +1628,12 @@ fn test_epoll_push_timer_dies_with_its_connection() ! {
 	}
 }
 
+fn test_epoll_push_wake_fn_cannot_queue_a_file() ! {
+	$if linux {
+		check_push_wake_fn_cannot_queue_a_file(.epoll)!
+	}
+}
+
 fn test_epoll_push_close_while_parked() ! {
 	$if linux {
 		check_push_close_while_parked(.epoll)!
@@ -1686,6 +1768,12 @@ fn test_kqueue_push_rearm_beats_an_expiry_in_the_same_batch() ! {
 fn test_kqueue_push_timer_dies_with_its_connection() ! {
 	$if macos {
 		check_push_timer_dies_with_its_connection(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_wake_fn_cannot_queue_a_file() ! {
+	$if macos {
+		check_push_wake_fn_cannot_queue_a_file(unsafe { server.IOBackend(0) })!
 	}
 }
 

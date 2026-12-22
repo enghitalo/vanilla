@@ -8,7 +8,8 @@
 // without a watch, `blob` answers 512 KiB and .close, anything else is
 // echoed. GET /later upgrades from a continuation (its handler parks first),
 // POST /up tries to from the head of a streamed upload, and GET /hold
-// upgrades to a protocol whose one frame ends at a `!` (tk_hold).
+// upgrades to a protocol whose one frame ends at a `!` (tk_hold). GET /upfile
+// upgrades with a body: a file region handed off with core.queue_file.
 //
 // What is checked, as core/takeover_slot.c.v states it:
 //   - the switching response goes out first, and what was sent behind the
@@ -28,8 +29,11 @@
 //   - a taken-over connection is never idle-reaped; its read deadline covers
 //     only a frame that arrived in part, and expires silently (no 408);
 //   - a frame larger than a request may be, and a peer that sends frames and
-//     reads no answer, are closed.
+//     reads no answer, are closed;
+//   - a file region the upgrade response handed off (core.queue_file) is
+//     sent, all of it, before anything the ConnHandler appends.
 // Takeover is inert under tcc (#173): run with gcc or clang.
+import os
 import server
 import core
 import socket
@@ -73,6 +77,8 @@ struct TkShared {
 mut:
 	park_w    i64 = -1 // the write end of the last `park`'s pipe: the check's to write and close
 	park_runs i64 // runs of `park`'s continuation
+	file_fd   i64 = -1 // GET /upfile's file, open for the length of its check,
+	file_len  i64 // and how much of it the upgrade response hands off
 }
 
 const tk = &TkShared{}
@@ -81,6 +87,8 @@ fn tk_reset() {
 	mut s := unsafe { tk }
 	stdatomic.store_i64(&s.park_w, -1)
 	stdatomic.store_i64(&s.park_runs, 0)
+	stdatomic.store_i64(&s.file_fd, -1)
+	stdatomic.store_i64(&s.file_len, 0)
 }
 
 // tk_close_park closes the last `park` pipe's write end.
@@ -112,6 +120,25 @@ fn tk_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			return .close
 		}
 		core.append_str(mut out, tk_101)
+		return .done
+	}
+	if tk_prefix(req, 'GET /upfile ') {
+		// An upgrade whose response has a body: a region of a file, handed
+		// off where the worker takes one, appended where it does not.
+		if !core.queue_takeover(tk_lines, unsafe { nil }) {
+			core.append_str(mut out, tk_501)
+			return .close
+		}
+		core.append_str(mut out, tk_101)
+		// A small send buffer, so a large region waits for the client.
+		small := 4096
+		C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &small, 4)
+		s := unsafe { tk }
+		file_fd := int(stdatomic.load_i64(&s.file_fd))
+		file_len := stdatomic.load_i64(&s.file_len)
+		if !core.queue_file(file_fd, 0, file_len) {
+			core.append_file_region(mut out, file_fd, 0, file_len)
+		}
 		return .done
 	}
 	if tk_prefix(req, 'GET /hold ') {
@@ -644,6 +671,81 @@ fn check_takeover_flood(backend server.IOBackend) ! {
 // this file compiling on every OS (tests/backend_behaviors_test.v does the
 // same).
 
+// tk_file_run asks GET /upfile for `length` bytes of the fixture and sends a
+// line behind the upgrade: with `apart`, once the server has had time to
+// start on the file (which then waits for the client, who has read only the
+// 101 so far); otherwise in the same write as the request. The answer must
+// be the 101, the region and the line's echo, in that order and nothing else.
+fn tk_file_run(backend server.IOBackend, port int, length int, apart bool) ! {
+	mut s := unsafe { tk }
+	stdatomic.store_i64(&s.file_len, length)
+	mut c := tk_dial(port)!
+	defer {
+		c.close()
+	}
+	if apart {
+		c.send('GET /upfile HTTP/1.1\r\nHost: x\r\n\r\n')!
+		time.sleep(200 * time.millisecond)
+		c.send('one\n')!
+		time.sleep(200 * time.millisecond)
+	} else {
+		c.send('GET /upfile HTTP/1.1\r\nHost: x\r\n\r\none\n')!
+	}
+	want := tk_101.len + length + 'echo:one\n'.len
+	deadline := time.sys_mono_now() + u64(10) * 1_000_000_000
+	mut buf := []u8{len: 64 * 1024}
+	mut quiet := 0
+	for quiet < 100 && time.sys_mono_now() < deadline {
+		n := C.vanilla_recv(c.fd, buf.data, u64(buf.len), tk_msg_dontwait)
+		if n > 0 {
+			unsafe { c.acc.push_many(buf.data, n) }
+			quiet = 0
+			continue
+		}
+		if n == 0 {
+			break
+		}
+		if c.acc.len >= want {
+			quiet++ // all of it is here: anything more would follow at once
+		}
+		time.sleep(time.millisecond)
+	}
+	assert c.acc.len == want, '${backend}: ${length} bytes of file, apart=${apart}: ${c.acc.len} bytes read, ${want} expected'
+	assert c.acc[..tk_101.len].bytestr() == tk_101
+	mut at := tk_101.len
+	for at < tk_101.len + length && c.acc[at] == `f` {
+		at++
+	}
+	assert at == tk_101.len + length, "${backend}: ${length} bytes of file, apart=${apart}: byte ${at - tk_101.len} of the region is not the file's: ${c.acc[at..].bytestr().limit(40)}"
+	assert c.acc[at..].bytestr() == 'echo:one\n', '${backend}: after the region: ${c.acc[at..].bytestr().limit(40)}'
+}
+
+// The upgrade response's file region goes out whole before what the
+// ConnHandler appends: with the line in the same write as the request (its
+// echo is appended before the first flush), and with a region too large for
+// the socket, still on its way when the line arrives. kqueue only: the epoll
+// worker sends the ConnHandler's bytes inside a region that is still going
+// out (the large runs fail there), which is its own fix to make.
+fn check_takeover_follows_its_file_region(backend server.IOBackend) ! {
+	tk_reset()
+	path := os.join_path(os.temp_dir(), 'vanilla_tk_file_${os.getpid()}.bin')
+	os.write_file(path, 'f'.repeat(tk_big_len))!
+	mut f := os.open(path)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut s := unsafe { tk }
+	stdatomic.store_i64(&s.file_fd, f.fd)
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	tk_file_run(backend, h.port(), 64, false)!
+	tk_file_run(backend, h.port(), tk_big_len, false)!
+	tk_file_run(backend, h.port(), tk_big_len, true)!
+}
+
 fn tk_skip() bool {
 	$if tinyc {
 		eprintln('[test] takeover is inert under tcc; skipping')
@@ -728,6 +830,14 @@ fn test_kqueue_takeover_frame_over_ceiling() ! {
 	$if macos {
 		if !tk_skip() {
 			check_takeover_frame_over_ceiling(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_kqueue_takeover_follows_its_file_region() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_follows_its_file_region(unsafe { server.IOBackend(0) })!
 		}
 	}
 }

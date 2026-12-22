@@ -193,6 +193,12 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/takeover_test.v
+      # The behaviour suite runs under tcc (backend-behaviors), where this
+      # check skips: a ConnHandler cannot hand a file off (core.queue_file).
+      - name: A ConnHandler's core.queue_file is refused on kqueue
+        shell: bash
+        run: |
+          v -cc clang -run-only 'test_kqueue_queue_file_refused_in_conn_handler' test tests/backend_behaviors_test.v
       - name: Connection ids on kqueue
         shell: bash
         run: |
