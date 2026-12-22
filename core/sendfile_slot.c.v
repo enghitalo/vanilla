@@ -74,7 +74,11 @@ pub fn set_queue_file_allowed(allowed bool) {
 // runs, so it writes its bytes itself. The kqueue worker (macOS) follows the
 // same rules on a plain-HTTP connection with macOS's sendfile(2), which
 // copies the file's pages into the socket buffer inside the kernel, and
-// refuses the hand-off on an HTTPS one. The fd must stay open and is never
+// refuses the hand-off on an HTTPS one. A response that also hands its
+// connection over (core.queue_takeover) may queue a region there of up to
+// max_pending_write_bytes: the kqueue worker reads it into memory, so that
+// the new protocol's bytes follow it. A larger one is sent whole, and the
+// connection then closes without being taken over. The fd must stay open and is never
 // closed by the worker (assets keep one fd open for their whole life;
 // sendfile() with an explicit offset never touches the fd's own position, so
 // the same fd is safe to send concurrently from many connections/threads).

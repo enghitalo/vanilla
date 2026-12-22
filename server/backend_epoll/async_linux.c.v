@@ -1093,8 +1093,9 @@ fn serve_takeover_conn(mut reactor Reactor, epoll_fd int, fd int, limits core.Li
 			// Peer EOF. A taken-over protocol has its own close choreography (the
 			// ConnHandler answers close frames with .close); a bare EOF means the
 			// peer is gone. What the ConnHandler already appended for the frames
-			// that came ahead of the FIN goes out first, on the open write half.
-			if cs.write_buf.len > cs.write_off {
+			// that came ahead of the FIN goes out first, on the open write half,
+			// and so does a file region the upgrade response still owes.
+			if cs.write_buf.len > cs.write_off || cs.file_remaining > 0 {
 				flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 			} else {
 				close_conn(epoll_fd, fd, active_conns, mut st)
@@ -1608,11 +1609,13 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 	// Drain the takeover slot on every step (thread-local — a queued takeover
 	// must never leak into another request). On .done this is the ASYNC upgrade
 	// path: a handler that parked (e.g. an auth check against an upstream) and
-	// whose continuation appended the 101 + queued the takeover.
+	// whose continuation appended the 101 + queued the takeover. A connection
+	// is taken over once: what the continuation of a ConnHandler's park
+	// queued is dropped, and the connection keeps its ConnHandler.
 	qt := core.take_queued_takeover() or { core.QueuedTakeover{} }
 	match cont_step {
 		.done {
-			if qt.cont != unsafe { nil } {
+			if qt.cont != unsafe { nil } && cs.takeover == unsafe { nil } {
 				cs.takeover = qt.cont
 				cs.takeover_state = qt.state
 				// Flush the switching response, then the takeover drain owns the
@@ -1843,7 +1846,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 				// its watch and stranding the request forever (vanilla#100 hazard 1).
 				reactor.watches[ext_fd].queue.delete(0)
 				reactor.reactor_clear_if_drained(ext_fd)
-				if qt.cont != unsafe { nil } {
+				if qt.cont != unsafe { nil } && cs.takeover == unsafe { nil } {
 					cs.takeover = qt.cont
 					cs.takeover_state = qt.state
 					if cs.write_buf.len > cs.write_off {

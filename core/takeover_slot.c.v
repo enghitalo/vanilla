@@ -86,7 +86,8 @@ pub fn enable_takeover() {
 // continuation that resumes its park. The slot is the thread's and cannot
 // tell who calls, so it answers true elsewhere too, but the worker then
 // drops what was queued once the call returns, and nothing is handed over:
-// from a ConnHandler (a connection is taken over once), a wake fn
+// from a ConnHandler or the continuation that resumes its park (a connection
+// is taken over once, and keeps its ConnHandler), a wake fn
 // (EventLoop.subscribe), on_worker_start, a watch with no client, a
 // tombstone's run, and the head of a streamed upload (which is answered 400).
 @[inline]

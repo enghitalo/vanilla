@@ -35,7 +35,17 @@
 //   • it never has a file region pending (sendfile_darwin.c.v): one that the
 //     upgrade response itself handed off is read into the write buffer when
 //     the connection is taken over (kq_takeover_file), so what the
-//     ConnHandler and the wake fns append always follows it.
+//     ConnHandler and the wake fns append always follows it. Those bytes,
+//     like the rest of what HTTP/1.1 appended before the takeover, are not
+//     the protocol's: the limits on a peer that does not read (the
+//     pending-write cap, the push watermark) count what follows them only
+//     (KqConn.http_end, kq_pending_own). A region of more than kq_takeover_file_max
+//     bytes is not read in: the response goes out whole, with sendfile(2),
+//     and the connection closes without being taken over;
+//   • it is taken over once: a takeover queued by the continuation of its
+//     ConnHandler's park is dropped (take_takeover);
+//   • closed, its write buffer goes back to the pool only up to
+//     kq_takeover_keep_cap (end_takeover).
 
 module server
 
@@ -50,17 +60,33 @@ fn call_conn_handler(h core.ConnHandler, buf []u8, mut out []u8, fd int, takeove
 	return h(buf, mut out, fd, takeover_state, state, mut event_loop)
 }
 
+// kq_takeover_file_max is the largest file region read into the write buffer
+// of a connection being taken over (kq_takeover_file): the pending-write
+// cap, which is what one connection may hold unsent for its peer.
+const kq_takeover_file_max = i64(core.max_pending_write_bytes)
+
+// kq_takeover_keep_cap is the largest write buffer a taken-over connection
+// leaves to the pool when it closes (end_takeover). Its buffer may have held
+// a file region and the answers to a peer that was not reading, 16 MiB at
+// most; kept, the next connection on that state would carry it for its life.
+const kq_takeover_keep_cap = 1024 * 1024
+
 // take_takeover empties this thread's takeover slot after a handler or a
 // continuation ran, and installs what it queued when the step is .done. The
 // slot is emptied on every step: it is the thread's, so a takeover queued by
 // a call that then suspended or closed (a contract violation) would
-// otherwise reach the next request this worker serves.
+// otherwise reach the next request this worker serves. A connection is taken
+// over once: what the continuation of a ConnHandler's park queued is dropped,
+// and the connection keeps its ConnHandler. What is in the write buffer at
+// that moment is HTTP/1.1's (the switching response, the responses pipelined
+// ahead of it): http_end marks its end.
 @[inline]
 fn (mut w KqWorker) take_takeover(mut cs KqConn, step core.Step) {
 	if qt := core.take_queued_takeover() {
-		if step == .done {
+		if step == .done && cs.takeover == unsafe { nil } {
 			cs.takeover = qt.cont
 			cs.takeover_state = qt.state
+			cs.http_end = cs.write_buf.len
 		}
 	}
 }
@@ -71,11 +97,66 @@ fn (mut w KqWorker) take_takeover(mut cs KqConn, step core.Step) {
 // here on a ConnHandler and wake fns append to that buffer, and none of
 // their bytes may go out ahead of the file's or in the middle of them; they
 // cannot queue a region themselves (the gate is closed around their calls),
-// so a taken-over connection never has one pending. False on a short read:
-// the caller sends what is there and closes.
-@[inline]
+// so a taken-over connection never has one pending. http_end moves to where
+// the region ends in the buffer (kq_pending_own).
+//
+// False when the connection must close once what it owes is out:
+//   • a short read (the file shrank after queue_file): what is there goes;
+//   • a region of more than kq_takeover_file_max bytes, which is not read
+//     into memory: it stays pending, so the response goes out whole with
+//     sendfile(2), and the takeover is undone (the ConnHandler never runs; a
+//     subscription the handler made gets its .closed).
 fn kq_takeover_file(mut cs KqConn) bool {
-	return cs.takeover == unsafe { nil } || cs.file_remaining <= 0 || kq_materialise_file(mut cs)
+	if cs.file_remaining <= 0 {
+		return true
+	}
+	if cs.file_remaining > kq_takeover_file_max {
+		cs.takeover = unsafe { nil }
+		cs.takeover_state = unsafe { nil }
+		return false
+	}
+	if !kq_materialise_file(mut cs) {
+		return false
+	}
+	cs.http_end = cs.write_buf.len
+	return true
+}
+
+// kq_pending_own is how many unsent bytes count against the limits on a peer
+// that does not read (core.max_pending_write_bytes, the push watermark). On
+// a taken-over connection that is what its ConnHandler and wake fns
+// appended: not what HTTP/1.1 left in the buffer before the takeover (up to
+// http_end), where the upgrade response's file region is. That region is a
+// response's body, owed whatever its size, as the one sendfile(2) sends for
+// an HTTP connection is, and the epoll worker counts neither. On an HTTP
+// connection http_end is 0 and this is write_buf.len - write_off.
+@[inline]
+fn kq_pending_own(cs &KqConn) int {
+	from := if cs.write_off > cs.http_end { cs.write_off } else { cs.http_end }
+	return cs.write_buf.len - from
+}
+
+// kq_trim_buf replaces a buffer whose capacity grew past `keep` with an
+// empty one of capacity `fresh`, and frees the old one.
+fn kq_trim_buf(mut buf []u8, keep int, fresh int) {
+	if buf.cap > keep {
+		unsafe { buf.free() }
+		buf = []u8{len: 0, cap: fresh}
+	}
+}
+
+// end_takeover is close_conn's part for a taken-over connection: its state
+// goes back to the pool as an HTTP/1.1 one, without a write buffer that grew
+// past kq_takeover_keep_cap.
+fn (mut w KqWorker) end_takeover(mut cs KqConn) {
+	cs.takeover = unsafe { nil }
+	cs.takeover_state = unsafe { nil }
+	cs.http_end = 0
+	kq_trim_buf(mut cs.write_buf, kq_takeover_keep_cap, if w.tls_cfg == unsafe { nil } {
+		kq_write_buf_cap
+	} else {
+		kq_tls_write_buf_cap
+	})
 }
 
 // takeover_eof ends a taken-over connection whose peer sent its EOF: the
@@ -194,7 +275,7 @@ fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
 		if consumed <= 0 {
 			break // a frame arrived in part: wait for more bytes
 		}
-		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
+		if kq_pending_own(cs) > core.max_pending_write_bytes {
 			flood = true // the peer sends frames and reads no answer
 			break
 		}

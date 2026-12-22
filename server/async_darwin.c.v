@@ -88,6 +88,7 @@ mut:
 	read_buf          []u8
 	write_buf         []u8
 	write_off         int
+	http_end          int // on a taken-over connection: where in write_buf what HTTP/1.1 appended ends, the upgrade response's file region included (take_takeover, kq_takeover_file); 0: not taken over, or the buffer drained since
 	read_deadline     u64 // monotonic ns; >0 while waiting on a request: from accept for the first, from its first byte for a later one, or an idle deadline (see idle)
 	write_deadline    u64 // monotonic ns; >0 while a batch is pending
 	file_off          i64 // the file region still to send after write_buf (core.queue_file, sendfile_darwin.c.v): where it starts,
@@ -521,8 +522,9 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	cs.eof = false
 	cs.read_off = false
 	cs.write_armed = false
-	cs.takeover = unsafe { nil }
-	cs.takeover_state = unsafe { nil }
+	if cs.takeover != unsafe { nil } {
+		w.end_takeover(mut cs)
+	}
 	w.conns[fd] = w.dead
 	w.closed << fd
 	w.free_conns << cs
@@ -911,10 +913,6 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		// appended; a request that suspends has not answered yet.
 		kq_take_file(mut cs, step != .suspend)
 		w.take_takeover(mut cs, step)
-		if !kq_takeover_file(mut cs) {
-			alive = false // the upgrade's file came short: send what is there, close
-			break
-		}
 		if step == .suspend {
 			if armed >= 0 {
 				w.park(mut cs, armed) // the leftover stays buffered for the resume
@@ -935,7 +933,10 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		if cs.takeover != unsafe { nil } {
 			// The handler handed the connection over: from here on the bytes
 			// are not HTTP. The leftover stays buffered for the takeover drain
-			// (dispatch).
+			// (dispatch). A file region its response handed off goes into
+			// the write buffer first; one that came short, or is too large
+			// for that, ends the connection once what is there is out.
+			alive = kq_takeover_file(mut cs)
 			break
 		}
 		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
@@ -1064,6 +1065,7 @@ fn (mut w KqWorker) flush(fd int, mut cs KqConn) int {
 	}
 	cs.write_buf.clear()
 	cs.write_off = 0
+	cs.http_end = 0
 	if cs.write_deadline != 0 {
 		cs.write_deadline = 0
 		w.parked--
@@ -1560,8 +1562,7 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 		w.park(mut cs, armed)
 		// A parked request that keeps appending to a client that does not
 		// read is cut off like a pipelining flood.
-		if w.end_burst(fd, mut cs)
-			&& cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
+		if w.end_burst(fd, mut cs) && kq_pending_own(cs) > core.max_pending_write_bytes {
 			w.close_conn(fd, mut cs)
 		}
 		return

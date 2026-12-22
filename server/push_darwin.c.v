@@ -238,7 +238,7 @@ fn (mut w KqWorker) deliver_wake(fd int, mut cs KqConn, reason core.WakeReason, 
 		w.end_burst(fd, mut cs)
 		return true
 	}
-	if cs.write_buf.len - cs.write_off > w.push_watermark {
+	if kq_pending_own(cs) > w.push_watermark {
 		w.close_conn(fd, mut cs) // not reading: no point flushing
 		return true
 	}

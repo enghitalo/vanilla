@@ -6,10 +6,12 @@
 // GET /up upgrades to a line protocol (tk_lines): `ping` -> `pong`, `close`
 // -> `bye` and .close, `park` waits on a pipe (.suspend), `nowatch` suspends
 // without a watch, `blob` answers 512 KiB and .close, `again` calls
-// core.queue_takeover from the ConnHandler, anything else is echoed. GET /later upgrades from a continuation (its handler parks first),
+// core.queue_takeover from the ConnHandler and `retake` from the
+// continuation of its park, anything else is echoed. GET /later upgrades from a continuation (its handler parks first),
 // POST /up tries to from the head of a streamed upload, and GET /hold
 // upgrades to a protocol whose one frame ends at a `!` (tk_hold). GET /upfile
-// upgrades with a body: a file region handed off with core.queue_file.
+// upgrades with a body: a file region handed off with core.queue_file
+// (GET /upfilew arms a watch as well, and does not park).
 //
 // What is checked, as core/takeover_slot.c.v states it:
 //   - the switching response goes out first, and what was sent behind the
@@ -31,7 +33,12 @@
 //   - a frame larger than a request may be, and a peer that sends frames and
 //     reads no answer, are closed;
 //   - a file region the upgrade response handed off (core.queue_file) is
-//     sent, all of it, before anything the ConnHandler appends;
+//     sent, all of it, before anything the ConnHandler appends, also when
+//     the request came with its FIN; on kqueue it does not count against the
+//     pending-write cap, one larger than that cap is sent and the connection
+//     closed, and one that comes short leaves no watch behind;
+//   - a connection is taken over once: a takeover queued by the continuation
+//     of a ConnHandler's park is dropped;
 //   - a takeover queued where no request is being answered (a ConnHandler,
 //     on_worker_start, a watch with no client) is dropped: the next client
 //     stays on HTTP/1.1;
@@ -51,6 +58,7 @@ import vtest
 
 #include <sys/socket.h>
 #include <poll.h>
+#include <fcntl.h>
 #include "@VMODROOT/core/libc_shim.h"
 
 fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
@@ -60,6 +68,7 @@ fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_poll(fds voidptr, nfds u64, timeout int) int
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
 fn C.pipe(fds &i32) int
+fn C.fcntl(fd int, cmd int, arg int) int
 fn C.close(fd int) int
 fn C.shutdown(fd int, how int) int
 
@@ -88,6 +97,8 @@ mut:
 	file_len  i64 // and how much of it the upgrade response hands off
 	bg_r      i64 = -1 // the pipe tk_start_takeover watches with no client,
 	bg_runs   i64 // and the runs of that watch's continuation
+	q_r       i64 = -1 // the pipe `retakeq` parks on, shared by its callers (never blocks),
+	q_parked  i64 // and how many are parked there
 }
 
 const tk = &TkShared{}
@@ -100,6 +111,8 @@ fn tk_reset() {
 	stdatomic.store_i64(&s.file_len, 0)
 	stdatomic.store_i64(&s.bg_r, -1)
 	stdatomic.store_i64(&s.bg_runs, 0)
+	stdatomic.store_i64(&s.q_r, -1)
+	stdatomic.store_i64(&s.q_parked, 0)
 }
 
 // tk_close_park closes the last `park` pipe's write end.
@@ -133,12 +146,24 @@ fn tk_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		core.append_str(mut out, tk_101)
 		return .done
 	}
-	if tk_prefix(req, 'GET /upfile ') {
+	watching := tk_prefix(req, 'GET /upfilew ')
+	if tk_prefix(req, 'GET /upfile ') || watching {
 		// An upgrade whose response has a body: a region of a file, handed
 		// off where the worker takes one, appended where it does not.
 		if !core.queue_takeover(tk_lines, unsafe { nil }) {
 			core.append_str(mut out, tk_501)
 			return .close
+		}
+		if watching {
+			// A watch, and no park: the worker must take it back, whatever
+			// becomes of the upgrade.
+			mut fds := [2]i32{}
+			if C.pipe(&fds[0]) != 0 {
+				return .close
+			}
+			mut sh := unsafe { tk }
+			stdatomic.store_i64(&sh.park_w, i64(fds[1]))
+			event_loop.watch_fd(int(fds[0]), .readable, tk_park_done, unsafe { nil })
 		}
 		core.append_str(mut out, tk_101)
 		// A small send buffer, so a large region waits for the client.
@@ -219,6 +244,26 @@ fn tk_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 		stdatomic.store_i64(&s.park_w, i64(fds[1]))
 		event_loop.watch_fd(int(fds[0]), .readable, tk_park_done, unsafe { nil })
 		return consumed, core.Step.suspend
+	} else if line.len == 6 && tk_prefix(line, 'retake') {
+		// Park on a pipe that is readable at once: the continuation tries to
+		// hand the connection over a second time.
+		mut fds := [2]i32{}
+		if C.pipe(&fds[0]) != 0 {
+			return consumed, core.Step.close
+		}
+		one := u8(1)
+		C.vanilla_write(int(fds[1]), &one, 1)
+		C.close(int(fds[1]))
+		event_loop.watch_fd(int(fds[0]), .readable, tk_retake, unsafe { nil })
+		return consumed, core.Step.suspend
+	} else if line.len == 7 && tk_prefix(line, 'retakeq') {
+		// The same from a park on a fd several connections wait on, as on a
+		// pooled database connection: a second caller queues behind the first.
+		mut s := unsafe { tk }
+		event_loop.watch_fd_persistent(int(stdatomic.load_i64(&s.q_r)), .readable, tk_retake_queued,
+			unsafe { nil })
+		stdatomic.add_i64(&s.q_parked, 1)
+		return consumed, core.Step.suspend
 	} else if line.len == 5 && tk_prefix(line, 'again') {
 		// Not a request handler: the takeover it queues must go nowhere.
 		core.queue_takeover(tk_hold, unsafe { nil })
@@ -261,6 +306,29 @@ fn tk_park_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 	C.vanilla_read(ready_fd, &b, 1)
 	C.close(ready_fd)
 	core.append_str(mut out, 'resumed\n')
+	return .done
+}
+
+// tk_retake is `retake`'s continuation: a connection is taken over once, so
+// the takeover it queues must go nowhere.
+fn tk_retake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	C.close(ready_fd) // the request owns it
+	core.queue_takeover(tk_hold, unsafe { nil })
+	core.append_str(mut out, 'retaken\n')
+	return .done
+}
+
+// tk_retake_queued is `retakeq`'s continuation: it takes its byte from the
+// shared pipe (waiting again if it is not there yet) and does what tk_retake
+// does. The pipe is the check's: not closed here.
+fn tk_retake_queued(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut b := u8(0)
+	if C.vanilla_read(ready_fd, &b, 1) != 1 {
+		event_loop.watch_fd_persistent(ready_fd, .readable, tk_retake_queued, unsafe { nil })
+		return .suspend
+	}
+	core.queue_takeover(tk_hold, unsafe { nil })
+	core.append_str(mut out, 'retaken\n')
 	return .done
 }
 
@@ -929,6 +997,177 @@ fn check_takeover_follows_its_file_region(backend server.IOBackend) ! {
 	tk_file_run(backend, h.port(), tk_big_len, true)!
 }
 
+// tk_fixture writes a file of `length` bytes, all `f`, opens it and makes it
+// GET /upfile's. The caller closes it and removes it.
+fn tk_fixture(length int) !(os.File, string) {
+	path := os.join_path(os.temp_dir(), 'vanilla_tk_file_${os.getpid()}_${length}.bin')
+	os.write_file(path, 'f'.repeat(length))!
+	f := os.open(path)!
+	mut s := unsafe { tk }
+	stdatomic.store_i64(&s.file_fd, f.fd)
+	return f, path
+}
+
+// tk_file_then_close asks for an upgrade whose response the worker sends and
+// then closes: GET `path` for `length` bytes of the fixture (`have` of which
+// exist), with a line behind it. What comes back is the 101 and the bytes
+// that exist, then the close; the line is never answered.
+fn tk_file_then_close(backend server.IOBackend, port int, path string, length int, have int) ! {
+	mut s := unsafe { tk }
+	stdatomic.store_i64(&s.file_len, length)
+	mut c := tk_dial(port)!
+	defer {
+		c.close()
+	}
+	c.send('GET ' + path + ' HTTP/1.1\r\nHost: x\r\n\r\none\n')!
+	assert c.eof(15000), '${backend}: ${path}, ${length} bytes: still open after ${c.acc.len} bytes'
+	got := c.acc.bytestr()
+	assert got.len == tk_101.len + have, '${backend}: ${path}, ${length} bytes: ${got.len} bytes read, ${tk_101.len + have} expected'
+	assert got == tk_101 + 'f'.repeat(have), '${backend}: ${path}, ${length} bytes: not the 101 and the file'
+}
+
+// The file region of an upgrade's response and the limits on a peer that
+// does not read (kqueue reads the region into the write buffer, where those
+// limits look). A region of the largest size it reads in,
+// core.max_pending_write_bytes, with a frame in the same read as the
+// request: the frame is answered behind the region, which is a response's
+// body and not answers left unread. A region one byte larger is not read
+// in: the response goes out whole, then the connection closes, and it was
+// never taken over.
+fn check_takeover_file_region_and_the_limits(backend server.IOBackend) ! {
+	tk_reset()
+	max := core.max_pending_write_bytes
+	mut f, path := tk_fixture(max + 1)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	tk_file_run(backend, h.port(), max, false)!
+	tk_file_then_close(backend, h.port(), '/upfile', max + 1, max + 1)!
+	assert tk_conns_until(mut h, 0, 3000) == 0
+}
+
+// An upgrade whose response hands a file region off and whose request
+// arrives with its FIN: the region goes out whole before the close, as an
+// HTTP response's does (RFC 9112 section 9.6).
+fn check_takeover_file_with_fin(backend server.IOBackend) ! {
+	tk_reset()
+	mut f, path := tk_fixture(tk_big_len)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut s := unsafe { tk }
+	stdatomic.store_i64(&s.file_len, tk_big_len)
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	got := tk_with_fin(backend, h.port(), 'GET /upfile HTTP/1.1\r\nHost: x\r\n\r\n')!
+	assert got.len == tk_101.len + tk_big_len, '${backend}: an upgrade with a file and its FIN: ${got.len} bytes read, ${tk_101.len + tk_big_len} expected'
+	assert got == tk_101 + 'f'.repeat(tk_big_len)
+	assert tk_conns_until(mut h, 0, 3000) == 0
+}
+
+// A connection is taken over once. The continuation of a ConnHandler's park
+// that queues a takeover changes nothing: the connection keeps its
+// ConnHandler (tk_hold would answer nothing to `ping`). The same for two
+// connections parked on one shared fd and resumed by one write, the second
+// from behind the first.
+fn check_takeover_happens_once(backend server.IOBackend) ! {
+	tk_reset()
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	C.fcntl(int(fds[0]), C.F_SETFL, C.O_NONBLOCK) // a continuation that finds no byte parks again
+	mut s := unsafe { tk }
+	stdatomic.store_i64(&s.q_r, i64(fds[0]))
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+		C.close(int(fds[0]))
+		C.close(int(fds[1]))
+	}
+	mut c := tk_up(h.port(), '/up')!
+	defer {
+		c.close()
+	}
+	c.send('retake\n')!
+	assert c.until('retaken\n', 3000), '${backend}: the park did not resume: ${c.acc.bytestr()}'
+	c.send('ping\n')!
+	assert c.until('retaken\npong\n', 3000), "${backend}: a parked ConnHandler's continuation handed its connection over again: ${c.acc.bytestr()}"
+	mut a := tk_up(h.port(), '/up')!
+	defer {
+		a.close()
+	}
+	mut b := tk_up(h.port(), '/up')!
+	defer {
+		b.close()
+	}
+	tk_park_queued(mut a, 1)!
+	tk_park_queued(mut b, 2)!
+	two := [u8(`a`), `b`]!
+	assert C.vanilla_write(int(fds[1]), &two[0], 2) == 2
+	tk_still_lines(backend, mut a)!
+	tk_still_lines(backend, mut b)!
+}
+
+// tk_park_queued parks q's ConnHandler on the shared pipe (`retakeq`) and
+// waits until `want` connections are parked there.
+fn tk_park_queued(mut q TkClient, want i64) ! {
+	mut s := unsafe { tk }
+	q.send('retakeq\n')!
+	for _ in 0 .. 3000 {
+		if stdatomic.load_i64(&s.q_parked) == want {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	assert stdatomic.load_i64(&s.q_parked) == want
+}
+
+// tk_still_lines: after its park on the shared pipe ended, q still speaks the
+// line protocol.
+fn tk_still_lines(backend server.IOBackend, mut q TkClient) ! {
+	assert q.until('retaken\n', 3000), '${backend}: a park on the shared fd did not resume: ${q.acc.bytestr()}'
+	q.send('ping\n')!
+	assert q.until('retaken\npong\n', 3000), '${backend}: the continuation of a park on a shared fd handed its connection over again: ${q.acc.bytestr()}'
+}
+
+// An upgrade's handler that armed a watch and returned .done, with a file
+// region that comes short (the file ends before it): the connection closes
+// once what is there is out, and the watch goes with the request: the worker
+// closes the fd it watched (the request's own), which the pipe's other end
+// sees as a hang-up, and its continuation never runs.
+fn check_takeover_short_file_takes_its_watch_back(backend server.IOBackend) ! {
+	tk_reset()
+	mut f, path := tk_fixture(64 * 1024)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	tk_file_then_close(backend, h.port(), '/upfilew', 64 * 1024 + 100, 64 * 1024)!
+	assert tk_conns_until(mut h, 0, 3000) == 0
+	mut s := unsafe { tk }
+	mut p := C.pollfd{
+		fd:     int(stdatomic.load_i64(&s.park_w))
+		events: i16(C.POLLOUT)
+	}
+	C.vanilla_poll(&p, 1, 1000)
+	gone := int(p.revents) & (C.POLLHUP | C.POLLERR) != 0
+	runs := stdatomic.load_i64(&s.park_runs)
+	tk_close_park()
+	assert gone, '${backend}: the watch of a request that was over is still there, with its fd open'
+	assert runs == 0, '${backend}: a watch armed by a request that was over fired ${runs} time(s)'
+}
+
 fn tk_skip() bool {
 	$if tinyc {
 		eprintln('[test] takeover is inert under tcc; skipping')
@@ -1065,6 +1304,38 @@ fn test_kqueue_takeover_flood() ! {
 	}
 }
 
+fn test_kqueue_takeover_file_region_and_the_limits() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_file_region_and_the_limits(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_kqueue_takeover_file_with_fin() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_file_with_fin(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_kqueue_takeover_happens_once() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_happens_once(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+fn test_kqueue_takeover_short_file_takes_its_watch_back() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_short_file_takes_its_watch_back(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
 // --- epoll (Linux) -----------------------------------------------------------
 
 fn test_epoll_takeover_serves_frames() ! {
@@ -1183,6 +1454,22 @@ fn test_epoll_takeover_flood() ! {
 	$if linux {
 		if !tk_skip() {
 			check_takeover_flood(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_file_with_fin() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_file_with_fin(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_happens_once() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_happens_once(.epoll)!
 		}
 	}
 }

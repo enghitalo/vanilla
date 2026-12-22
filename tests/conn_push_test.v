@@ -19,7 +19,8 @@
 // push watermark, a .close whose flush parks); wake_after liveness with
 // default Limits, a timer re-armed, cancelled, and one whose connection
 // closes; .shutdown, with the mailbox on and off; the unsupported paths; a
-// wake fn that tries to hand a file off (core.queue_file) is refused; and
+// wake fn that tries to hand a file off (core.queue_file) is refused; a post
+// to a connection that still owes a file region (kqueue); and
 // no allocation per post under -gc none. Takeover is inert under tcc (#173):
 // run with gcc or clang.
 import os
@@ -108,7 +109,8 @@ mut:
 	next_worker i64
 	park_runs   i64 // runs of the `park` continuation
 	park_w      i64 = -1 // the write end of the last `park`'s pipe: the test's to write and close
-	file_fd     i64 = -1 // the file cp_try_file hands off (-1: none, it does nothing)
+	file_fd     i64 = -1 // the file cp_try_file hands off (-1: none, it does nothing), and cp_file sends,
+	file_len    i64 // and how much of it cp_file sends
 	file_taken  i64 // hand-offs core.queue_file accepted from a wake fn
 }
 
@@ -136,6 +138,15 @@ fn cp_reg_add(h core.ConnHandle) int {
 	return idx
 }
 
+// cp_reg_next is the index the next subscription gets.
+fn cp_reg_next() int {
+	mut r := unsafe { cp_reg }
+	r.mu.lock()
+	n := r.next
+	r.mu.unlock()
+	return n
+}
+
 fn cp_reg_get(idx int) core.ConnHandle {
 	mut r := unsafe { cp_reg }
 	r.mu.lock()
@@ -159,6 +170,7 @@ fn cp_reset() {
 	stdatomic.store_i64(&c.park_runs, 0)
 	stdatomic.store_i64(&c.park_w, -1)
 	stdatomic.store_i64(&c.file_fd, -1)
+	stdatomic.store_i64(&c.file_len, 0)
 	stdatomic.store_i64(&c.file_taken, 0)
 }
 
@@ -222,6 +234,17 @@ fn cp_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		out << ` `
 		out << u8(if sub.handle.is_nil() { `n` } else { `y` })
 		out << `\n`
+		if cp_prefix(req, 'GET /sub?small-file') {
+			cp_file(mut out) // the upgrade response has a body: a region of the check's file
+		}
+		return .done
+	}
+	if cp_prefix(req, 'GET /file ') {
+		c := unsafe { cp }
+		core.append_str(mut out, cp_ok_head)
+		cp_dec(mut out, stdatomic.load_i64(&c.file_len))
+		core.append_str(mut out, '\r\n\r\n')
+		cp_file(mut out)
 		return .done
 	}
 	if cp_prefix(req, 'GET /notify/') {
@@ -313,6 +336,17 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 		}
 	}
 	return consumed, core.Step.done
+}
+
+// cp_file sends file_len bytes of the check's file after what was appended:
+// handed off where the worker takes a region, as bytes where it does not.
+fn cp_file(mut out []u8) {
+	c := unsafe { cp }
+	file_fd := int(stdatomic.load_i64(&c.file_fd))
+	file_len := stdatomic.load_i64(&c.file_len)
+	if !core.queue_file(file_fd, 0, file_len) {
+		core.append_file_region(mut out, file_fd, 0, file_len)
+	}
 }
 
 // cp_try_file hands the check's file off with core.queue_file, which a wake
@@ -1329,6 +1363,84 @@ fn check_push_wake_fn_cannot_queue_a_file(backend server.IOBackend) ! {
 	assert a.acc.bytestr() == 'tried\n', '${backend}: ${a.acc.bytestr()}'
 }
 
+// cp_region_len is the file region of check_push_while_a_file_is_going_out:
+// well above its push watermark, and more than the two sockets hold.
+const cp_region_len = 4 * 1024 * 1024
+
+// cp_region_run sends `reqs`, whose last request subscribes on a connection
+// that still owes a file region (reads nothing meanwhile, so the region
+// waits for this client), posts to it, and then reads: `before`, the region,
+// `between` and the subscription's line, whichever comes first on the wire,
+// then the post and one more. The post must neither close the connection
+// nor reach the client ahead of the file's last byte.
+fn cp_region_run(backend server.IOBackend, port int, reqs string, sub_first bool, before string) ! {
+	mut c := unsafe { cp }
+	idx := cp_reg_next()
+	gone := stdatomic.load_i64(&c.closed)
+	mut a := cp_dial(port, '')!
+	small := 2048
+	C.setsockopt(a.fd, C.SOL_SOCKET, C.SO_RCVBUF, &small, 4)
+	a.send(reqs)!
+	for _ in 0 .. 3000 {
+		if cp_reg_next() > idx {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	assert cp_reg_next() == idx + 1, '${backend}: no subscription'
+	time.sleep(50 * time.millisecond) // the first flush is done: the rest waits for this client
+	handle := cp_reg_get(idx)
+	assert handle.post_bytes(1, 'during'.bytes()) == .ok
+	time.sleep(200 * time.millisecond) // delivered, with the region still going out
+	closed := stdatomic.load_i64(&c.closed)
+	assert closed == gone, '${backend}: a post closed a connection whose file region was still going out'
+	assert a.until('push:during\n', 15000), '${backend}: ${a.acc.len} bytes, and no post'
+	assert handle.post_bytes(1, 'later'.bytes()) == .ok
+	assert a.until('push:later\n', 3000), '${backend}: the subscription ended with the region'
+	sub_line := cp_101 + 'sub ' + idx.str() + ' 0 y\n'
+	region := 'f'.repeat(cp_region_len)
+	want := if sub_first { sub_line + region } else { before + region + sub_line }
+	got := a.acc.bytestr()
+	posts := 'push:during\npush:later\n'
+	assert got.len == want.len + posts.len, '${backend}: ${got.len} bytes read, ${want.len + posts.len} expected'
+	assert got.ends_with(posts), '${backend}: after the region: ${got#[-60..]}'
+	assert got.starts_with(want), '${backend}: the region is not whole, or something is inside it'
+	a.close()
+	assert cp_until(&c.closed, gone + 1, 3000) == gone + 1
+}
+
+// A subscribed connection whose upgrade response hands a file region off
+// larger than the push watermark: a post that arrives while the region is
+// still going out is delivered behind it. The region is a response's body,
+// not answers the subscriber fails to read, so it does not count against the
+// watermark. The same with the region owed by a request pipelined ahead of
+// the upgrade. kqueue only: the epoll worker sends what a wake fn appends
+// inside a region that is still going out.
+fn check_push_while_a_file_is_going_out(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	path := os.join_path(os.temp_dir(), 'vanilla_cp_region_${os.getpid()}.bin')
+	os.write_file(path, 'f'.repeat(cp_region_len))!
+	mut f := os.open(path)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut c := unsafe { cp }
+	stdatomic.store_i64(&c.file_fd, f.fd)
+	stdatomic.store_i64(&c.file_len, cp_region_len)
+	mut h := vtest.start(cp_config(backend, 1, 64, 64 * 1024))!
+	defer {
+		h.stop()
+	}
+	end := ' HTTP/1.1\r\nHost: x\r\n\r\n'
+	cp_region_run(backend, h.port(), 'GET /sub?small-file' + end, true, '')!
+	cp_region_run(backend, h.port(), 'GET /file' + end + 'GET /sub?small' + end, false,
+		cp_ok_head + cp_region_len.str() + '\r\n\r\n')!
+}
+
 fn check_push_unsupported_paths(backend server.IOBackend) ! {
 	mut el := core.EventLoop{}
 	nh := el.subscribe(cp_wake, unsafe { nil })
@@ -1774,6 +1886,12 @@ fn test_kqueue_push_timer_dies_with_its_connection() ! {
 fn test_kqueue_push_wake_fn_cannot_queue_a_file() ! {
 	$if macos {
 		check_push_wake_fn_cannot_queue_a_file(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_while_a_file_is_going_out() ! {
+	$if macos {
+		check_push_while_a_file_is_going_out(unsafe { server.IOBackend(0) })!
 	}
 }
 
