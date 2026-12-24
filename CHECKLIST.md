@@ -617,7 +617,7 @@ Open and partial items only.
 
 ### Phase 2: TLS/HTTPS
 - [x] #15 - TLS bindings
-- [ ] #16 - TLS on io_uring and IOCP, h2 over TLS (#156, async over TLS and kqueue done)
+- [ ] #16 - TLS on io_uring and IOCP (#156, async over TLS, kqueue and h2 over TLS done)
 - [x] #17 - Self-signed certificates
 - [x] #34 - HTTPS example
 

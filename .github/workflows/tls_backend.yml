@@ -342,6 +342,30 @@ jobs:
           VANILLA_NO_IOURING: '1'
         run: |
           v -cc gcc -no-parallel -d vanilla_tls test tests/tls_async_test.v
+      # HTTP/2 over TLS again (the binary and h2spec of that step above), now
+      # that connections move to kTLS.
+      - name: HTTP/2 over kTLS e2e and h2spec
+        shell: bash
+        env:
+          VANILLA_NO_IOURING: '1'
+        run: |
+          v -cc gcc -no-parallel -d vanilla_tls test examples/http2_cleartext/src
+          /tmp/h2tls > /tmp/h2tls.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 40); do
+            curl -sk -o /dev/null https://127.0.0.1:3443/ && break
+            sleep 0.25
+          done
+          code=0
+          GODEBUG=tls13=1 /tmp/h2spec -h 127.0.0.1 -p 3443 -t -k -o 5 > /tmp/h2spec_ktls.txt 2>&1 || code=$?
+          kill $pid 2>/dev/null || true
+          tail -6 /tmp/h2spec_ktls.txt
+          if [ "$code" -ne 0 ]; then
+            echo "::error::h2spec over kTLS reported conformance failures."
+            sed -n '/^Failures:/,$p' /tmp/h2spec_ktls.txt
+            tail -20 /tmp/h2tls.log
+            exit 1
+          fi
       # -gc none frees nothing, so a per-request allocation on either path
       # shows as heap growth (the leak case only measures in this build).
       - name: TLS static files e2e under -gc none

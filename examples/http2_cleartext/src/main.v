@@ -190,27 +190,43 @@ fn slow_route(mut res []u8, mut event_loop core.EventLoop) core.Step {
 
 // https_config is the TLS identity of the HTTPS listener: a self-signed
 // localhost certificate (clients pass -k), whose ALPN list offers h2 first
-// (RFC 7301, RFC 9113 §3.2). That is how browsers reach HTTP/2: they pick it
-// in the handshake, then open with the same connection preface a
-// prior-knowledge client sends, so `handle` flips the connection as on the
-// cleartext port. A TLS server advertises only http/1.1 unless told
-// otherwise (tls.default_alpn): offer h2 only from a handler that takes the
-// preface over. Fails in a build without -d vanilla_tls.
+// (RFC 7301, RFC 9113 §3.2). That is how browsers reach HTTP/2: they offer
+// both in the handshake, the server picks h2, and they open with the same
+// connection preface a prior-knowledge client sends, so `handle` flips the
+// connection as on the cleartext port. A TLS server advertises only http/1.1
+// unless told otherwise (tls.default_alpn): offer h2 only where the handler
+// can take the preface over, which a tcc build cannot. Fails in a build
+// without -d vanilla_tls.
 fn https_config() !&tls.Config {
 	cfg := tls.new_self_signed()!
-	cfg.set_alpn('h2,http/1.1')!
+	$if !tinyc {
+		cfg.set_alpn('h2,http/1.1')!
+	}
 	return cfg
 }
 
+// listener_config is what the example's two listeners share.
+fn listener_config(backend server.IOBackend) server.ServerConfig {
+	return server.ServerConfig{
+		port:                 3000
+		io_multiplexing:      backend
+		handler:              handle
+		make_state:           make_worker
+		// A subscribed connection that has this much unsent is closed when its
+		// wake fn runs (bridge_event). An h2 connection's unsent bytes are
+		// responses, not pushes: the bound every connection has.
+		push_watermark_bytes: core.max_pending_write_bytes
+	}
+}
+
 // serve_https runs the same handler on a second listener, in a thread of its
-// own: a server serves either plain HTTP or HTTPS.
+// own: a server serves either plain HTTP or HTTPS. Each has a worker per
+// core; with real traffic on both, split the cores (ServerConfig.workers).
 fn serve_https(backend server.IOBackend) ! {
 	mut srv := server.new_server(server.ServerConfig{
-		port:            https_port
-		io_multiplexing: backend
-		handler:         handle
-		make_state:      make_worker
-		tls_config:      https_config()!
+		...listener_config(backend)
+		port:       https_port
+		tls_config: https_config()!
 	})!
 	spawn fn [mut srv] () {
 		srv.run()
@@ -230,16 +246,7 @@ fn main() {
 	$if linux || macos {
 		serve_https(backend) or { println('no HTTPS listener: ${err}') }
 	}
-	mut srv := server.new_server(server.ServerConfig{
-		port:                 3000
-		io_multiplexing:      backend
-		handler:              handle
-		make_state:           make_worker
-		// A subscribed connection that has this much unsent is closed when its
-		// wake fn runs (bridge_event). An h2 connection's unsent bytes are
-		// responses, not pushes: the bound every connection has.
-		push_watermark_bytes: core.max_pending_write_bytes
-	})!
+	mut srv := server.new_server(listener_config(backend))!
 	println('HTTP/2 (cleartext, prior knowledge) + HTTP/1.1 on http://localhost:3000')
 	println('  curl --http2-prior-knowledge http://localhost:3000/')
 	srv.run()

@@ -98,11 +98,13 @@ GOAWAY frame with `PROTOCOL_ERROR`, then the connection closes.
 
 Built with `-d vanilla_tls`, the example also listens on `:3443` with HTTPS
 (a self-signed localhost certificate, so clients pass `-k`), serving the
-same `handle`. Browsers only speak HTTP/2 this way: the client offers `h2`
-in the TLS handshake (ALPN, RFC 7301), and `https_config` lists `h2` first,
-then `http/1.1`. A client that picks `h2` still opens with the connection
-preface (RFC 9113 §3.4), so the connection flips exactly as on `:3000`; one
-that picks `http/1.1` is served HTTP/1.1.
+same `handle`. Browsers only speak HTTP/2 this way: the client offers its
+protocols in the TLS handshake (ALPN, RFC 7301), and the server picks the
+first of its own list that the client offers. `https_config` lists `h2`, then
+`http/1.1`. A client that gets `h2` still opens with the connection preface
+(RFC 9113 §3.4), so the connection flips exactly as on `:3000`; one that
+offers only `http/1.1` is served HTTP/1.1. A tcc build cannot take the
+preface over, so it offers `http/1.1` alone: use `-prod` or `-cc gcc`.
 
 ```sh
 v -prod -d vanilla_tls run examples/http2_cleartext/src
@@ -204,10 +206,14 @@ a graceful shutdown while `/slow` waits.
 [churn_test.v](src/churn_test.v) opens and closes 2000 connections and checks
 that the heap does not grow; it measures only on Linux in a `-gc none` build
 (`v -gc none -cc gcc test examples/http2_cleartext/src`).
+[tls_end_to_end_test.v](src/tls_end_to_end_test.v) negotiates `h2` and
+`http/1.1` over TLS; it skips itself without `-d vanilla_tls`
+(`v -d vanilla_tls -cc gcc test examples/http2_cleartext/src`).
 
 CI also runs the [h2spec](https://github.com/summerwind/h2spec) conformance
-suite against this server
-([conformance_h2spec.yml](../../.github/workflows/conformance_h2spec.yml)).
+suite against this server, in cleartext
+([conformance_h2spec.yml](../../.github/workflows/conformance_h2spec.yml)) and
+over TLS ([tls_backend.yml](../../.github/workflows/tls_backend.yml)).
 
 ## See also
 
