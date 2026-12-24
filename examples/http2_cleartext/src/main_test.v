@@ -420,3 +420,96 @@ fn test_park_and_resume_allocate_nothing() {
 		assert grown < 4096, 'park + resume allocated ${grown} bytes over ${rounds} rounds'
 	}
 }
+
+// Server.shutdown() while a stream is parked: GOAWAY names the last stream the
+// client opened, a later one is refused, and the parked stream is answered
+// before the connection closes (RFC 9113 §6.8).
+fn test_shutdown_finishes_the_parked_stream() ! {
+	$if linux || macos {
+		mut bridge := &BridgeState{
+			conn: http2.new_server_conn()
+		}
+		mut handshake := []u8{}
+		handshake << http2.preface_tail
+		http2.write_settings(mut handshake, [])
+		_, s0, _ := bridge_step(mut bridge, handshake)
+		assert s0 == .done
+		slow_block := get_block_path('/slow')
+		mut input := []u8{}
+		http2.write_frame_header(mut input, .headers,
+			http2.flag_end_headers | http2.flag_end_stream, 1, slow_block.len)
+		input << slow_block
+		mut capture := WatchCapture{}
+		mut el := core.EventLoop{
+			client_fd: -1
+			reactor:   unsafe { voidptr(&capture) }
+			register:  capture_register
+		}
+		mut out := []u8{}
+		_, step := http2_takeover_conn(input, mut out, -1, voidptr(bridge), unsafe { nil }, mut el)
+		assert step == .suspend
+
+		mut bye := core.EventLoop{
+			reason: .shutdown
+		}
+		out.clear()
+		assert bridge_event(mut out, -1, false, voidptr(bridge), unsafe { nil }, mut bye) == .done
+		goaway := split_frames(out)
+		assert goaway.len == 1 && goaway[0].fh.type_ == .goaway
+		assert goaway[0].payload[..4] == [u8(0), 0, 0, 1]
+
+		// A request that crossed the GOAWAY on the wire.
+		home_block := get_block(4)
+		mut late := []u8{}
+		http2.write_frame_header(mut late, .headers,
+			http2.flag_end_headers | http2.flag_end_stream, 3, home_block.len)
+		late << home_block
+		_, late_step, late_out := bridge_step(mut bridge, late)
+		assert late_step == .suspend // stream 1 still waits
+		refused := split_frames(late_out)
+		assert refused.len == 1 && refused[0].fh.type_ == .rst_stream
+		assert refused[0].fh.stream_id == 3
+		assert refused[0].payload == [u8(0), 0, 0, 0x7] // REFUSED_STREAM
+
+		out.clear()
+		assert capture.cont(mut out, capture.fd, false, capture.udata, unsafe { nil }, mut el) == .close
+		done := split_frames(out)
+		assert done.len == 2
+		assert done[1].fh.stream_id == 1
+		assert done[1].payload.bytestr() == 'slow done\n'
+	}
+}
+
+// With no stream open, shutdown says GOAWAY and closes at once.
+fn test_shutdown_closes_an_idle_connection() {
+	mut bridge := &BridgeState{
+		conn: http2.new_server_conn()
+	}
+	mut bye := core.EventLoop{
+		reason: .shutdown
+	}
+	mut out := []u8{}
+	assert bridge_event(mut out, -1, false, voidptr(bridge), unsafe { nil }, mut bye) == .close
+	frames := split_frames(out)
+	assert frames.len == 1 && frames[0].fh.type_ == .goaway
+}
+
+// The pool hands a closed connection's state to the next one, clean.
+fn test_a_closed_connections_state_is_reused() {
+	w := make_worker()
+	mut b := take_bridge(w)
+	b.parked = true
+	b.goaway = true
+	b.goaway_last = 7
+	b.h1_res << 'left over'.bytes()
+	mut closed := core.EventLoop{
+		reason: .closed
+	}
+	mut scratch := []u8{}
+	bridge_event(mut scratch, -1, false, voidptr(b), w, mut closed)
+	again := take_bridge(w)
+	assert voidptr(again) == voidptr(b)
+	assert !again.parked && !again.goaway && again.goaway_last == 0
+	assert again.h1_res.len == 0
+	assert voidptr(take_bridge(w)) != voidptr(b) // the pool is empty again
+}

@@ -110,15 +110,16 @@ fn handle(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event
 	if slice_eq(hr.buffer, hr.method, pri_method) && slice_eq(hr.buffer, hr.path, star_target) {
 		// The http2 client connection preface. Takeover FIRST: only answer
 		// with the server preface if this worker can actually flip the mode.
-		mut bridge := &BridgeState{
-			conn: http2.new_server_conn()
-		}
+		mut bridge := take_bridge(worker_state)
 		if !core.queue_takeover(http2_takeover_conn, voidptr(bridge)) {
+			give_back_bridge(worker_state, bridge) // never handed out
 			core.append_str(mut res, cannot_takeover_response)
 			return .close
 		}
-		// The engine keeps `bridge` reachable for the GC through the
-		// connection's state once the mode flips (the takeover_state slot).
+		// The connection's close gives its state back (#269): the wake fn's
+		// .closed is its last call, on every close path. Every worker that can
+		// take a connection over can subscribe it.
+		event_loop.subscribe(bridge_event, voidptr(bridge))
 		bridge.conn.write_server_preface(mut res)
 		return .done
 	}
@@ -186,6 +187,7 @@ fn main() {
 		port:            3000
 		io_multiplexing: backend
 		handler:         handle
+		make_state:      make_worker
 	})!
 	println('HTTP/2 (cleartext, prior knowledge) + HTTP/1.1 on http://localhost:3000')
 	println('  curl --http2-prior-knowledge http://localhost:3000/')

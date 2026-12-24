@@ -39,6 +39,106 @@ mut:
 	h1_res       []u8
 	resp_block   []u8
 	name_scratch []u8
+	// The server is shutting down (bridge_event): the GOAWAY went out, naming
+	// goaway_last. The streams up to it are finished, later ones are refused,
+	// and the connection closes once none is left.
+	goaway      bool
+	goaway_last u32
+}
+
+// Worker is this example's per-worker state (ServerConfig.make_state): the
+// pool of h2 connection states (#269). A connection takes one when its
+// preface arrives (take_bridge) and gives it back when it closes (its wake
+// fn's .closed, bridge_event), so connection churn allocates nothing once a
+// worker has seen its peak of concurrent h2 connections: the state keeps its
+// buffers, its ServerConn its stream table, stream states and HPACK table.
+// Only its worker thread touches it: no lock.
+@[heap]
+struct Worker {
+mut:
+	free_bridges []&BridgeState
+}
+
+fn make_worker() voidptr {
+	return &Worker{}
+}
+
+// take_bridge is a connection's state: a pooled one, reset, or a new one
+// when the pool is empty, or when there is no Worker (a server without
+// make_state, a test).
+fn take_bridge(worker_state voidptr) &BridgeState {
+	if worker_state != unsafe { nil } {
+		mut w := unsafe { &Worker(worker_state) }
+		if w.free_bridges.len > 0 {
+			mut b := w.free_bridges.pop()
+			b.reset()
+			return b
+		}
+	}
+	return &BridgeState{
+		conn: http2.new_server_conn()
+	}
+}
+
+// give_back_bridge returns a connection's state to its worker's pool, once
+// nothing references it any more: the connection closed (bridge_event's
+// .closed), or never got it (a takeover the worker refused). Without a Worker
+// it is left to the collector.
+fn give_back_bridge(worker_state voidptr, b &BridgeState) {
+	if worker_state != unsafe { nil } {
+		mut w := unsafe { &Worker(worker_state) }
+		w.free_bridges << b
+	}
+}
+
+// reset makes a pooled state a new connection's: the protocol state from
+// scratch, every buffer cleared with its capacity kept.
+fn (mut b BridgeState) reset() {
+	b.conn.reset()
+	b.parked = false
+	b.park_stream_id = 0
+	b.park_cont = unsafe { nil }
+	b.park_udata = unsafe { nil }
+	b.park_res.clear()
+	b.reqs.clear()
+	b.h1_req.clear()
+	b.h1_res.clear()
+	b.resp_block.clear()
+	b.name_scratch.clear()
+	b.goaway = false
+	b.goaway_last = 0
+}
+
+// bridge_event is the h2 connection's wake fn (core.EventLoop.subscribe,
+// right after the takeover): the engine calls it for what is not client
+// bytes, on the connection's worker, never during the ConnHandler.
+//   .shutdown — Server.shutdown(): a GOAWAY(NO_ERROR) naming the last stream
+//               this connection will serve tells the client to open no more
+//               (RFC 9113 §6.8). The connection closes at once when it has no
+//               open stream, else after the last one is answered;
+//   .closed   — the last call: the connection is gone, whatever closed it,
+//               and its state goes back to the pool.
+fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut bridge := unsafe { &BridgeState(watch_payload) }
+	match event_loop.reason() {
+		.shutdown {
+			bridge.goaway = true
+			bridge.goaway_last = bridge.conn.last_stream_id()
+			http2.write_goaway(mut out, bridge.goaway_last, .no_error)
+			return if bridge.finished() { core.Step.close } else { core.Step.done }
+		}
+		.closed {
+			give_back_bridge(worker_state, bridge)
+		}
+		else {}
+	}
+	return .done
+}
+
+// finished reports whether the connection said GOAWAY and has answered every
+// stream since: nothing is left but to close it.
+fn (b &BridgeState) finished() bool {
+	return b.goaway && b.conn.open_streams() == 0
 }
 
 // WatchCapture records the ONE watch an app handler arms while served over
@@ -82,11 +182,17 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 	// already finished appending, so the length is fixed here.
 	for i in 0 .. bridge.reqs.len {
 		req := bridge.reqs[i]
+		if bridge.goaway && req.stream_id > bridge.goaway_last {
+			// Sent before the client read the GOAWAY, which told it this
+			// stream was not processed: it may be retrying it elsewhere.
+			conn.abort_stream(mut out, req.stream_id, .refused_stream)
+			continue
+		}
 		if !serve_http2_request(mut bridge, req, mut out, client_fd, worker_state, mut event_loop) {
 			must_close = true
 		}
 	}
-	if must_close {
+	if must_close || bridge.finished() {
 		// The engine tears down any watch armed by a parked stream in this
 		// same call (a .close with a live watch never leaks it).
 		return consumed, core.Step.close
@@ -262,7 +368,7 @@ fn bridge_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 		http2.write_goaway(mut out, 0, .no_error)
 		return .close
 	}
-	return .done
+	return if bridge.finished() { core.Step.close } else { core.Step.done }
 }
 
 // call_wake calls the app's parked continuation. Through a function whose

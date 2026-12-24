@@ -165,6 +165,12 @@ pub fn (c &ServerConn) last_stream_id() u32 {
 	return c.last_stream
 }
 
+// open_streams is how many streams still await the end of their request or of
+// their response, one parked on flow control included.
+pub fn (c &ServerConn) open_streams() int {
+	return c.streams.len
+}
+
 // write_server_preface appends the server connection preface — the SETTINGS
 // frame RFC 9113 §3.4 requires as the server's first bytes. The upgrade
 // handler appends this as its "switching response" when queueing the

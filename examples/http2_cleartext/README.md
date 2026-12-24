@@ -96,7 +96,7 @@ GOAWAY frame with `PROTOCOL_ERROR`, then the connection closes.
 
 ## How it works
 
-- **Preface, then takeover.** `handle` spots `PRI *`, allocates a
+- **Preface, then takeover.** `handle` spots `PRI *`, takes a
   `BridgeState` holding `http2.new_server_conn()`, and calls
   `core.queue_takeover(http2_takeover_conn, bridge)` before writing anything.
   If that fails it answers `cannot_takeover_response` (501); otherwise it
@@ -129,6 +129,18 @@ GOAWAY frame with `PROTOCOL_ERROR`, then the connection closes.
   allocate nothing. Other streams keep being served meanwhile. One parked
   stream per connection: a second one is refused with `RST_STREAM`
   (`REFUSED_STREAM`) so the client retries.
+- **Pooled connection state.** Under `-gc none` nothing is freed, so state
+  allocated for each connection would grow the process with every client that
+  comes and goes. `make_state` gives each worker a pool (`Worker`): the
+  preface takes a `BridgeState` from it (`take_bridge` resets it,
+  `ServerConn.reset` included), and the connection's `.closed` wake, its last
+  call on every close path, gives it back (`bridge_event`). Once a worker has
+  seen its peak of concurrent connections, a new one allocates nothing.
+- **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
+  naming the last stream the server will answer (RFC 9113 §6.8). The open
+  streams finish, a parked one included, and the connection closes after them;
+  a stream the client opened before it read the GOAWAY is refused, so it can
+  be retried elsewhere.
 - **Static parts are consts.** The HTTP/1.1 responses are `const`s; the echo
   head is framed with `core.append_str` and `write_int` (a `strconv.write_dec`
   into a stack scratch) ([BEST_PRACTICES §3b](../../docs/BEST_PRACTICES.md#3b-dynamic-responses--append-parts-straight-into-out)).
@@ -147,11 +159,16 @@ worker can take over, and the whole bridge driven as a bare `ConnHandler`
 (GET, POST with a body, a peer GOAWAY that keeps the connection serving, a
 stream that parks and resumes, a second parker refused with `RST_STREAM`, a
 partial frame), and checks that parking and resuming a stream allocate
-nothing (`bridge_park` and `bridge_wake` driven directly, 20k times).
+nothing (`bridge_park` and `bridge_wake` driven directly, 20k times), and
+that a shutdown lets a parked stream finish.
 [server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real
 server (epoll on Linux, kqueue on macOS) through `vtest`: the preface, requests and a PING on one connection,
 HTTP/1.1 on another connection to the same port, and `/slow` over both
-protocols, with `/` on another stream not waiting behind the parked one.
+protocols, with `/` on another stream not waiting behind the parked one, and
+a graceful shutdown while `/slow` waits.
+[churn_test.v](src/churn_test.v) opens and closes 2000 connections and checks
+that the heap does not grow; it measures only on Linux in a `-gc none` build
+(`v -gc none -cc gcc test examples/http2_cleartext/src`).
 
 CI also runs the [h2spec](https://github.com/summerwind/h2spec) conformance
 suite against this server

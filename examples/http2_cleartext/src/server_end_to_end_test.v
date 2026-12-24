@@ -208,3 +208,43 @@ fn test_http2_cleartext_end_to_end() {
 		assert !h1slow.unmet, 'h1 /slow never resumed: ${h1slow.raw.bytestr()}'
 	}
 }
+
+// A graceful shutdown while /slow waits on its timer: the client gets GOAWAY
+// and the parked answer, then the server closes the connection.
+fn test_http2_graceful_shutdown_end_to_end() ! {
+	$if tinyc {
+		eprintln('[test] takeover is inert under tcc; skipping')
+		return
+	}
+	$if linux || macos {
+		mut h := vtest.start(server.ServerConfig{
+			handler:    handle
+			make_state: make_worker
+		})!
+		defer {
+			h.stop()
+		}
+		// `/` answered in the burst that parked /slow: the park is armed.
+		sent := h.fire([
+			vtest.Script{
+				rounds: [
+					vtest.Round{
+						send:  e2e_async_opening()
+						until: e2e_until_bytes(e2e_home_body)
+					},
+				]
+			},
+		])!
+		assert sent.conns[0].connect_err == ''
+		h.server_ref().shutdown(5000)
+		out := h.wait(sent.group, fn (acc []u8) bool {
+			return false // until the server closes
+		})!
+		c := out.conns[0]
+		assert c.eof && !c.reset
+		assert e2e_index_bytes(c.raw, e2e_slow_body) >= 0, 'the parked stream was cut: ${c.raw.hex()}'
+		mut goaway := []u8{}
+		http2.write_goaway(mut goaway, 3, .no_error)
+		assert e2e_index_bytes(c.raw, goaway) >= 0, 'no GOAWAY: ${c.raw.hex()}'
+	}
+}
