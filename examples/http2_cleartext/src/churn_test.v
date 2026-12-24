@@ -124,7 +124,7 @@ fn churn_grown(req []u8, want string, conns int) !i64 {
 	defer {
 		h.stop()
 	}
-	mut buf := []u8{len: 4096}
+	mut buf := []u8{len: 128 * 1024}
 	for _ in 0 .. 200 {
 		assert churn_one(h.port(), req, want, mut buf), 'warm-up connection failed'
 	}
@@ -156,6 +156,45 @@ fn test_h2_connection_churn_allocates_nothing() ! {
 	}
 	grown := churn_grown(churn_request(), churn_body, 2000)!
 	assert grown < 128 * 1024, '2000 h2 connections grew the heap by ${grown} bytes'
+}
+
+// Large messages: their buffers are not pooled, and growing them again on the
+// next connection must not leak the blocks they outgrow: 15 to 29 MB here. The
+// bound leaves room for a state or two more in the pool, when a connection
+// arrives before the last one's close was seen.
+fn test_large_messages_leak_nothing() ! {
+	if !churn_measures() {
+		return
+	}
+	// 600 small fields: over 16 KiB of header list.
+	mut fields := churn_request()
+	first := http2.preface.len + http2.frame_header_len // its own preface and SETTINGS
+	mut block := fields[first + http2.frame_header_len..].clone()
+	for _ in 0 .. 600 {
+		http2.encode_literal(mut block, 'x-a', 'b')
+	}
+	fields = fields[..first].clone()
+	http2.write_frame_header(mut fields, .headers, http2.flag_end_headers | http2.flag_end_stream,
+		1, block.len)
+	fields << block
+	by_fields := churn_grown(fields, churn_body, 300)!
+	assert by_fields < 2 * 1024 * 1024, '300 connections with 600 fields grew the heap by ${by_fields} bytes'
+
+	// A 60,000-byte POST /echo.
+	mut post := fields[..first].clone()
+	mut head := []u8{}
+	http2.encode_literal(mut head, ':method', 'POST')
+	http2.encode_literal(mut head, ':scheme', 'http')
+	http2.encode_literal(mut head, ':path', '/echo')
+	http2.write_frame_header(mut post, .headers, http2.flag_end_headers, 1, head.len)
+	post << head
+	for i in 0 .. 4 {
+		end := if i == 3 { http2.flag_end_stream } else { u8(0) }
+		http2.write_frame_header(mut post, .data, end, 1, 15_000)
+		post << []u8{len: 15_000, init: if index == 14_999 && i == 3 { `!` } else { `x` }}
+	}
+	by_body := churn_grown(post, 'xxx!', 300)!
+	assert by_body < 2 * 1024 * 1024, '300 connections with a 60 KB echo grew the heap by ${by_body} bytes'
 }
 
 // The preface as an HTTP/2 request, 20 streams of it on each connection: each

@@ -22,6 +22,7 @@ mut:
 	// accumulated so far (streamed across multi-hop suspends) in park_res, a
 	// buffer of its own because h1_res serves the next request in the burst.
 	parked         bool
+	park_shared    bool // the app watches a caller-owned fd (watch_fd_persistent)
 	park_stream_id u32
 	park_cont      core.WakeFn = unsafe { nil }
 	park_udata     voidptr
@@ -90,6 +91,7 @@ fn give_back_bridge(worker_state voidptr, mut b BridgeState) {
 fn (mut b BridgeState) reset() {
 	b.conn.reset()
 	b.parked = false
+	b.park_shared = false
 	b.park_stream_id = 0
 	b.park_cont = unsafe { nil }
 	b.park_udata = unsafe { nil }
@@ -118,7 +120,13 @@ fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 			return if bridge.finished() { core.Step.close } else { core.Step.done }
 		}
 		.closed {
-			give_back_bridge(worker_state, mut bridge)
+			// A stream parked on a caller-owned fd that others wait on: the
+			// worker still runs bridge_wake for it, to consume its reply in
+			// order, so the state cannot be another connection's. It is left
+			// out of the pool.
+			if !(bridge.parked && bridge.park_shared) {
+				give_back_bridge(worker_state, mut bridge)
+			}
 		}
 		else {}
 	}
@@ -136,12 +144,18 @@ fn (b &BridgeState) finished() bool {
 // here instead of arming anything — the real watch is armed by the bridge
 // with its own continuation, so the app's resumed output is re-framed for
 // the stream that parked instead of leaking raw h1 bytes onto the wire.
+//
+// Watch request-owned fds (watch_fd) from a handler served over http2. The
+// bridge re-arms a caller-owned one (watch_fd_persistent, a pooled database
+// connection) with watch_fd too, so the worker closes it when the client
+// leaves: #143.
 struct WatchCapture {
 mut:
-	fd       int = -1
-	interest core.WatchInterest
-	cont     core.WakeFn = unsafe { nil }
-	udata    voidptr
+	fd         int = -1
+	interest   core.WatchInterest
+	cont       core.WakeFn = unsafe { nil }
+	udata      voidptr
+	persistent bool
 }
 
 // capture_register is the RegisterFn installed on the capture loop: it
@@ -153,6 +167,7 @@ fn capture_register(mut el core.EventLoop, ext_fd int, interest core.WatchIntere
 	capture.interest = interest
 	capture.cont = cont
 	capture.udata = udata
+	capture.persistent = el.persistent
 	el.last_watched = ext_fd
 }
 
@@ -305,6 +320,7 @@ fn bridge_park(mut bridge BridgeState, stream_id u32, capture WatchCapture, mut 
 		return true
 	}
 	bridge.park_stream_id = stream_id
+	bridge.park_shared = capture.persistent
 	bridge.park_cont = capture.cont
 	bridge.park_udata = capture.udata
 	// The parked stream owns its partial response: bridge.h1_res is reused by
@@ -342,6 +358,7 @@ fn bridge_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 			return .close
 		}
 		// Multi-hop park: the same stream stays parked, on the app's next fd.
+		bridge.park_shared = capture.persistent
 		bridge.park_cont = capture.cont
 		bridge.park_udata = capture.udata
 		event_loop.watch_fd(capture.fd, capture.interest, bridge_wake, watch_payload)
