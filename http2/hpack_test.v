@@ -5,6 +5,7 @@ module http2
 // C.5 responses with a 256-byte table forcing evictions) — including the
 // RFC's published dynamic-table sizes after every block.
 import encoding.hex
+import rand
 
 fn hx(s string) []u8 {
 	return hex.decode(s) or { panic(err) }
@@ -442,5 +443,232 @@ fn test_huffman_fast_path_matches_the_scan() {
 		if fast_err == '' {
 			assert fast == scan, 'input ${input.hex()}'
 		}
+	}
+}
+
+// ModelTable is the dynamic table done the obvious way (RFC 7541 §2.3.2,
+// §4), newest first: the reference the allocation-free table is checked
+// against.
+struct ModelTable {
+mut:
+	entries []HeaderField
+	size    int
+	max     int
+}
+
+fn (mut m ModelTable) add(f HeaderField) {
+	sz := f.name.len + f.value.len + 32
+	for m.entries.len > 0 && m.size + sz > m.max {
+		last := m.entries.pop()
+		m.size -= last.name.len + last.value.len + 32
+	}
+	if sz > m.max {
+		m.entries.clear()
+		m.size = 0
+		return
+	}
+	m.entries.insert(0, f)
+	m.size += sz
+}
+
+fn (mut m ModelTable) resize(n int) {
+	m.max = n
+	for m.entries.len > 0 && m.size > m.max {
+		last := m.entries.pop()
+		m.size -= last.name.len + last.value.len + 32
+	}
+}
+
+fn model_str(n int, salt int) string {
+	mut b := []u8{len: n}
+	for i in 0 .. n {
+		b[i] = u8(`a` + (i * 7 + salt) % 26)
+	}
+	return b.bytestr()
+}
+
+// borrows reports whether s is empty, a static table string, or a view into
+// the used bytes of the decoder's current arena or table.
+fn borrows(d &HpackDecoder, s string) bool {
+	if s.len == 0 {
+		return true
+	}
+	for i in 0 .. 61 {
+		if s.str == static_name[i].str || s.str == static_value[i].str {
+			return true
+		}
+	}
+	for buf in [d.arena, d.tbl] {
+		at := u64(s.str) - u64(buf.data)
+		if u64(s.str) >= u64(buf.data) && at + u64(s.len) <= u64(buf.len) {
+			return true
+		}
+	}
+	return false
+}
+
+// The allocation-free dynamic table decodes exactly what the reference model
+// expects over many blocks of random fields: literals with incremental
+// indexing (new names, static and dynamic names), indexed static and dynamic
+// fields, literals without indexing, and table-size updates, with entries
+// from empty to longer than the whole table, so eviction, the wrap of the
+// entry bytes to the start of the buffer and the fields pinned before an
+// insert overwrites their entry are all exercised (#147).
+fn test_dynamic_table_matches_the_model() ! {
+	rand.seed([u32(147), 2026])
+	max := 512
+	mut d := new_decoder(max)
+	mut m := ModelTable{
+		max: max
+	}
+	mut got := []HeaderField{}
+	for round in 0 .. 4000 {
+		mut block := []u8{}
+		mut want := []HeaderField{}
+		if rand.intn(10)! == 0 {
+			n := rand.intn(max + 1)!
+			encode_int(mut block, 0x20, 5, u32(n))
+			m.resize(n)
+		}
+		fields := 1 + rand.intn(12)!
+		for f in 0 .. fields {
+			kind := rand.intn(6)!
+			salt := round * 31 + f
+			if kind == 0 {
+				i := 1 + rand.intn(61)!
+				encode_int(mut block, 0x80, 7, u32(i))
+				want << field(static_name[i - 1], static_value[i - 1])
+			} else if kind == 1 && m.entries.len > 0 {
+				di := rand.intn(m.entries.len)!
+				encode_int(mut block, 0x80, 7, u32(62 + di))
+				want << m.entries[di]
+			} else if kind == 2 {
+				name := model_str(1 + rand.intn(40)!, salt)
+				value := model_str(rand.intn(if rand.intn(8)! == 0 { 600 } else { 60 })!, salt + 3)
+				block << u8(0x40)
+				encode_str(mut block, name)
+				encode_str(mut block, value)
+				want << field(name, value)
+				m.add(field(name, value))
+			} else if kind == 3 {
+				i := 1 + rand.intn(61)!
+				value := model_str(rand.intn(80)!, salt + 5)
+				encode_int(mut block, 0x40, 6, u32(i))
+				encode_str(mut block, value)
+				want << field(static_name[i - 1], value)
+				m.add(field(static_name[i - 1], value))
+			} else if kind == 4 && m.entries.len > 0 {
+				di := rand.intn(m.entries.len)!
+				name := m.entries[di].name
+				value := model_str(rand.intn(80)!, salt + 7)
+				encode_int(mut block, 0x40, 6, u32(62 + di))
+				encode_str(mut block, value)
+				want << field(name, value)
+				m.add(field(name, value))
+			} else {
+				name := model_str(1 + rand.intn(20)!, salt + 11)
+				value := model_str(rand.intn(50)!, salt + 13)
+				encode_literal(mut block, name, value)
+				want << field(name, value)
+			}
+		}
+		d.decode_into(block, mut got)!
+		assert got == want, 'round ${round}'
+		// Every string still points where the decoder keeps it: a view left in
+		// an arena that was replaced would read freed memory.
+		for f in got {
+			assert borrows(d, f.name) && borrows(d, f.value), 'round ${round}'
+		}
+		assert d.dynamic_size() == m.size, 'round ${round}'
+	}
+}
+
+// A field that names a dynamic entry stays right when a later insert of the
+// same block evicts that entry and reuses its bytes: decode_into moves the
+// field into the block's arena first.
+fn test_a_field_survives_its_entry_evicted_later_in_the_block() ! {
+	mut d := new_decoder(128)
+	mut first := []u8{}
+	first << u8(0x40)
+	encode_str(mut first, 'aaaa')
+	encode_str(mut first, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+	d.decode(first)!
+	// Index 62 (that entry), then an insert big enough to evict it.
+	mut second := []u8{}
+	encode_int(mut second, 0x80, 7, 62)
+	second << u8(0x40)
+	encode_str(mut second, 'cccc')
+	encode_str(mut second, 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd')
+	mut out := []HeaderField{}
+	d.decode_into(second, mut out)!
+	assert out.len == 2
+	assert out[0] == field('aaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')
+	assert out[1].name == 'cccc'
+	assert d.dynamic_size() == 4 + 76 + 32
+}
+
+// Pinning leaves the arena room for the literals still to come: here four
+// pinned fields nearly fill it, and the last literal must not move it under
+// them.
+fn test_a_literal_after_pinned_fields_does_not_move_them() ! {
+	mut d := new_decoder(128)
+	b60 := 'b'.repeat(60)
+	mut first := []u8{}
+	first << u8(0x40)
+	encode_str(mut first, 'aaaa')
+	encode_str(mut first, b60)
+	d.decode(first)!
+	mut second := []u8{}
+	for _ in 0 .. 4 {
+		encode_int(mut second, 0x80, 7, 62)
+	}
+	second << u8(0x40) // evicts the entry the four fields name
+	encode_str(mut second, 'cccc')
+	encode_str(mut second, '')
+	encode_literal(mut second, 'e', 'f'.repeat(70))
+	mut out := []HeaderField{}
+	d.decode_into(second, mut out)!
+	assert out.len == 6
+	for i in 0 .. 4 {
+		assert out[i] == field('aaaa', b60)
+	}
+	assert out[4] == field('cccc', '')
+	assert out[5] == field('e', 'f'.repeat(70))
+	for f in out {
+		assert borrows(d, f.name) && borrows(d, f.value)
+	}
+}
+
+// Once warm, decoding blocks that insert ever new values into the dynamic
+// table (and evict the old ones) allocates nothing: the entries and the
+// block's strings live in buffers the decoder keeps (#147). Before, every
+// insert cloned its strings, a leak per request under -gc none.
+fn test_decode_into_with_indexing_allocates_nothing() ! {
+	$if gcboehm ? {
+		mut d := new_decoder(hpack_default_table_size)
+		mut out := []HeaderField{cap: 16}
+		mut blocks := [][]u8{}
+		for i in 0 .. 64 {
+			mut b := []u8{}
+			encode_int(mut b, 0x80, 7, 2) // :method GET
+			encode_int(mut b, 0x40, 6, 4) // :path, indexed literal with a new value
+			encode_str(mut b, model_str(20 + i % 9, i))
+			b << u8(0x40) // x-request-id: a new name and value each time
+			encode_str(mut b, 'x-request-id')
+			encode_str(mut b, model_str(36, i * 3))
+			encode_int(mut b, 0x80, 7, 63) // the :path inserted just before it
+			blocks << b
+		}
+		for b in blocks {
+			d.decode_into(b, mut out)! // warm-up: the table and the arena grow once
+		}
+		rounds := 20_000
+		before := gc_heap_usage().total_bytes
+		for r in 0 .. rounds {
+			d.decode_into(blocks[r % blocks.len], mut out)!
+		}
+		grown := gc_heap_usage().total_bytes - before
+		assert grown < 4096, 'decoding allocated ${grown} bytes over ${rounds} blocks'
+		assert out.len == 4
 	}
 }

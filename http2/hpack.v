@@ -7,9 +7,9 @@ import core
 // struct over bytes: no I/O, no vanilla imports — same discipline as the
 // websocket codec.
 //
-// Decoding allocates (dynamic-table entries and Huffman output must outlive
-// the wire bytes), which is fine: header decompression is per-request setup,
-// not the per-byte hot path, and the h1 fast path is untouched.
+// Decoding allocates nothing once a connection's decoder is warm: the
+// dynamic table and every block's strings live in buffers it reuses (see
+// HpackDecoder), so a long-lived connection does not grow under `-gc none`.
 //
 // The encoder side is deliberately STATELESS: responses use indexed fields
 // from the static table plus literals WITHOUT indexing (RFC 7541 §6.2.2), so
@@ -21,16 +21,18 @@ import core
 // and padding validation in Huffman data, and a decoded-block size ceiling
 // (`max_decoded_block`) so a compression bomb cannot balloon memory.
 
-// A decoded header field. Name and value are owned copies — they outlive the
-// wire buffer and the dynamic table references them.
+// HeaderField is a decoded header field: owned copies from
+// HpackDecoder.decode, views into the decoder from decode_into (valid until
+// its next block).
 pub struct HeaderField {
 pub:
-	name  string
-	value string
+	name  string // lowercase on the wire in HTTP/2 (RFC 9113 §8.2)
+	value string // as sent: HPACK neither trims nor validates it
 }
 
-// Ceiling on the decoded bytes of one header block (names + values). RFC 9113
-// SETTINGS_MAX_HEADER_LIST_SIZE is advisory; this is the enforced local bound.
+// max_decoded_block is the ceiling on the decoded bytes of one header block
+// (names + values). RFC 9113 SETTINGS_MAX_HEADER_LIST_SIZE is advisory; this
+// is the enforced local bound.
 pub const max_decoded_block = 256 * 1024
 
 // hpack_default_table_size is the protocol default for the decoder's dynamic
@@ -238,19 +240,33 @@ const huff_fast8 = [
 // HpackDecoder holds the connection's receive-side dynamic table. One per
 // connection, fed every header block in wire order (HPACK is stateful — a
 // skipped block desynchronizes the table, so even discarded streams decode).
+//
+// Once warm it allocates nothing, per block or per table entry, so a
+// connection's decoder does not grow under `-gc none` (#147):
+//   - the dynamic table keeps its entries' bytes in `tbl` (twice max_size,
+//     allocated by the first insert): each entry's name then value,
+//     contiguous, right after the newest entry's bytes, or at 0 when they
+//     would cross the end. `ents` is a ring of the entries, views into tbl,
+//     the newest at `newest`. add_last says why the free room always takes
+//     the next one;
+//   - a block's literals are decoded into `arena`, reset for each block. It
+//     never reallocates under a view (see decode_into and pin).
+// decode_into hands out views into both. An entry's bytes stay put while it is
+// in the table, so only an insert that evicts can overwrite one a field of the
+// same block names: `pin` first moves those fields' bytes to the arena.
 pub struct HpackDecoder {
 mut:
-	dyn      []HeaderField // newest entry first (index 62 = dyn[0])
-	dyn_size int           // sum of entry sizes (name + value + 32, RFC 7541 §4.1)
-	max_size int           // protocol ceiling (our SETTINGS_HEADER_TABLE_SIZE)
-	cur_max  int           // current limit, lowered/raised by table-size updates
-	// Per-block string arena: every literal a block decodes (raw or Huffman)
-	// is written here and handed out as a view, so decode_into allocates
-	// nothing per string. Reset at the start of each block and sized up front
-	// so it never reallocates under views already handed out; only entries
-	// added to the dynamic table are copied out, since the table outlives the
-	// block. RSS stays flat under `-gc none`.
-	arena []u8
+	tbl      []u8
+	ents     []HeaderField
+	newest   int  // ents index of the newest entry (index 62)
+	count    int  // live entries
+	tail     int  // tbl offset just past the newest entry's bytes
+	dyn_size int  // sum of entry sizes (name + value + 32, RFC 7541 §4.1)
+	max_size int  // protocol ceiling (our SETTINGS_HEADER_TABLE_SIZE)
+	cur_max  int  // current limit, lowered/raised by table-size updates
+	borrowed bool // a field of the current block is a view into tbl
+	pinned   int  // the current block's fields before this one are out of tbl
+	arena    []u8
 }
 
 // new_decoder returns a decoder whose dynamic table is capped at `max_size`
@@ -282,20 +298,22 @@ pub fn (mut d HpackDecoder) decode(block []u8) ![]HeaderField {
 
 // decode_into is decode's zero-allocation form: it clears `out` and refills it,
 // reusing the caller's slice (a per-connection buffer) across header blocks
-// instead of returning a fresh one per request. Literal strings come back as
-// views into the decoder's arena, valid until the next decode_into; copy what
-// must outlive that (ServerConn copies each request's fields into its stream).
-// Steady-state allocation is zero — the churn that leaks under `-gc none`.
-// Same fatal-error contract as decode.
+// instead of returning a fresh one per request. The strings are views into
+// the decoder (or the static table), valid until the next decode_into; copy
+// what must outlive that (ServerConn copies each request's fields into its
+// stream). Steady-state allocation is zero — the churn that leaks under
+// `-gc none`. Same fatal-error contract as decode.
 pub fn (mut d HpackDecoder) decode_into(block []u8, mut out []HeaderField) ! {
 	out.clear()
 	d.arena.clear()
+	d.borrowed = false
+	d.pinned = 0
 	// Every decoded string lands in the arena, a raw literal at its own size
 	// and a Huffman one at most 8/5 of its octets (the shortest code is 5
 	// bits), so twice the block can never be outgrown: sized here, the arena
 	// does not reallocate while this block's views point into it.
 	if d.arena.cap < block.len * 2 {
-		d.arena = []u8{cap: block.len * 2}
+		grow_arena(mut d.arena, block.len * 2)
 	}
 	mut pos := 0
 	mut decoded := 0
@@ -316,34 +334,6 @@ pub fn (mut d HpackDecoder) decode_into(block []u8, mut out []HeaderField) ! {
 				name:  name
 				value: value
 			}
-		} else if b & 0xc0 == 0x40 {
-			// Literal with incremental indexing (§6.2.1).
-			idx, p := decode_int(block, pos, 6)!
-			pos = p
-			mut name := ''
-			if idx > 0 {
-				name, _ = d.entry(idx)!
-			} else {
-				name, pos = d.decode_str(block, pos)!
-			}
-			mut value := ''
-			value, pos = d.decode_str(block, pos)!
-			decoded += name.len + value.len
-			if decoded > max_decoded_block {
-				return error('hpack: header block too large decoded')
-			}
-			// The table outlives this block's arena: it keeps owned copies
-			// (a name taken from a table entry already is one).
-			if idx == 0 {
-				name = name.clone()
-			}
-			value = value.clone()
-			d.add(name, value)
-			fields_seen = true
-			out << HeaderField{
-				name:  name
-				value: value
-			}
 		} else if b & 0xe0 == 0x20 {
 			// Dynamic table size update (§6.3) — only valid BEFORE the first
 			// field of a block (RFC 7541 §4.2).
@@ -356,12 +346,14 @@ pub fn (mut d HpackDecoder) decode_into(block []u8, mut out []HeaderField) ! {
 				return error('hpack: table size update above SETTINGS limit')
 			}
 			d.cur_max = int(size)
-			d.evict()
+			d.evict(d.cur_max)
 		} else {
-			// Literal without indexing (§6.2.2) / never indexed (§6.2.3) —
+			// A literal: with incremental indexing (§6.2.1, a 6-bit index), or
+			// without indexing / never indexed (§6.2.2, §6.2.3, a 4-bit one:
 			// identical on the decode side apart from the (unenforceable
-			// here) re-encoding hint.
-			idx, p := decode_int(block, pos, 4)!
+			// here) re-encoding hint).
+			indexing := b & 0xc0 == 0x40
+			idx, p := decode_int(block, pos, if indexing { 6 } else { 4 })!
 			pos = p
 			mut name := ''
 			if idx > 0 {
@@ -380,6 +372,9 @@ pub fn (mut d HpackDecoder) decode_into(block []u8, mut out []HeaderField) ! {
 				name:  name
 				value: value
 			}
+			if indexing {
+				d.add_last(mut out, block.len * 2)
+			}
 		}
 	}
 }
@@ -389,8 +384,10 @@ pub fn (d &HpackDecoder) dynamic_size() int {
 	return d.dyn_size
 }
 
-// entry resolves a table index: 1..61 static, 62.. dynamic (newest first).
-fn (d &HpackDecoder) entry(idx u32) !(string, string) {
+// entry resolves a table index: 1..61 static, 62.. dynamic (newest first), the
+// latter as views into tbl.
+@[direct_array_access]
+fn (mut d HpackDecoder) entry(idx u32) !(string, string) {
 	if idx == 0 {
 		return error('hpack: index 0')
 	}
@@ -398,30 +395,166 @@ fn (d &HpackDecoder) entry(idx u32) !(string, string) {
 		return static_name[idx - 1], static_value[idx - 1]
 	}
 	di := int(idx) - 62
-	if di >= d.dyn.len {
+	if di >= d.count {
 		return error('hpack: index beyond table')
 	}
-	return d.dyn[di].name, d.dyn[di].value
+	d.borrowed = true
+	i := d.slot(di)
+	return d.ents[i].name, d.ents[i].value
 }
 
-// add inserts an entry at the head of the dynamic table, then evicts from the
-// tail until the table fits cur_max. An entry larger than the whole table
-// empties it and is itself dropped (RFC 7541 §4.4) — insert-then-evict yields
-// exactly that.
-fn (mut d HpackDecoder) add(name string, value string) {
-	d.dyn.insert(0, HeaderField{
+// slot is the ents index of the di-th newest entry (0 = the newest).
+@[inline]
+fn (d &HpackDecoder) slot(di int) int {
+	i := d.newest - di
+	return if i < 0 { i + d.ents.len } else { i }
+}
+
+// add_last inserts the field just decoded, out's last, at the head of the
+// dynamic table (§4.4): it evicts from the tail until the entry fits cur_max;
+// an entry larger than cur_max empties the table and is itself dropped. `room`
+// is what the block's literals may still need of the arena (see pin).
+//
+// The bytes go right after the newest entry's, or at 0 when they would cross
+// the end of tbl, and always fit: after the evictions the live entries plus
+// this one hold at most cur_max <= max_size bytes. If the live bytes run from
+// oldest to tail without wrapping, and this one (n bytes) does not fit before
+// the end, the oldest starts above 2*max_size - n - (max_size - n) = max_size
+// >= n, so [0, n) is free. If they wrap, the free room [tail, oldest) is the
+// end of the bytes before the wrap (above max_size, or the entry that wrapped
+// would have fit there) minus the live bytes (at most max_size - n): over n.
+fn (mut d HpackDecoder) add_last(mut out []HeaderField, room int) {
+	size := out.last().name.len + out.last().value.len + 32
+	if d.dyn_size + size > d.cur_max {
+		if d.borrowed {
+			d.pin(mut out, room)
+		}
+		d.evict(d.cur_max - size)
+		if size > d.cur_max {
+			return
+		}
+	}
+	if d.ents.len == 0 {
+		// The first insert of this decoder: its table, once.
+		d.tbl = []u8{len: 2 * d.max_size}
+		d.ents = []HeaderField{len: d.max_size / 32 + 1}
+	}
+	f := out.last()
+	mut off := d.tail
+	if off + f.name.len + f.value.len > d.tbl.len {
+		off = 0
+	}
+	name := d.store(off, f.name)
+	value := d.store(off + f.name.len, f.value)
+	d.newest++
+	if d.newest == d.ents.len {
+		d.newest = 0
+	}
+	d.ents[d.newest] = HeaderField{
 		name:  name
 		value: value
-	})
-	d.dyn_size += name.len + value.len + 32
-	d.evict()
+	}
+	d.count++
+	d.dyn_size += size
+	d.tail = off + f.name.len + f.value.len
 }
 
-fn (mut d HpackDecoder) evict() {
-	for d.dyn_size > d.cur_max && d.dyn.len > 0 {
-		last := d.dyn.pop()
-		d.dyn_size -= last.name.len + last.value.len + 32
+// store copies s into tbl at off and returns the copy's view.
+fn (mut d HpackDecoder) store(off int, s string) string {
+	if s.len == 0 {
+		return ''
 	}
+	unsafe {
+		vmemcpy(&d.tbl[off], s.str, s.len)
+		return tos(&d.tbl[off], s.len)
+	}
+}
+
+// evict drops the oldest dynamic entries until the table holds at most `limit`
+// bytes (§4.3, §4.4). Their bytes are left for later entries to overwrite.
+fn (mut d HpackDecoder) evict(limit int) {
+	for d.dyn_size > limit && d.count > 0 {
+		e := d.ents[d.slot(d.count - 1)]
+		d.dyn_size -= e.name.len + e.value.len + 32
+		d.count--
+	}
+	if d.count == 0 {
+		d.tail = 0
+	}
+}
+
+// pin copies to the arena the strings of this block's fields that are still
+// views into tbl, whose bytes the coming insert may overwrite. The arena keeps
+// `room` bytes free for the block's literals; when it must grow for that, the
+// views into the old one move along.
+fn (mut d HpackDecoder) pin(mut out []HeaderField, room int) {
+	mut need := 0
+	for i in d.pinned .. out.len {
+		if within(d.tbl, out[i].name) {
+			need += out[i].name.len
+		}
+		if within(d.tbl, out[i].value) {
+			need += out[i].value.len
+		}
+	}
+	if d.arena.cap - d.arena.len < need + room {
+		mut bigger := []u8{cap: 2 * (d.arena.len + need) + room}
+		if d.arena.len > 0 {
+			unsafe { bigger.push_many(d.arena.data, d.arena.len) }
+		}
+		for i in 0 .. out.len {
+			out[i] = HeaderField{
+				name:  moved(d.arena, bigger, out[i].name)
+				value: moved(d.arena, bigger, out[i].value)
+			}
+		}
+		unsafe { d.arena.free() }
+		d.arena = bigger
+	}
+	for i in d.pinned .. out.len {
+		out[i] = HeaderField{
+			name:  d.pin_str(out[i].name)
+			value: d.pin_str(out[i].value)
+		}
+	}
+	d.borrowed = false
+	d.pinned = out.len
+}
+
+// pin_str is s, copied to the arena when it is a view into tbl.
+fn (mut d HpackDecoder) pin_str(s string) string {
+	if !within(d.tbl, s) {
+		return s
+	}
+	start := d.arena.len
+	unsafe {
+		d.arena.push_many(s.str, s.len)
+		return tos(&d.arena[start], s.len)
+	}
+}
+
+// within reports whether s is a non-empty view into buf's bytes.
+@[inline]
+fn within(buf []u8, s string) bool {
+	return s.len > 0 && u64(s.str) >= u64(buf.data) && u64(s.str) < u64(buf.data) + u64(buf.cap)
+}
+
+// moved is s, pointing into `to` when it was a view into `from`, whose bytes
+// `to` starts with.
+fn moved(from []u8, to []u8, s string) string {
+	if !within(from, s) {
+		return s
+	}
+	return unsafe { tos(&u8(to.data) + (u64(s.str) - u64(from.data)), s.len) }
+}
+
+// grow_arena replaces an empty arena nothing borrows any more by one of at
+// least `need` bytes. It doubles and frees the old one, so blocks that keep
+// getting longer cost a bounded total under `-gc none`.
+fn grow_arena(mut arena []u8, need int) {
+	size := if arena.cap * 2 > need { arena.cap * 2 } else { need }
+	unsafe { arena.free() }
+	arena = []u8{cap: size}
 }
 
 // decode_str reads one string literal (§5.2): a Huffman flag + 7-bit-prefix

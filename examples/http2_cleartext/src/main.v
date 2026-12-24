@@ -21,8 +21,8 @@ module main
 // HEADERS + DATA with the http1_1.client response codec doing the parsing.
 // The translation and the re-framing run in per-connection buffers that are
 // reused for every request, a parked stream included (BridgeState). The
-// http2 library's HPACK decoder still copies each request's header fields;
-// the h1 hot path is untouched either way.
+// http2 library decodes into buffers it reuses too, so a warm connection
+// allocates nothing per request; the h1 hot path is untouched either way.
 //
 // Async routes work over BOTH protocols (the issue #136 follow-up: .suspend
 // is legal for ConnHandlers): GET /slow parks on a timer fd (a timerfd on
