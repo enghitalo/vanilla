@@ -51,6 +51,7 @@ fn C.vanilla_recv(fd int, buf voidptr, len u64, flags int) int
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
 fn C.pipe(fds &i32) int
 fn C.dup2(from int, to int) int
+fn C.dup(fd int) int
 fn C.close(fd int) int
 fn C.shutdown(fd int, how int) int
 
@@ -80,7 +81,7 @@ const cp_tag_file = u64(0xf11e)
 // watches: see cp_swap and cp_tag_two's arm in cp_wake.
 const cp_tag_swap = u64(0x5a0)
 
-const cp_tag_swap_bye = u64(0x5a1) // the same, and the wake fn returns .close
+const cp_tag_swap_bye = u64(0x5a1) // the same after a re-arm of the park, and the wake fn returns .close
 
 const cp_tag_swap_own = u64(0x5a2) // the same, and it then watches its connection's own number
 
@@ -124,8 +125,7 @@ mut:
 	park_r      i64 = -1 // its read end, the fd the connection is parked on
 	swap_w      i64 = -1 // the write end of the pipe cp_swap put under park_r's number,
 	swap_runs   i64 // and runs of the background watch on it
-	own_w       i64 = -1 // the write end of the pipe under the closed connection's number (cp_tag_swap_own),
-	own_fd      i64 = -1 // which is this one
+	own_w       i64 = -1 // the write end of the pipe under the closed connection's number (cp_tag_swap_own)
 	file_fd     i64 = -1 // the file cp_try_file hands off (-1: none, it does nothing), and cp_file sends,
 	file_len    i64 // and how much of it cp_file sends
 	file_taken  i64 // hand-offs core.queue_file accepted from a wake fn
@@ -190,7 +190,6 @@ fn cp_reset() {
 	stdatomic.store_i64(&c.swap_w, -1)
 	stdatomic.store_i64(&c.swap_runs, 0)
 	stdatomic.store_i64(&c.own_w, -1)
-	stdatomic.store_i64(&c.own_fd, -1)
 	stdatomic.store_i64(&c.file_fd, -1)
 	stdatomic.store_i64(&c.file_len, 0)
 	stdatomic.store_i64(&c.file_taken, 0)
@@ -463,6 +462,9 @@ fn cp_swap(fd int, mut event_loop core.EventLoop) {
 	parked := int(stdatomic.load_i64(&c.park_r))
 	mut fds := [2]i32{}
 	C.pipe(&fds[0])
+	if event_loop.post_tag() == cp_tag_swap_bye {
+		event_loop.watch_fd(parked, .readable, cp_park_cont, unsafe { nil })
+	}
 	C.close(parked)
 	C.dup2(int(fds[0]), parked)
 	C.close(int(fds[0]))
@@ -471,13 +473,15 @@ fn cp_swap(fd int, mut event_loop core.EventLoop) {
 		// The connection's number is free: the next file gets it, and is no
 		// connection's to watch.
 		C.pipe(&fds[0])
+		if int(fds[1]) == fd {
+			fds[1] = i32(C.dup(fd)) // the write end took it: move that away
+		}
 		if int(fds[0]) != fd {
 			C.dup2(int(fds[0]), fd)
 			C.close(int(fds[0]))
 		}
 		event_loop.watch_fd(fd, .readable, cp_park_cont, unsafe { nil })
 		stdatomic.store_i64(&c.own_w, i64(fds[1]))
-		stdatomic.store_i64(&c.own_fd, fd)
 	}
 	stdatomic.store_i64(&c.swap_w, i64(fds[1]))
 }
@@ -1450,7 +1454,8 @@ fn check_push_wake_fn_closes_its_own_connection(backend server.IOBackend) ! {
 			time.sleep(50 * time.millisecond)
 			assert C.vanilla_write(w, &one, 1) == 1, '${backend}: the worker closed a file that is not a connection'
 			C.close(w)
-			C.close(int(stdatomic.load_i64(&c.own_fd)))
+			// The read end stays open to the end of the process: closed here, it
+			// would race the worker taking it out of its epoll set (-race).
 		} else {
 			w := int(stdatomic.load_i64(&c.swap_w))
 			assert C.vanilla_write(w, &one, 1) == 1

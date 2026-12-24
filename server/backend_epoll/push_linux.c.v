@@ -229,7 +229,9 @@ fn wake_closed_conn(mut reactor Reactor, epoll_fd int, fd int, mut cs ConnState,
 		// A watch on its own number: only the record goes, never the fd. If it is
 		// still registered, its first event finds no watch and the loop detaches it.
 		reactor.reactor_clear(fd)
-	} else {
+	} else if armed >= 0 && reactor.holds_watch(armed, fd) {
+		// Not when the number is another watch's by now: the background one that
+		// closed the connection, made after a re-arm of the park.
 		detach_rejected_watch(mut reactor, epoll_fd, armed, fd)
 	}
 	unsafe {
