@@ -21,7 +21,8 @@
 //   * a continuation that re-arms on timeout keeps waiting, with a new deadline;
 //   * a taken-over connection parked with a deadline resumes its protocol
 //     (gcc or clang: takeover is inert under tcc);
-//   * watch_fd_background arms a clientless watch from a handler;
+//   * watch_fd_background arms a clientless watch from a handler, and answers
+//     false for a fd below 0, which arms nothing (vanilla#409);
 //   * io_uring: the deadline is not enforced and nothing breaks.
 // The shutdown drain bounded by a park deadline is in shutdown_drain_test.v.
 //
@@ -198,6 +199,13 @@ fn pd_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		if !armed {
 			C.close(int(fds[0])) // still the caller's (see watch_fd_background)
 		}
+		core.append_str(mut out, pd_ok_head)
+		out << u8(if armed { `1` } else { `0` })
+		return .done
+	}
+	if pd_has_prefix(req, 'GET /bgnone ') {
+		// A background watch on a fd that failed to open (a dial, a timer).
+		armed := event_loop.watch_fd_background(-1, .readable, pd_bg_cont, unsafe { nil })
 		core.append_str(mut out, pd_ok_head)
 		out << u8(if armed { `1` } else { `0` })
 		return .done
@@ -640,7 +648,8 @@ fn check_takeover_park_deadline(backend server.IOBackend) ! {
 }
 
 // watch_fd_background: a handler arms a clientless watch and answers at once;
-// the background continuation runs when its fd is ready.
+// the background continuation runs when its fd is ready. On a fd below 0
+// nothing is armed, and the call must answer false (vanilla#409).
 fn check_background_watch_from_a_handler(backend server.IOBackend) ! {
 	pd_open()
 	mut h := vtest.start(pd_config(backend, server.Limits{}))!
@@ -659,6 +668,11 @@ fn check_background_watch_from_a_handler(backend server.IOBackend) ! {
 	assert pd_until(&p.bg_runs, 1) == 1
 	assert testkit.fd_write_all(fd, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 1000)
 	assert testkit.fd_read_until(fd, '\r\n\r\nok', 1000).ends_with('ok')
+	// No fd, no watch: true would tell the caller that the runtime closes it.
+	assert testkit.fd_write_all(fd, 'GET /bgnone HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(),
+		1000)
+	none_got := testkit.fd_read_until(fd, '\r\n\r\n0', 2000)
+	assert none_got.ends_with('\r\n\r\n0'), 'watch_fd_background(-1) said it armed a watch: ${none_got}'
 }
 
 // --- io_uring -------------------------------------------------------------------
@@ -690,6 +704,10 @@ fn check_deadline_is_a_plain_watch(backend server.IOBackend) ! {
 	}
 	got2 := testkit.fd_read_until(fd2, '\r\n\r\n0', 2000)
 	assert got2.ends_with('\r\n\r\n0'), 'io_uring armed a background watch: ${got2}'
+	assert testkit.fd_write_all(fd2, 'GET /bgnone HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(),
+		1000)
+	got3 := testkit.fd_read_until(fd2, '\r\n\r\n0', 2000)
+	assert got3.ends_with('\r\n\r\n0'), 'io_uring: watch_fd_background(-1) said it armed a watch: ${got3}'
 }
 
 // --- kqueue (macOS) ----------------------------------------------------------

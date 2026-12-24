@@ -17,7 +17,8 @@ module core
 //
 // A worker closes the hand-off with set_queue_file_allowed() around a call
 // whose region it would never take: a watch continuation, a wake fn or a
-// ConnHandler.
+// ConnHandler. For the same reason it calls enable_sendfile() only after
+// ServerConfig.on_worker_start has run.
 
 #include "@VMODROOT/core/sendfile_slot.h"
 #include "@VMODROOT/core/libc_shim.h"
@@ -37,8 +38,10 @@ pub:
 }
 
 // enable_sendfile marks the calling worker thread as able to consume a queued
-// file via sendfile(2). Call once per capable worker (epoll, kqueue). It
-// also allows every request until set_queue_file_allowed says otherwise.
+// file via sendfile(2). Call once per capable worker (epoll, kqueue), after
+// its on_worker_start has run: no response is being written there, and the
+// worker's first request would take a region queued by it. It also allows
+// every request until set_queue_file_allowed says otherwise.
 @[inline]
 pub fn enable_sendfile() {
 	C.vanilla_sf_enable()
@@ -71,7 +74,8 @@ pub fn set_queue_file_allowed(allowed bool) {
 // the worker rejects (any step but .done) has its region dropped, and the
 // worker's 400 follows whatever the handler appended. Watch continuations, wake fns and ConnHandlers
 // (core.ConnHandler) cannot queue a file: queue_file returns false while one
-// runs, so it writes its bytes itself. The kqueue worker (macOS) follows the
+// runs, so it writes its bytes itself. In on_worker_start, which answers no
+// request, it returns false too. The kqueue worker (macOS) follows the
 // same rules on a plain-HTTP connection with macOS's sendfile(2), which
 // copies the file's pages into the socket buffer inside the kernel, and
 // refuses the hand-off on an HTTPS one. On both workers a response that also
