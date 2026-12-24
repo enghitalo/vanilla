@@ -195,7 +195,6 @@ concatenates, interpolates or allocates per request. The
   `server/server_test.v`, on Linux, Windows and in a macOS job.
 - **Remains:**
   - TLS on io_uring (refused for now), and on IOCP ([#115](https://github.com/enghitalo/vanilla/issues/115)),
-    HTTP/2 over TLS + ALPN ([#142](https://github.com/enghitalo/vanilla/issues/142)),
     kTLS + `sendfile` for every static path ([#76](https://github.com/enghitalo/vanilla/issues/76)).
 
 ### 17. Self-Signed Certificate Generation — ✅ RESOLVED
