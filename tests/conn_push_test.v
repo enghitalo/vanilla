@@ -1288,10 +1288,11 @@ fn check_push_rearm_beats_an_expiry_in_the_same_batch(backend server.IOBackend) 
 	defer {
 		b.close()
 	}
-	a.send('wait 80\n')!
+	// Long enough for a slow machine to send the next two lines before it expires.
+	a.send('wait 400\n')!
 	assert a.until('armed\n', 2000)
 	a.acc.clear()
-	b.send('stall 250\n')! // the worker is held past the timer's deadline
+	b.send('stall 800\n')! // the worker is held past the timer's deadline
 	time.sleep(20 * time.millisecond)
 	a.send('wait 3000\n')! // arrives before the timer expires; served after
 	assert b.until('stalled\n', 2000)
