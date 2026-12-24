@@ -1206,7 +1206,7 @@ fn tk_park_pipe_gone() bool {
 	return int(p.revents) & (C.POLLHUP | C.POLLERR) != 0
 }
 
-// A watch on a fd that is none (-1) is no watch on the kqueue worker: a
+// A watch on a fd that is none (-1) is no watch (#415): a
 // ConnHandler that watched a pipe before it in the same call still has that
 // watch, and the worker reads it after the call as if the second call had not
 // been made.
@@ -1216,8 +1216,6 @@ fn tk_park_pipe_gone() bool {
 //   - nothing carries from one call of a burst to the next: a call that only
 //     watches -1 and suspends, right behind one that watched a pipe, has
 //     nothing to park on, and the connection closes.
-// kqueue only: what becomes of the earlier watch, and of a request that then
-// suspends, differs between backends (core's watch_fd).
 fn check_takeover_watch_then_no_fd(backend server.IOBackend) ! {
 	tk_reset()
 	defer {
@@ -1528,6 +1526,14 @@ fn test_epoll_takeover_queued_with_no_client_is_dropped() ! {
 	$if linux {
 		if !tk_skip() {
 			check_takeover_queued_with_no_client_is_dropped(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_watch_then_no_fd() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_watch_then_no_fd(.epoll)!
 		}
 	}
 }

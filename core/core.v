@@ -241,11 +241,16 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // is handed back to the continuation as its watch_payload parameter. After
 // calling watch_fd, return .suspend. The park is bounded by
 // Limits.park_timeout_ms when that is set (see watch_fd_deadline).
+// Watch one fd per call of the handler or continuation: the request parks on
+// one. On the epoll and kqueue workers a second watch, on another fd, ends the
+// first, as if the request had left it: a request-owned fd is closed, a
+// caller-owned one is drained by an orphaned run. So does one the kernel
+// refuses (a fd that is not open, or that epoll does not take): the request
+// then has no watch, and suspending closes its connection.
 // A fd below 0 (a timer or a pipe that failed to open) is no watch: nothing is
-// armed. Check the fd before the call and answer without suspending when
-// there is none: what becomes of a watch the same call made before it, and of
-// a request that then suspends, differs between backends (the kqueue worker
-// keeps the earlier watch and parks the request on it).
+// armed, and on those two workers nothing ends (the call keeps the watch it
+// made before, if any). Check the fd before the call and answer without
+// suspending when there is none.
 pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.timeout_ms = 0
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)

@@ -21,7 +21,11 @@
 //   - unless it is a continuation's, with other requests parked behind it on
 //     its fd: it keeps its place there, and its reply stays its own;
 //   - but not when it tried to watch and was refused: it has read its reply
-//     and stepped away, so the next request's reply is not its own (kqueue);
+//     and stepped away, so the next request's reply is not its own (#414);
+//   - a second watch from one call ends the first (#415): its request-owned
+//     fd is closed and its continuation never runs (stale_watch_slot_test.v
+//     has the next client on the connection's number). A fd below 0 is no
+//     watch: the first one stays the call's;
 //   - a continuation that appends and parks again has that piece sent at once;
 //   - a clientless watch armed in on_worker_start runs when its fd is ready,
 //     as often as it watches again, and its fd is closed once it is done.
@@ -65,6 +69,10 @@ const wp_stream_req = 'GET /stream HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_queued_req = 'GET /queued HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_refused_req = 'GET /refused HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 
+const wp_two_req = 'GET /two HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_two_none_req = 'GET /two-none HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_two_done_req = 'GET /two-done HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+
 const wp_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'.bytes()
 const wp_waited = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nwaited'.bytes()
 const wp_self = 'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nself'.bytes()
@@ -100,6 +108,8 @@ mut:
 	bg_r    i64 // the fd wp_on_start watches, with no client
 	bg_runs i64 // runs of its continuation
 	bg_last i64 // the byte the last one read
+	first_w i64 // /two*: write end of the pipe the call watched first
+	first   i64 // runs of that watch's continuation
 }
 
 const wp = &WpState{}
@@ -116,6 +126,8 @@ fn wp_reset() {
 	stdatomic.store_i64(&s.bg_r, -1)
 	stdatomic.store_i64(&s.bg_runs, 0)
 	stdatomic.store_i64(&s.bg_last, 0)
+	stdatomic.store_i64(&s.first_w, -1)
+	stdatomic.store_i64(&s.first, 0)
 }
 
 // wp_target_is reports whether the request line's target is exactly `target`.
@@ -153,6 +165,10 @@ fn wp_target_is(req []u8, target string) bool {
 //              violation on purpose)
 //   /stream  — a chunked response: the head and a first chunk at once, then
 //              one chunk per byte the check writes, `e` ending it
+//   /two*    — two watches from one call: a pipe of its own (first_w), then
+//              /two another one (wait_w), /two-none and /two-done a fd that is
+//              none. /two-done answers wp_ok and returns .done, the others
+//              suspend
 //   other    — wp_ok, .done
 fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	mut s := unsafe { wp }
@@ -177,6 +193,25 @@ fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut 
 		},
 			unsafe { nil })
 		stdatomic.add_i64(&s.parked, 1)
+		return .suspend
+	}
+	if req.len > 8 && req[5] == `t` && req[6] == `w` && req[7] == `o` {
+		mut fds := [2]i32{}
+		C.pipe(&fds[0])
+		event_loop.watch_fd(int(fds[0]), .readable, wp_first_done, unsafe { nil })
+		stdatomic.store_i64(&s.first_w, i64(fds[1]))
+		if wp_target_is(req, '/two') {
+			C.pipe(&fds[0])
+			event_loop.watch_fd(int(fds[0]), .readable, wp_wait_done, unsafe { nil })
+			stdatomic.store_i64(&s.wait_w, i64(fds[1]))
+		} else {
+			event_loop.watch_fd(-1, .readable, wp_wait_done, unsafe { nil })
+		}
+		stdatomic.add_i64(&s.parked, 1)
+		if wp_target_is(req, '/two-done') {
+			res << wp_ok
+			return .done
+		}
 		return .suspend
 	}
 	if wp_target_is(req, '/pool') {
@@ -209,6 +244,16 @@ fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut 
 		return .suspend
 	}
 	res << wp_ok
+	return .done
+}
+
+// wp_first_done is the continuation of a /two*'s first watch. It answers
+// wp_self, which no other answer of these checks is.
+fn wp_first_done(mut res []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
+	mut s := unsafe { wp }
+	stdatomic.add_i64(&s.first, 1)
+	C.close(ready_fd)
+	res << wp_self
 	return .done
 }
 
@@ -707,9 +752,6 @@ fn check_queued_head_suspends_without_watch(backend server.IOBackend) ! {
 // there, it would run again on the next reply, which is the second
 // request's. It ends as any request that suspends with no watch (closed),
 // and the second request gets its own reply.
-// On kqueue only: the epoll worker's drain_pipelined parks such a head again
-// (only a tombstone's refused step is told apart there), which is reported
-// and not changed with this check.
 fn check_queued_head_whose_step_was_refused(backend server.IOBackend) ! {
 	mut h := wp_start(backend)!
 	defer {
@@ -769,6 +811,73 @@ fn check_queued_head_whose_step_was_refused(backend server.IOBackend) ! {
 	c := first.conns[0]
 	assert c.eof && c.frames.len == 0, '${backend}: the head, whose step was refused, got ${c.raw.bytestr()}'
 	assert stdatomic.load_i64(&s.lazy) == 1, '${backend}: the head ran again, on the next reply'
+}
+
+// wp_first_gone reports whether the worker closed the read end of the pipe a
+// /two* watched first: writing to it then fails (SIGPIPE is ignored). It also
+// makes the pipe readable otherwise, so a watch left on it runs.
+fn wp_first_gone() bool {
+	b := u8(`x`)
+	return C.vanilla_write(int(stdatomic.load_i64(&wp.first_w)), &b, 1) < 0
+}
+
+fn wp_first_runs() i64 {
+	time.sleep(50 * time.millisecond) // time for a watch left behind to run
+	return stdatomic.load_i64(&wp.first)
+}
+
+// A call that watches a pipe, then another one, parks on the second. The
+// first ends: its fd is closed, and nothing of it is left when the request is
+// answered.
+fn check_second_watch_ends_the_first(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_two_req
+				want: 0
+			}]
+		},
+	])!
+	wp_parked(backend, 1)!
+	gone := wp_first_gone()
+	runs := wp_first_runs()
+	assert gone, '${backend}: the first watch of the call is still there, with its fd open'
+	assert runs == 0, '${backend}: the first watch of the call ran'
+	wp_trigger(`x`)
+	done := h.wait(o.group, vtest.frames(1))!
+	assert done.conns[0].frames.len == 1 && done.conns[0].frames[0] == wp_waited, '${backend}: ${done.conns[0].raw.bytestr()}'
+}
+
+// A fd below 0 is no watch, so the one before it stays the call's: a request
+// that suspends parks on it, and a .done takes it down with the call.
+fn check_no_fd_keeps_the_first_watch(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: wp_two_none_req
+				want: 0
+			}]
+		},
+	])!
+	wp_parked(backend, 1)!
+	assert !wp_first_gone(), '${backend}: a watch on -1 ended the one before it'
+	done := h.wait(o.group, vtest.frames(1))!
+	assert done.conns[0].frames.len == 1 && done.conns[0].frames[0] == wp_self, '${backend}: ${done.conns[0].raw.bytestr()}'
+	assert !done.conns[0].eof
+	// .done: answered once, and the watch goes with the call.
+	stdatomic.store_i64(&wp.first, 0)
+	again := h.send(o.group, wp_two_done_req, vtest.frames(2))!
+	assert again.conns[0].frames.len == 2 && again.conns[0].frames[1] == wp_ok, '${backend}: ${again.conns[0].raw.bytestr()}'
+	assert wp_first_gone(), '${backend}: a watch the call did not park on is still there, with its fd open'
+	assert wp_first_runs() == 0, '${backend}: a watch the call did not park on ran'
 }
 
 // A continuation that appends a piece of the response and parks again has
@@ -927,6 +1036,18 @@ fn test_kqueue_queued_head_whose_step_was_refused() ! {
 	}
 }
 
+fn test_kqueue_second_watch_ends_the_first() ! {
+	$if macos {
+		check_second_watch_ends_the_first(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_no_fd_keeps_the_first_watch() ! {
+	$if macos {
+		check_no_fd_keeps_the_first_watch(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_stream_as_you_go() ! {
 	$if macos {
 		check_stream_as_you_go(unsafe { server.IOBackend(0) })!
@@ -986,6 +1107,24 @@ fn test_epoll_suspend_without_watch() ! {
 fn test_epoll_queued_head_suspends_without_watch() ! {
 	$if linux {
 		check_queued_head_suspends_without_watch(.epoll)!
+	}
+}
+
+fn test_epoll_queued_head_whose_step_was_refused() ! {
+	$if linux {
+		check_queued_head_whose_step_was_refused(.epoll)!
+	}
+}
+
+fn test_epoll_second_watch_ends_the_first() ! {
+	$if linux {
+		check_second_watch_ends_the_first(.epoll)!
+	}
+}
+
+fn test_epoll_no_fd_keeps_the_first_watch() ! {
+	$if linux {
+		check_no_fd_keeps_the_first_watch(.epoll)!
 	}
 }
 

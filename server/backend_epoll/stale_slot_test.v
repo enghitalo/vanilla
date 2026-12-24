@@ -194,7 +194,7 @@ fn test_tombstone_step_to_the_number_of_a_closed_watch_fd_retires_its_slot() {
 		register:  register_watch
 	}
 	w.watch_fd_persistent(p, .readable, new_cont, voidptr(u64(4)))
-	assert w.last_watched == p && !r.dead_refused
+	assert w.last_watched == p && !r.refused
 	assert r.watches[p].active && r.watches[p].queue.len == 1
 	assert r.watches[p].queue[0].dead && r.watches[p].queue[0].client_fd == gone
 	assert r.watches[p].queue[0].udata == voidptr(u64(4))

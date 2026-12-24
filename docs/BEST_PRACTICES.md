@@ -336,8 +336,9 @@ runtime holds the number for the run or it is a connection of this worker;
 otherwise it is taken as a pooled connection that has the number now, which
 may also be another worker's connection. Watching a client fd stored in the
 payload from such a run is misuse. Watch one fd per step:
-a second watch on the same fd replaces the first, but a run that moves on to
-another fd and back leaves a slot on both. With a plain `watch_fd` the
+a second watch on the same fd replaces the first, and one on another fd ends
+the first as if the request had left it (a `watch_fd` fd is closed, a
+persistent one gets an orphaned run for the reply due). With a plain `watch_fd` the
 runtime closes the pooled fd and the continuation never runs: the slot leaks,
 and once every slot has leaked the worker sheds every query with 503
 ([vanilla#190](https://github.com/enghitalo/vanilla/issues/190)). Keep

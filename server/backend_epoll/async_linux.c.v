@@ -118,10 +118,12 @@ mut:
 	// dedup that skips dead slots would append a duplicate). A watch on any other
 	// fd is a step away: see dead_fd.
 	rearming_dead bool
-	// dead_refused: the running tombstone's continuation asked for a watch
-	// that was refused (a failed fd, or one epoll does not take). Reset before
-	// each run; read only when its last watch armed nothing (#257).
-	dead_refused bool
+	// refused: the continuation running from a queue (a tombstone, or a live
+	// head) asked for a watch that was refused (a failed fd, or one epoll does
+	// not take). Reset before each such run; read only when the run's last
+	// watch armed nothing: it then tried to step away from the queue's fd,
+	// which "watched nothing" does not mean (#257, #414).
+	refused bool
 	// dead_held: run_tombstone holds the running tombstone's client's number
 	// (hold_free_number), so a watch on that number names the hold (#257).
 	dead_held bool
@@ -239,6 +241,26 @@ fn (mut r Reactor) detach_watch_fd(epoll_fd int, fd int) {
 fn (mut r Reactor) reactor_clear_if_drained(ext_fd int) {
 	if ext_fd >= 0 && ext_fd < r.watches.len && r.watches[ext_fd].queue.len == 0 {
 		r.watches[ext_fd].active = false
+	}
+}
+
+// heads reports whether client_fd's slot is still the head of ext_fd's queue,
+// after its continuation ran from there. It is not when the run closed ext_fd
+// and gave the number, a new file's by then, to a clientless watch
+// (waits_on): the slot went with the old file.
+@[direct_array_access; inline]
+fn (r &Reactor) heads(ext_fd int, client_fd int) bool {
+	return r.watches[ext_fd].queue.len > 0 && r.watches[ext_fd].queue[0].client_fd == client_fd
+}
+
+// pop_head takes the slot that just ran for client_fd off ext_fd's queue, and
+// deactivates the watch if it was the last one. Nothing to do when the slot is
+// gone already (heads): what the entry holds then is the new file's watch.
+@[direct_array_access; inline]
+fn (mut r Reactor) pop_head(ext_fd int, client_fd int) {
+	if r.heads(ext_fd, client_fd) {
+		r.watches[ext_fd].queue.delete(0)
+		r.reactor_clear_if_drained(ext_fd)
 	}
 }
 
@@ -423,18 +445,21 @@ fn (mut r Reactor) close_stranded(epoll_fd int, fd int, c int) {
 }
 
 // waits_on reports whether fd's active slot belongs to a continuation that
-// runs now, for client_fd (the caller): a pipelined head, a timed-out park,
-// a tombstone (on_park_timeout, drain_pipelined and run_tombstone keep the
-// slot in place while they run it). Its watch is the run's re-arm, which
-// updates the slot in place, and its caller reads the slot again once it
-// returns: never retired there (retire_stale).
+// runs now, for client_fd (the caller): a pipelined head, a timed-out park, a
+// clientless slot in a queue (on_park_timeout, drain_pipelined and
+// run_tombstone keep the slot in place while they run it). Its watch is the
+// run's re-arm, which updates the slot in place, and its caller reads the slot
+// again once it returns: never retired there (retire_stale). A dead client's
+// tombstone re-arms through register_dead_watch, which does not ask. A
+// clientless watch from its run, or from a live head's (watch_fd_background),
+// is not the run's own: once fd names a new file, the slot it runs from is
+// retired with the others that waited on the old one, or the new watch would
+// queue behind it and run on the old file's event (#413).
 @[direct_array_access]
 fn (r &Reactor) waits_on(fd int, client_fd int) bool {
-	if r.rearming_dead && fd == r.dead_fd {
-		return true
-	}
 	if client_fd < 0 {
-		return false
+		return r.rearming_dead && fd == r.dead_fd && r.watches[fd].queue.len > 0
+			&& r.watches[fd].queue[0].client_fd < 0
 	}
 	if r.watches[fd].queue.len == 0 {
 		return r.watches[fd].client_fd == client_fd
@@ -545,8 +570,19 @@ fn register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInterest,
 		// A consumer handed us a failed fd (e.g. timerfd_create returned -1); never
 		// index the flat table at a negative slot. Arm nothing. (An fd at or above
 		// epoll.accept_tag could not be told apart from a tagged one in events.)
-		w.last_watched = -1
+		// It is no watch: one the same call made before stays the call's
+		// (last_watched), to park on or to be torn down with (#415).
+		if w.client_fd >= 0 {
+			r.refused = true
+		}
 		return
+	}
+	if w.last_watched >= 0 && w.last_watched != ext_fd && w.client_fd >= 0 {
+		// A second watch from one call: the request parks on one fd only, so
+		// the earlier watch ends like any its request does not wait on. Left
+		// armed, it would fire later against whichever connection has the
+		// client's number by then (#415). (A clientless call may arm many.)
+		detach_rejected_watch(mut r, w.loop_fd, w.last_watched, w.client_fd)
 	}
 	r.armed = true // sticky: the event loop starts probing the watch table
 	events := if interest == .writable { u32(C.EPOLLOUT) } else { u32(C.EPOLLIN) }
@@ -577,6 +613,9 @@ fn register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInterest,
 			// watch is genuinely absent rather than silently dead.
 			r.reactor_clear(ext_fd)
 			w.last_watched = -1
+			if w.client_fd >= 0 {
+				r.refused = true
+			}
 			return
 		}
 		// A fresh registration: the number was not in this epoll, so any event
@@ -595,10 +634,13 @@ fn register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInterest,
 @[noinline]
 fn register_dead_watch(mut w core.EventLoop, mut r Reactor, ext_fd int, interest core.WatchInterest, cont core.WakeFn, udata voidptr) {
 	if ext_fd < 0 || ext_fd >= epoll.accept_tag {
-		// A failed fd (see register_watch): a step away, refused (#257).
-		w.last_watched = -1
-		r.dead_refused = true
+		// A failed fd (see register_watch): a step away, refused (#257), unless
+		// the run has a watch from before, which it keeps.
+		r.refused = true
 		return
+	}
+	if w.last_watched >= 0 && w.last_watched != ext_fd {
+		r.close_dead_step(w.loop_fd, w.last_watched, w.client_fd) // see register_watch (#415)
 	}
 	events := if interest == .writable { u32(C.EPOLLOUT) } else { u32(C.EPOLLIN) }
 	if ext_fd == r.dead_fd {
@@ -634,7 +676,7 @@ fn register_dead_watch(mut w core.EventLoop, mut r Reactor, ext_fd int, interest
 		// Otherwise a pooled fd of this worker took the number before the run
 		// (a re-dial, a lazy dial), and this is a pooled step like any other.
 		w.last_watched = -1
-		r.dead_refused = true
+		r.refused = true
 		return
 	}
 	// The tombstone's continuation steps to ANOTHER fd (#231). Its client is
@@ -674,7 +716,7 @@ fn register_dead_watch(mut w core.EventLoop, mut r Reactor, ext_fd int, interest
 			if ext_fd == int(r.dead_step_fd) {
 				r.dead_step_fd = -1
 			}
-			r.dead_refused = true
+			r.refused = true
 			w.last_watched = -1
 			return
 		}
@@ -1739,7 +1781,7 @@ fn run_tombstone(mut reactor Reactor, epoll_fd int, ext_fd int, slot ParkSlot, r
 	reactor.rearming_dead = true
 	reactor.dead_fd = ext_fd
 	reactor.dead_step_fd = -1
-	reactor.dead_refused = false
+	reactor.refused = false
 	// The dead client's number, when it is free, is held for the run
 	// (#257): see hold_free_number.
 	hold := if client_fd >= 0 && !(client_fd < st.conns.len
@@ -1759,34 +1801,25 @@ fn run_tombstone(mut reactor Reactor, epoll_fd int, ext_fd int, slot ParkSlot, r
 	}
 	reactor.rearming_dead = false
 	reactor.dead_held = false
-	reactor.dead_fd = -1
 	// A dead client cannot be taken over — drain the thread-local slot.
 	if _ := core.take_queued_takeover() {
 	}
 	stepped := dead_loop.last_watched
-	if stepped >= 0 && stepped != ext_fd && stepped != client_fd
-		&& !(stepped < reactor.watches.len && reactor.watches[stepped].active)
-		&& !(stepped < st.conns.len && unsafe { st.conns[stepped] != nil }) {
-		// It armed a request-owned fd, which register_watch left unarmed
-		// and unrecorded (#231): its client is gone, so tear it down, as
-		// close_client would have. A persistent step is a tombstone now
-		// (active); the dead client's own number, or a connection's,
-		// is never closed here (a watch on the former is refused, and
-		// the run held it, so no fd the run created has it: #257).
-		reactor.close_watch_fd(epoll_fd, stepped)
+	if stepped >= 0 {
+		reactor.close_dead_step(epoll_fd, stepped, client_fd)
 	}
+	reactor.dead_fd = -1
 	// A step that was refused (its last watch armed nothing) moved away
 	// from ext_fd too: it read its reply there (#257).
 	stepped_away := dead_step == .suspend && ((stepped >= 0 && stepped != ext_fd)
-		|| (stepped < 0 && reactor.dead_refused))
+		|| (stepped < 0 && reactor.refused))
 	if dead_step == .suspend && !stepped_away {
 		return false // result not ready yet — the tombstone stays at the head
 	}
 	// Done with ext_fd: finished, or stepped to another fd (or tried to).
 	// Pop it: left at the head with its old continuation, it would run
 	// against the next client's reply on ext_fd (#231).
-	reactor.watches[ext_fd].queue.delete(0)
-	reactor.reactor_clear_if_drained(ext_fd)
+	reactor.pop_head(ext_fd, client_fd)
 	if stepped_away && !reactor.watches[ext_fd].active {
 		// Nothing else waits on ext_fd: detach it, never close it (the
 		// app owns it, and may have closed it: a re-dial closes a lost
@@ -1794,6 +1827,25 @@ fn run_tombstone(mut reactor Reactor, epoll_fd int, ext_fd int, slot ParkSlot, r
 		reactor.detach_watch_fd(epoll_fd, ext_fd)
 	}
 	return true
+}
+
+// close_dead_step closes stepped, a fd that the running tombstone's
+// continuation watched and will not wait on, when it is a request-owned one,
+// which register_dead_watch left unarmed and unrecorded (#231): its client is
+// gone, so it is torn down, as close_client would have. Anything else stays:
+// the tombstone's own fd (dead_fd), a persistent step (a tombstone now, so
+// active), and the dead client's own number, or a connection's (a watch on
+// the former is refused, and the run held it, so no fd the run created has
+// it: #257).
+@[direct_array_access; noinline]
+fn (mut r Reactor) close_dead_step(epoll_fd int, stepped int, client_fd int) {
+	if stepped == r.dead_fd || stepped == client_fd
+		|| (stepped < r.watches.len && r.watches[stepped].active)
+		|| (r.st != unsafe { nil } && stepped < r.st.conns.len
+			&& unsafe { r.st.conns[stepped] != nil }) {
+		return
+	}
+	r.close_watch_fd(epoll_fd, stepped)
 }
 
 // drain_pipelined fans one readiness edge on a multiplexed pg connection out to
@@ -1822,6 +1874,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 		mut cs := st.conns[client_fd]
 		unpark_conn(mut st, mut cs)
 		mut event_loop := conn_loop(mut reactor, epoll_fd, client_fd, cs.conn_id)
+		reactor.refused = false
 		core.set_queue_file_allowed(false) // no file from a continuation (on_watch_ready)
 		pipelined_step := call_wake(slot.cont, mut cs.write_buf, ext_fd, ready_err, slot.udata,
 			state, mut event_loop)
@@ -1844,8 +1897,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 				// the former trailing "queue empty ⇒ active=false" epilogue ran AFTER
 				// that re-park had updated the stale head fields in place, deactivating
 				// its watch and stranding the request forever (vanilla#100 hazard 1).
-				reactor.watches[ext_fd].queue.delete(0)
-				reactor.reactor_clear_if_drained(ext_fd)
+				reactor.pop_head(ext_fd, client_fd)
 				if qt.cont != unsafe { nil } && cs.takeover == unsafe { nil } {
 					cs.takeover = qt.cont
 					cs.takeover_state = qt.state
@@ -1876,17 +1928,25 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 			}
 			.suspend {
 				stepped := event_loop.last_watched
-				if stepped >= 0 && stepped != ext_fd {
+				if stepped != ext_fd && (stepped >= 0 || reactor.refused
+					|| !reactor.heads(ext_fd, client_fd)) {
 					// The head stepped to another fd (a backoff timer after a
-					// serialization failure, a second upstream): it no longer waits
-					// on ext_fd. Pop it, or its old continuation would run against
-					// the next client's reply here (#231), and park the client on
-					// the fd it now waits on. The edge may carry the next replies
-					// too: go on with the new head.
-					reactor.watches[ext_fd].queue.delete(0)
-					reactor.reactor_clear_if_drained(ext_fd)
+					// serialization failure, a second upstream), or tried to and
+					// was refused: it no longer waits on ext_fd. Pop it, or its old
+					// continuation would run against the next client's reply here
+					// (#231, #414), and park the client on the fd it now waits on.
+					// The edge may carry the next replies too: go on with the new
+					// head.
+					reactor.pop_head(ext_fd, client_fd)
 					if !reactor.watches[ext_fd].active {
 						reactor.detach_watch_fd(epoll_fd, ext_fd) // as on_watch_ready
+					}
+					if stepped < 0 {
+						// Nothing would resume it: send what it appended and close,
+						// as for any request that suspends without a watch.
+						flush_then_close(epoll_fd, client_fd, limits, active_conns, mut st, mut
+							cs)
+						continue
 					}
 					if cs.write_buf.len > cs.write_off {
 						if !flush_batch(epoll_fd, client_fd, limits, active_conns, mut st, mut cs) {
@@ -1905,7 +1965,8 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 					continue
 				}
 				// Front query not ready yet. The continuation re-armed ext_fd in place
-				// (reactor_watch found it already queued — no duplicate). Send anything it
+				// (reactor_watch found it already queued — no duplicate), or watched
+				// nothing at all, which keeps its place too. Send anything it
 				// streamed, keep it at the head, and stop: nothing behind it is ready.
 				if cs.write_buf.len > cs.write_off {
 					if !flush_batch(epoll_fd, client_fd, limits, active_conns, mut st, mut cs) {
@@ -1923,8 +1984,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 				break
 			}
 			.close {
-				reactor.watches[ext_fd].queue.delete(0)
-				reactor.reactor_clear_if_drained(ext_fd)
+				reactor.pop_head(ext_fd, client_fd)
 				flush_then_close(epoll_fd, client_fd, limits, active_conns, mut st, mut cs)
 			}
 		}
