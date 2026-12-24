@@ -12,6 +12,7 @@ module testkit
 // Same charter as fd.c.v: no vanilla imports, raw libc through the shim.
 import os
 import sync.stdatomic
+import time
 
 #include "@VMODROOT/testkit/testkit_shim.h"
 #include "@VMODROOT/core/libc_shim.h"
@@ -212,16 +213,29 @@ pub fn all_cpus() {
 	}
 }
 
-// swap_free_numbers is for a check, under one_cpu, that needs the connection
-// the server accepts next to get the number freed last. Call it right before
-// the client connects: Windows gives the number freed last first, which would
-// be to the client's own socket, and this puts the last two in the other order.
-// Elsewhere it does nothing.
-pub fn swap_free_numbers() {
+// next_accept_gets is for a check, under one_cpu, that needs the connection the
+// server accepts next to get number n, which one that it is closing had. Call it
+// right before the client connects. Windows gives the number freed last first,
+// so this takes free numbers until it has n (the server may not have closed it
+// yet) and one more, and frees them in that order: the client's own socket gets
+// the last one, and the server's gets n. Elsewhere it does nothing: the lowest
+// free number goes first there.
+pub fn next_accept_gets(n int) {
 	$if windows {
-		a := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
-		b := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
-		C.close(a)
-		C.close(b)
+		for _ in 0 .. 100 {
+			mut held := []int{cap: 65}
+			for held.len < 64 && n !in held {
+				held << C.socket(C.AF_INET, C.SOCK_STREAM, 0)
+			}
+			got := n in held
+			held << C.socket(C.AF_INET, C.SOCK_STREAM, 0)
+			for fd in held {
+				C.close(fd)
+			}
+			if got {
+				return
+			}
+			time.sleep(time.millisecond)
+		}
 	}
 }

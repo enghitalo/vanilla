@@ -2009,9 +2009,7 @@ fn check_pooled_fd_eof_no_spin(backend server.IOBackend, uds string) ! {
 		},
 	])!
 	assert !pool.conns[0].unmet, '${backend} ${uds}: /pool not answered: ${pool.conns[0].raw.bytestr()}'
-	cpu0 := C.clock()
-	witness := h.fire([et_silent])!
-	cpu_us := C.clock() - cpu0
+	witness, cpu_us := et_fire_cpu(mut h, [et_silent])!
 	assert witness.conns[0].eof, '${backend} ${uds}: the silent witness must be reaped'
 	assert cpu_us < 100_000, '${backend} ${uds}: the worker busy-looped on a pooled fd whose upstream closed: ${cpu_us} us of CPU in a window of at least 500 ms'
 	again := h.send(pool.group, et_req, vtest.frames(2))!
@@ -2093,6 +2091,19 @@ fn et_one(req []u8) vtest.Script {
 			},
 		]
 	}
+}
+
+// et_fire_cpu is h.fire, with the CPU time (us) the process used meanwhile. The
+// collector is off for that long: one collection can take over 100 ms of it on
+// Windows, which is not a worker that spins.
+fn et_fire_cpu(mut h vtest.Harness, scripts []vtest.Script) !(vtest.Outcome, i64) {
+	gc_disable()
+	defer {
+		gc_enable()
+	}
+	cpu0 := C.clock()
+	o := h.fire(scripts)!
+	return o, C.clock() - cpu0
 }
 
 // check_408_to_vanished_peer_no_sigpipe (#155): the sweep's 408 goes to a
@@ -2179,9 +2190,7 @@ fn check_stepped_away_watch(limits server.Limits) ! {
 		h.stop()
 	}
 	label := et_births(limits)
-	cpu0 := C.clock()
-	w := h.fire([et_one(et_stepw_req)])!
-	cpu_us := C.clock() - cpu0
+	w, cpu_us := et_fire_cpu(mut h, [et_one(et_stepw_req)])!
 	assert !w.conns[0].unmet && w.conns[0].frames.len == 1, '${label}: /stepw not answered: ${w.conns[0].raw.bytestr()}'
 	assert cpu_us < 100_000, '${label}: the worker busy-looped on an end a continuation stepped away from: ${cpu_us} us of CPU in 500 ms'
 	r := h.fire([et_one(et_stepr_req)])!
@@ -2784,9 +2793,7 @@ fn check_pooled_fd_eof_births_off(uds string) ! {
 		},
 	])!
 	assert !pool.conns[0].unmet, '${uds}: /pool not answered: ${pool.conns[0].raw.bytestr()}'
-	cpu0 := C.clock()
-	window := h.fire([et_one(et_delay_req)])!
-	cpu_us := C.clock() - cpu0
+	window, cpu_us := et_fire_cpu(mut h, [et_one(et_delay_req)])!
 	assert window.conns[0].frames.len == 1, '${uds}: /delay not answered'
 	assert cpu_us < 100_000, '${uds}: the worker busy-looped on a pooled fd whose upstream closed: ${cpu_us} us of CPU in 900 ms'
 	again := h.send(pool.group, et_req, vtest.frames(2))!

@@ -571,10 +571,17 @@ fn check_background_continuation_closing_its_fd(backend server.IOBackend) {
 		h.stop()
 	}
 	assert wait_for(&rp.shared_fd, 0), 'the background watch was not armed'
+	c0 := tcp_socket()
 	socks := tcp_sockets(victims) // before the continuation frees its number
 	defer {
+		C.close(c0)
 		close_all(socks)
 	}
+	// A client first, as in the other cases: on Windows a thread's first
+	// accept() opens handles of its own, and one would take the freed number.
+	tcp_connect(c0, h.port())
+	send_str(c0, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert read_until(c0, ok_resp.len) == ok_resp
 	testkit.signal_fd_fire(int(stdatomic.load_i64(&rp.shared_fd))) // the background watch fires
 	assert wait_go(), 'the background continuation never ran'
 	clients := connect_until_reused(h.port(), socks)

@@ -727,8 +727,8 @@ fn check_push_fd_reuse_is_safe(backend server.IOBackend) ! {
 	// Subscribed connections (repro F's shape): one of them gets A's number.
 	mut subs := []CpClient{}
 	mut reused := -1
-	testkit.swap_free_numbers()
 	for _ in 0 .. 4 {
+		testkit.next_accept_gets(handle.fd)
 		mut s, sidx, _ := cp_sub(h.port(), '/sub')!
 		subs << s
 		if cp_reg_get(sidx).fd == handle.fd {
@@ -1326,7 +1326,7 @@ fn check_push_timer_dies_with_its_connection(backend server.IOBackend) ! {
 		assert a.until('armed\n', 2000)
 		a.close()
 		assert cp_until(&c.closed, 2 * round + 1, 3000) == 2 * round + 1
-		testkit.swap_free_numbers()
+		testkit.next_accept_gets(a_fd)
 		mut b, b_idx, _ := cp_sub(h.port(), '/sub')!
 		reused = reused || cp_reg_get(b_idx).fd == a_fd
 		sw := time.new_stopwatch()

@@ -52,7 +52,8 @@ jobs:
   # other backends, and why). Connection takeover, server push and
   # core.queue_file are inert under tcc (#173), which a plain `v test` uses
   # here, so this job builds with gcc. One command per suite, so a failure or a
-  # hang names it; the time limit is the backstop.
+  # hang names it, and the suites after it still run, in the later steps too; the
+  # time limit is the backstop.
   iocp-suites:
     runs-on: windows-latest
     name: tests/ on IOCP (gcc)
@@ -73,46 +74,59 @@ jobs:
         run: |
           v -cc gcc test tests/backend_behaviors_test.v
       - name: Parked requests, deadlines, tombstones, closed watch fds
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          v -cc gcc test tests/watch_park_test.v
-          v -cc gcc test tests/park_deadline_test.v
-          v -cc gcc test tests/orphaned_run_test.v
-          v -cc gcc test tests/late_detach_test.v
-          v -cc gcc test tests/stale_watch_slot_test.v
+          failed=0
+          for t in tests/watch_park_test.v tests/park_deadline_test.v \
+            tests/orphaned_run_test.v tests/late_detach_test.v \
+            tests/stale_watch_slot_test.v; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
       - name: Takeover, connection ids, server push
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          v -cc gcc test tests/takeover_test.v
-          v -cc gcc test server/takeover_windows_test.v
-          v -cc gcc test tests/conn_id_test.v
-          v -cc gcc test tests/conn_push_test.v
+          failed=0
+          for t in tests/takeover_test.v server/takeover_windows_test.v \
+            tests/conn_id_test.v tests/conn_push_test.v; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
       - name: File hand-off
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          v -cc gcc test tests/queue_file_test.v
-          v -cc gcc test tests/queue_file_resume_test.v
-          v -cc gcc test tests/expect_100_file_test.v
-          v -cc gcc test core static_assets
+          failed=0
+          for t in tests/queue_file_test.v tests/queue_file_resume_test.v \
+            tests/expect_100_file_test.v core static_assets; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
       - name: Closes, shutdown, timeouts, framing, unix sockets
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          v -cc gcc test tests/close_flush_test.v
-          v -cc gcc test tests/shutdown_drain_test.v
-          v -cc gcc test tests/listener_gone_test.v
-          v -cc gcc test tests/listener_errors_test.v
-          v -cc gcc test tests/epoll_timeouts_test.v
-          v -cc gcc test tests/chunked_trailer_test.v
-          v -cc gcc test tests/framing_ambiguity_test.v
-          v -cc gcc test tests/uds_test.v
+          failed=0
+          for t in tests/close_flush_test.v tests/shutdown_drain_test.v \
+            tests/listener_gone_test.v tests/listener_errors_test.v \
+            tests/epoll_timeouts_test.v tests/chunked_trailer_test.v \
+            tests/framing_ambiguity_test.v tests/uds_test.v; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
       - name: Examples on takeover and push, end to end
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          v -cc gcc test examples/async_sse
-          v -cc gcc test examples/sse/src
-          v -cc gcc test examples/websocket_echo/src
-          v -cc gcc test examples/websocket_chat/src
-          v -cc gcc test examples/http2_cleartext/src
+          failed=0
+          for t in examples/async_sse examples/sse/src \
+            examples/websocket_echo/src examples/websocket_chat/src \
+            examples/http2_cleartext/src; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
 
   examples-building-and-testing:
     runs-on: windows-latest

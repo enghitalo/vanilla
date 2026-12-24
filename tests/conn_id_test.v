@@ -327,6 +327,22 @@ fn ci_dial(port int) !CiClient {
 	}
 }
 
+// ci_dial_numbered opens a connection that has fd number n on the server, which
+// one that the server is closing had, and gets a GET /id answered on it.
+fn ci_dial_numbered(port int, n u64) !CiClient {
+	for _ in 0 .. 8 {
+		testkit.next_accept_gets(int(n))
+		mut c := ci_dial(port)!
+		c.send(ci_get('/id'))!
+		c.reports(1, 3000)
+		if ci_fields(c.acc.bytestr(), ' fd=') == [n] {
+			return c
+		}
+		c.close()
+	}
+	return error('no connection got fd number ${n}, which the closed one had: nothing was checked')
+}
+
 // send writes all of s, waiting out a connect still in flight and a full
 // socket buffer (POST /big's body), for at most 10 s.
 fn (mut c CiClient) send(s string) ! {
@@ -660,17 +676,12 @@ fn check_conn_id_in_tombstone_run(backend server.IOBackend, after_queue bool) ! 
 		time.sleep(time.millisecond)
 	}
 	assert stdatomic.load_i64(&srv.active_conns.n) == open
-	testkit.swap_free_numbers()
-	mut d := ci_dial(h.port())!
+	mut d := ci_dial_numbered(h.port(), c_fd[0])!
 	defer {
 		d.close()
 	}
-	d.send(ci_get('/id'))!
 	dr := d.reports(1, 3000)
-	d_fd := ci_fields(d.acc.bytestr(), ' fd=')
-	assert dr.len == 1 && d_fd.len == 1, d.acc.bytestr()
-	assert d_fd[0] == c_fd[0], '${backend}: d did not get the number c freed: nothing was checked'
-	assert dr[0] != cr[0]
+	assert dr.len == 1 && dr[0] != cr[0], d.acc.bytestr()
 	one := u8(`c`)
 	assert C.vanilla_write(int(fds[1]), &one, 1) == 1
 	assert ci_until(&s.dead_runs, 1, 3000) == 1, '${backend}: the tombstone did not run'

@@ -284,7 +284,6 @@ fn test_departed_subscriber_reaches_nobody() ! {
 	// B, C (and more if need be) connect and send nothing, until one of them
 	// is the server's socket with A's number: the kernel gives the lowest free
 	// numbers, so that is B, unless something else closed an fd meanwhile.
-	testkit.swap_free_numbers()
 	mut idle := []Client{}
 	defer {
 		for c in idle {
@@ -293,6 +292,9 @@ fn test_departed_subscriber_reaches_nobody() ! {
 	}
 	mut reused := false
 	for idle.len < 2 || (!reused && idle.len < 6) {
+		if !reused {
+			testkit.next_accept_gets(a_handle.fd)
+		}
 		idle << dial(h.port(), '')!
 		reused = reused || takes_number(a_handle.fd, idle.last(), 200)
 	}
