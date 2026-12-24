@@ -27,9 +27,10 @@ userspace buffer. The handler calls `respond_into(req, mut out)` (not
 `respond()`): it appends the headers to `out` and hands the body off to the
 worker to stream. This is a fast path of the epoll (Linux) and kqueue (macOS)
 workers, kernel-TLS connections included (the kernel encrypts what `sendfile`
-writes); on userspace TLS, other backends, or other OSes it transparently
+writes); on userspace TLS or other backends it transparently
 falls back to copying the body, so the
-response is always correct. Smaller files stay preloaded in RAM and are sent from a single
+response is always correct. The IOCP worker (Windows) streams the file from disk
+too, through a small buffer. Smaller files stay preloaded in RAM and are sent from a single
 precomputed buffer. Range, conditional GET, and `Accept-Encoding` negotiation
 all work over the `sendfile` path.
 
@@ -61,7 +62,9 @@ assets := static_assets.new(static_assets.Config{
   continuously.
 - Replace files atomically (write a temporary file in the same directory, then
   rename it). Files added or deleted after `new()` are not followed; a deleted
-  file keeps serving its last version. Not supported on Windows.
+  file keeps serving its last version. On Windows a file served from disk stays
+  open, and an ordinary rename does not replace an open file: delete the old
+  one first, or use a rename with POSIX semantics (`FileRenameInfoEx`).
 - `memory_fallback` keeps the bytes of files at or above `sendfile_min_bytes`
   in RAM as well, so the io_uring backend (borrowed send) and userspace-TLS
   connections send them from memory instead of reading the file per request.

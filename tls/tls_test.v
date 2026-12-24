@@ -110,7 +110,9 @@ fn test_self_signed_persist_dir_keeps_identity() {
 		first := new_self_signed(persist_dir: dir) or { panic('first: ${err}') }
 		assert os.exists(os.join_path(dir, 'cert.pem'))
 		assert os.exists(os.join_path(dir, 'key.pem'))
-		assert os.inode(os.join_path(dir, 'key.pem')).bitmask() & 0o077 == 0, 'key.pem must not be group/world readable'
+		$if !windows { // no such modes there: the folder's permissions hold
+			assert os.inode(os.join_path(dir, 'key.pem')).bitmask() & 0o077 == 0, 'key.pem must not be group/world readable'
+		}
 		second := new_self_signed(persist_dir: dir) or { panic('second: ${err}') }
 		assert second.cert_pem() == first.cert_pem()
 		// Without persistence every call is a different identity.

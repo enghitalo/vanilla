@@ -5,8 +5,8 @@ module main
 // https — an HTTPS server. The handler is the same as for plain HTTP: TLS
 // lives in the server's worker (the handshake, record I/O, and on Linux
 // kTLS), so ServerConfig.tls_config is the only difference. Needs Mbed TLS 4
-// and the `-d vanilla_tls` build flag; Linux epoll and macOS kqueue
-// (new_server refuses TLS on every other backend).
+// and the `-d vanilla_tls` build flag; Linux epoll, macOS kqueue and Windows
+// IOCP (new_server refuses TLS on every other backend).
 import os
 import core
 import server

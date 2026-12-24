@@ -22,7 +22,7 @@ const dummy_password_phc = '$argon2id$v=19$m=65536,t=3,p=4$+HT4+8cnppa9vdY2WNeDe
 // authenticate re-derives the key with the salt and parameters stored in the
 // user's PHC string and compares in constant time (argon2 uses hmac.equal) —
 // the verify of examples/auth. ~200 ms BY DESIGN: behind a vanilla server, run
-// it off the event loop as examples/auth does (offload_nix.c.v).
+// it off the event loop as examples/auth does (offload.v).
 // A failed login is routine (a mistyped password), so it is `none`, not an
 // error() that boxes a message on every wrong password.
 pub fn (a SimpleAuthService) authenticate(credentials domain.AuthCredentials) ?domain.User {

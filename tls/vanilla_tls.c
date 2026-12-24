@@ -25,19 +25,34 @@
 #include <string.h>
 #include <stdio.h>  /* one-time kTLS engage/fallback log to stderr */
 #include <errno.h>
+#if !defined(_WIN32)
 #include <pthread.h> /* the crypto lock (see VTLS_LOCK) */
+#endif
 
 /* kTLS: hand record crypto to the kernel after the userspace handshake.
- * Linux only (VTLS_KTLS): elsewhere (macOS) every session stays on userspace
- * Mbed TLS, and vtls_enable_ktls only ends the handshake's exact reads. */
+ * Linux only (VTLS_KTLS): elsewhere (macOS, Windows) every session stays on
+ * userspace Mbed TLS, and vtls_enable_ktls only ends the handshake's exact reads. */
 #if defined(__linux__)
 #define VTLS_KTLS 1
 #include <linux/tls.h>
 #include <netinet/tcp.h> /* TCP_ULP, SOL_TCP */
 #endif
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h> /* inet_pton, getaddrinfo */
+#include <windows.h>  /* SRWLOCK (see VTLS_LOCK) */
+/* Winsock leaves errno alone: a socket call's error is WSAGetLastError()'s. */
+#define VTLS_EINTR() (0)
+#define VTLS_EAGAIN() (WSAGetLastError() == WSAEWOULDBLOCK)
+#define VTLS_ERESET() (WSAGetLastError() == WSAECONNRESET || WSAGetLastError() == WSAECONNABORTED)
+#else
 #include <sys/socket.h>  /* setsockopt, SOL_TLS (via bits/socket.h) */
 #include <arpa/inet.h>   /* inet_pton for IP: SAN entries */
 #include <netdb.h>       /* getaddrinfo: is a client's host an IP address (ip_host) */
+#define VTLS_EINTR() (errno == EINTR)
+#define VTLS_EAGAIN() (errno == EAGAIN || errno == EWOULDBLOCK)
+#define VTLS_ERESET() (errno == EPIPE || errno == ECONNRESET)
+#endif
 #if defined(VTLS_KTLS)
 #ifndef SOL_TLS
 #define SOL_TLS 282
@@ -48,7 +63,7 @@
 #endif
 /* macOS SDKs before 14 have no MSG_NOSIGNAL (see vtls_bio_send). There the
  * sockets a session is bound to raise no SIGPIPE themselves: SO_NOSIGPIPE, set
- * by socket.accept_client and transport.dial_addr. */
+ * by socket.accept_client and transport.dial_addr. Windows has no signals. */
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
 #endif
@@ -198,6 +213,11 @@ static void on_export_keys(void *p_expkey, mbedtls_ssl_key_export_type type,
 #define VTLS_SERIALIZED 0
 #define VTLS_LOCK() ((void)0)
 #define VTLS_UNLOCK() ((void)0)
+#elif defined(_WIN32)
+#define VTLS_SERIALIZED 1
+static SRWLOCK vtls_lock = SRWLOCK_INIT; // spins briefly before sleeping too
+#define VTLS_LOCK() AcquireSRWLockExclusive(&vtls_lock)
+#define VTLS_UNLOCK() ReleaseSRWLockExclusive(&vtls_lock)
 #else
 #define VTLS_SERIALIZED 1
 #if defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP)
@@ -517,10 +537,10 @@ int vtls_set_session_tickets(vtls_ctx *c, int n) {
 static int vtls_recv(vtls_session *s, unsigned char *dst, size_t want) {
     ssize_t r;
     do {
-        r = recv(s->net.fd, dst, want, 0);
-    } while (r < 0 && errno == EINTR);
+        r = recv(s->net.fd, (void *)dst, want, 0);
+    } while (r < 0 && VTLS_EINTR());
     if (r < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        if (VTLS_EAGAIN()) {
             s->readable = 0;
             s->bio_want = 1;
             return MBEDTLS_ERR_SSL_WANT_READ;
@@ -584,8 +604,8 @@ static int vtls_bio_send(void *ctx, const unsigned char *buf, size_t len) {
     int fd = s->net.fd;
     ssize_t r;
     do {
-        r = send(fd, buf, len, MSG_NOSIGNAL);
-    } while (r < 0 && errno == EINTR);
+        r = send(fd, (const void *)buf, len, MSG_NOSIGNAL);
+    } while (r < 0 && VTLS_EINTR());
     if (r >= 0) {
         // Mbed TLS asks for all its pending output at once: when all of it
         // went, a record vtls_write left pending is out, whichever call
@@ -593,8 +613,8 @@ static int vtls_bio_send(void *ctx, const unsigned char *buf, size_t len) {
         if (s->wpend == 1 && (size_t)r == len) s->wpend = 2;
         return (int)r;
     }
-    if (errno == EAGAIN || errno == EWOULDBLOCK) return MBEDTLS_ERR_SSL_WANT_WRITE;
-    if (errno == EPIPE || errno == ECONNRESET) return MBEDTLS_ERR_NET_CONN_RESET;
+    if (VTLS_EAGAIN()) return MBEDTLS_ERR_SSL_WANT_WRITE;
+    if (VTLS_ERESET()) return MBEDTLS_ERR_NET_CONN_RESET;
     return MBEDTLS_ERR_NET_SEND_FAILED;
 }
 

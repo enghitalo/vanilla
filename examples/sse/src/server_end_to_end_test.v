@@ -1,19 +1,20 @@
-// vtest build: !windows
 module main
 
-// The SSE example end to end on the epoll worker (Linux) and the kqueue
-// worker (macOS): subscribers on real streams
-// across workers, the fan-out, a request pipelined behind GET /events, the
+// The SSE example end to end on the epoll worker (Linux), the kqueue worker
+// (macOS) and the IOCP worker (Windows): subscribers on real streams across
+// workers, the fan-out, a request pipelined behind GET /events, the
 // heartbeat, a departed subscriber whose fd numbers new connections take
 // (#232: a post to its handle reaches nobody), and shutdown. Takeover is inert
 // under tcc (#173): there GET /events answers 501, and that is what the first
 // test checks. Run with gcc or clang to exercise the rest.
 import core
 import socket
+import testkit
 import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -266,6 +267,10 @@ fn test_departed_subscriber_reaches_nobody() ! {
 	$if tinyc {
 		return
 	}
+	testkit.one_cpu()
+	defer {
+		testkit.all_cpus()
+	}
 	mut h, mut hub := sse_server(1, 15_000)!
 	defer {
 		h.stop()
@@ -279,6 +284,7 @@ fn test_departed_subscriber_reaches_nobody() ! {
 	// B, C (and more if need be) connect and send nothing, until one of them
 	// is the server's socket with A's number: the kernel gives the lowest free
 	// numbers, so that is B, unless something else closed an fd meanwhile.
+	testkit.swap_free_numbers()
 	mut idle := []Client{}
 	defer {
 		for c in idle {

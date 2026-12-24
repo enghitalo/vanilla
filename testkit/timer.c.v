@@ -1,10 +1,11 @@
 module testkit
 
 // A timer that is a file descriptor, for the end-to-end tests that park a
-// request on one (event_loop.watch_fd): Linux has timerfd, macOS has nothing
-// of the kind. timer_fd gives both the same shape, so a check written against
-// the epoll worker runs unchanged against the kqueue one. Same charter as
-// fd_nix.c.v: raw libc, no vanilla imports.
+// request on one (event_loop.watch_fd): Linux has timerfd, macOS and
+// Windows have nothing of the kind. timer_fd gives all three the same shape,
+// so a check written against the epoll worker runs unchanged against the
+// kqueue and IOCP ones. Same charter as
+// fd.c.v: raw libc, no vanilla imports.
 
 import time
 

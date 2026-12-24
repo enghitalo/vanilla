@@ -30,8 +30,12 @@
  * CLOCK_MONOTONIC_COARSE, served from the vDSO in a few nanoseconds, so a
  * request that is not due for a stat pays one clock read and one compare.
  *
- * Windows has no follow-the-disk support: every function is a stub that fails,
- * and static_assets.new() refuses follow_disk there.
+ * On Windows the signature is read from a handle: the volume's serial number,
+ * the file's index, size and time of the last write, and the time of the last
+ * change of any kind (0 under tcc, whose headers lack that call). A file is
+ * opened with every share mode, so others can still write to it, rename it and
+ * delete it while it is served from disk. MoveFileEx is the exception: it never
+ * replaces a file that is open. See static_assets.v for what replaces one.
  */
 
 #include <stdint.h>
@@ -46,29 +50,93 @@ typedef struct vanilla_sa_sig {
 
 #if defined(_WIN32)
 
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+
+// The most UTF-16 units in a path, with its end: a longer one is not opened.
+#define VANILLA_SA_PATH_MAX 4096
+
+static inline HANDLE vanilla_sa_handle(const char* path, DWORD access, DWORD flags) {
+	WCHAR wide[VANILLA_SA_PATH_MAX];
+	if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, VANILLA_SA_PATH_MAX) == 0) {
+		return INVALID_HANDLE_VALUE;
+	}
+	return CreateFileW(wide, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+		OPEN_EXISTING, flags, NULL);
+}
+
+// A FILETIME (100 ns units since 1601) as nanoseconds since 1970.
+static inline int64_t vanilla_sa_ns(uint64_t filetime) {
+	return (int64_t)((filetime - 116444736000000000ULL) * 100u);
+}
+
+static inline int vanilla_sa_fill(HANDLE file, vanilla_sa_sig* out) {
+	BY_HANDLE_FILE_INFORMATION info;
+	if (GetFileType(file) != FILE_TYPE_DISK || !GetFileInformationByHandle(file, &info)
+		|| (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 || info.nNumberOfLinks == 0) {
+		return -1;
+	}
+	out->dev = info.dwVolumeSerialNumber;
+	out->ino = (uint64_t)info.nFileIndexHigh << 32 | info.nFileIndexLow;
+	out->size = (int64_t)((uint64_t)info.nFileSizeHigh << 32 | info.nFileSizeLow);
+	out->mtime_ns = vanilla_sa_ns((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32
+		| info.ftLastWriteTime.dwLowDateTime);
+#if defined(__TINYC__)
+	out->ctime_ns = 0;
+#else
+	{
+		FILE_BASIC_INFO times;
+		if (!GetFileInformationByHandleEx(file, FileBasicInfo, &times, sizeof(times))) {
+			return -1;
+		}
+		out->ctime_ns = vanilla_sa_ns((uint64_t)times.ChangeTime.QuadPart);
+	}
+#endif
+	return 0;
+}
+
+// Opens a file for reading, as an fd of the C runtime; it is not inherited by
+// child processes. FILE_FLAG_OVERLAPPED lets several workers read it at once
+// (core/regular_file_windows.h).
 static inline int vanilla_sa_open(const char* path) {
-	(void)path;
-	return -1;
+	HANDLE file = vanilla_sa_handle(path, GENERIC_READ, FILE_FLAG_OVERLAPPED);
+	int fd;
+	if (file == INVALID_HANDLE_VALUE) {
+		return -1;
+	}
+	fd = _open_osfhandle((intptr_t)file, _O_RDONLY | _O_BINARY | _O_NOINHERIT);
+	if (fd < 0) {
+		CloseHandle(file);
+	}
+	return fd;
 }
 
 static inline void vanilla_sa_close(int fd) {
-	(void)fd;
+	_close(fd);
 }
 
+// 0 and `*out` filled, or -1, as below.
 static inline int vanilla_sa_stat(const char* path, vanilla_sa_sig* out) {
-	(void)path;
-	(void)out;
-	return -1;
+	HANDLE file = vanilla_sa_handle(path, FILE_READ_ATTRIBUTES, 0);
+	int rc;
+	if (file == INVALID_HANDLE_VALUE) {
+		return -1;
+	}
+	rc = vanilla_sa_fill(file, out);
+	CloseHandle(file);
+	return rc;
 }
 
 static inline int vanilla_sa_fstat(int fd, vanilla_sa_sig* out) {
-	(void)fd;
-	(void)out;
-	return -1;
+	return vanilla_sa_fill((HANDLE)_get_osfhandle(fd), out);
 }
 
 static inline uint64_t vanilla_sa_now_ms(void) {
-	return 0;
+	LARGE_INTEGER now, per_second;
+	QueryPerformanceCounter(&now);
+	QueryPerformanceFrequency(&per_second);
+	return (uint64_t)now.QuadPart / ((uint64_t)per_second.QuadPart / 1000u);
 }
 
 #else

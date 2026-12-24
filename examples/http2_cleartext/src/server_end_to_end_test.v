@@ -1,12 +1,12 @@
 module main
 
 // End-to-end proof of http2-over-the-seam through a real worker (epoll on
-// Linux, kqueue on macOS: the platform's default backend), on vtest: the
-// client preface flips the connection, SETTINGS are exchanged, and requests
-// round-trip through the SAME handler that serves the h1 connection in the
-// same run. Raw bytes in scripts, until-predicates over raw bytes out (http2
-// responses are frame-framed, so `want` counting never applies). Not on
-// Windows: the IOCP worker takes no connection over.
+// Linux, kqueue on macOS, IOCP on Windows: the platform's default backend), on
+// vtest: the client preface flips the connection, SETTINGS are exchanged, and
+// requests round-trip through the SAME handler that serves the h1 connection
+// in the same run. Raw bytes in scripts, until-predicates over raw bytes out
+// (http2 responses are frame-framed, so `want` counting never applies). The
+// async route needs a timer fd, which Windows does not have.
 import http2
 import server
 import vtest
@@ -120,79 +120,82 @@ fn test_http2_cleartext_end_to_end() {
 		eprintln('[test] takeover is inert under tcc; skipping')
 		return
 	}
+	mut scripts := [
+		// Conn 0 — the full choreography on one connection: opening burst
+		// (preface + SETTINGS + GET pipelined), a second request, then a
+		// PING. The client closes the connection at script end (a peer
+		// GOAWAY would not close it — §6.8 — the engine reaps our EOF).
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  e2e_get_opening()
+					until: e2e_until_bytes(e2e_home_body)
+				},
+				vtest.Round{
+					send:  e2e_post_echo(3, 'ping-pong-payload')
+					until: e2e_until_bytes('ping-pong-payload'.bytes())
+				},
+				vtest.Round{
+					send:  e2e_ping()
+					until: e2e_until_bytes(e2e_ping_ack())
+				},
+			]
+		},
+		// Conn 1 — plain HTTP/1.1 on the same port, same handler: the
+		// protocols coexist per connection, not per server.
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+					until: e2e_until_bytes(e2e_home_body)
+				},
+			]
+		},
+	]
 	$if linux || macos {
-		out := vtest.drive(server.ServerConfig{
-			handler: handle
-		}, [
-			// Conn 0 — the full choreography on one connection: opening burst
-			// (preface + SETTINGS + GET pipelined), a second request, then a
-			// PING. The client closes the connection at script end (a peer
-			// GOAWAY would not close it — §6.8 — the engine reaps our EOF).
-			vtest.Script{
-				rounds: [
-					vtest.Round{
-						send:  e2e_get_opening()
-						until: e2e_until_bytes(e2e_home_body)
-					},
-					vtest.Round{
-						send:  e2e_post_echo(3, 'ping-pong-payload')
-						until: e2e_until_bytes('ping-pong-payload'.bytes())
-					},
-					vtest.Round{
-						send:  e2e_ping()
-						until: e2e_until_bytes(e2e_ping_ack())
-					},
-				]
-			},
-			// Conn 1 — plain HTTP/1.1 on the same port, same handler: the
-			// protocols coexist per connection, not per server.
-			vtest.Script{
-				rounds: [
-					vtest.Round{
-						send:  'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
-						until: e2e_until_bytes(e2e_home_body)
-					},
-				]
-			},
-			// Conn 2 — ASYNC over http2 (the .suspend-over-the-seam follow-up
-			// of issue #136): /slow parks stream 1 on a timer fd while / on
-			// stream 3 answers immediately; the parked stream completes when
-			// the timer fires and resumes the connection.
-			vtest.Script{
-				rounds: [
-					vtest.Round{
-						send:  e2e_async_opening()
-						until: e2e_until_bytes(e2e_slow_body)
-					},
-				]
-			},
-			// Conn 3 — the SAME async route over plain h1: the engine parks
-			// the request (pre-existing machinery, proven undisturbed).
-			vtest.Script{
-				rounds: [
-					vtest.Round{
-						send:  'GET /slow HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
-						until: e2e_until_bytes(e2e_slow_body)
-					},
-				]
-			},
-		]) or {
-			assert false, err.msg()
-			return
+		// Conn 2 — ASYNC over http2 (the .suspend-over-the-seam follow-up
+		// of issue #136): /slow parks stream 1 on a timer fd while / on
+		// stream 3 answers immediately; the parked stream completes when
+		// the timer fires and resumes the connection.
+		scripts << vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  e2e_async_opening()
+					until: e2e_until_bytes(e2e_slow_body)
+				},
+			]
 		}
-		full := out.conns[0]
-		assert full.connect_err == '', full.connect_err
-		assert !full.unmet, 'choreography ended early: ${full.raw.bytestr()}'
-		// The server preface (a SETTINGS frame) must be the very first bytes.
-		assert full.raw.len >= 9
-		assert full.raw[3] == u8(0x04), 'first frame must be SETTINGS'
-		assert e2e_index_bytes(full.raw, e2e_home_body) >= 0
+		// Conn 3 — the SAME async route over plain h1: the engine parks
+		// the request (pre-existing machinery, proven undisturbed).
+		scripts << vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  'GET /slow HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+					until: e2e_until_bytes(e2e_slow_body)
+				},
+			]
+		}
+	}
+	out := vtest.drive(server.ServerConfig{
+		handler: handle
+	}, scripts) or {
+		assert false, err.msg()
+		return
+	}
+	full := out.conns[0]
+	assert full.connect_err == '', full.connect_err
+	assert !full.unmet, 'choreography ended early: ${full.raw.bytestr()}'
+	// The server preface (a SETTINGS frame) must be the very first bytes.
+	assert full.raw.len >= 9
+	assert full.raw[3] == u8(0x04), 'first frame must be SETTINGS'
+	assert e2e_index_bytes(full.raw, e2e_home_body) >= 0
 
-		h1 := out.conns[1]
-		assert h1.connect_err == '', h1.connect_err
-		assert !h1.unmet
-		assert e2e_index_bytes(h1.raw, 'HTTP/1.1 200 OK'.bytes()) >= 0
+	h1 := out.conns[1]
+	assert h1.connect_err == '', h1.connect_err
+	assert !h1.unmet
+	assert e2e_index_bytes(h1.raw, 'HTTP/1.1 200 OK'.bytes()) >= 0
 
+	$if linux || macos {
 		async := out.conns[2]
 		assert async.connect_err == '', async.connect_err
 		assert !async.unmet, 'async choreography ended early: ${async.raw.bytestr()}'

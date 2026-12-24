@@ -8,12 +8,14 @@ module transport
 // program-wide int-fd convention socket/ documents); SCOPE GUARD unchanged —
 // bytes + non-blocking fds ONLY.
 //
-// One deliberate divergence: the connect itself is SYNCHRONOUS here, and the
-// fd switches to non-blocking right after. WSAPoll cannot report a failed
-// non-blocking connect on Windows builds before the 10/2004 POLLERR fix, so a
-// synchronous connect is the only shape that surfaces refusal deterministically
-// — and loopback connects (the test consumer's case) complete in microseconds
-// either way.
+// One deliberate divergence: the connect of dial_tcp and dial_unix is
+// SYNCHRONOUS here, and the fd switches to non-blocking right after. WSAPoll
+// cannot report a failed non-blocking connect on Windows builds before the
+// 10/2004 POLLERR fix, so a synchronous connect is the only shape that surfaces
+// refusal deterministically — and loopback connects (the test consumer's case)
+// complete in microseconds either way. A handler must not wait like that: it
+// dials with dial_addr (dial_addr.c.v) and parks on the fd, for the server's
+// own watches report a failed connect on every Windows.
 
 #flag windows -lws2_32
 #include <winsock2.h>
@@ -59,9 +61,16 @@ fn C.inet_pton(int, &char, voidptr) int
 
 fn C.vanilla_memset(voidptr, int, u64) voidptr
 
-// max_unix_path mirrors the unix side so cross-platform config validation
-// stays uniform even where dial_unix itself is unsupported.
+// max_unix_path is the unix side's (transport_nix.c.v), so a path that one
+// platform takes the others take.
 pub const max_unix_path = 103
+
+// UnixAddr is the sockaddr_un of <afunix.h>, which tcc's headers do not have.
+struct UnixAddr {
+mut:
+	family u16
+	path   [108]u8 // UTF-8, NUL-terminated
+}
 
 // dial_tcp connects to ipv4:port and returns a NON-BLOCKING socket. See the
 // module header for why the connect itself is synchronous on Windows.
@@ -91,10 +100,33 @@ pub fn dial_tcp(ipv4 string, port int) !int {
 	return fd
 }
 
-// dial_unix: AF_UNIX dialing is not wired on Windows (the engine rejects UDS
-// listeners there too) — fail loudly rather than half-support it.
+// dial_unix connects to an AF_UNIX stream listener (Windows 10 1803 and later)
+// and returns a NON-BLOCKING socket, connected. As in dial_tcp the connect is
+// synchronous: it goes through the file system, and takes milliseconds.
 pub fn dial_unix(path string) !int {
-	return error('dial_unix: AF_UNIX dialing is not supported on Windows (unix:${path})')
+	if path.len == 0 || path.len > max_unix_path {
+		return error('dial_unix: invalid socket path (1..${max_unix_path} bytes): ${path}')
+	}
+	mut wsa := C.WSAData{}
+	if C.WSAStartup(0x202, &wsa) != 0 {
+		return error('dial_unix: WSAStartup failed')
+	}
+	mut addr := UnixAddr{
+		family: u16(C.AF_UNIX)
+	}
+	unsafe { vmemcpy(&addr.path[0], path.str, path.len) }
+	fd := C.socket(C.AF_UNIX, C.SOCK_STREAM, 0)
+	if fd < 0 {
+		return error('dial_unix: socket creation failed (WSA ${C.WSAGetLastError()})')
+	}
+	if C.connect(fd, voidptr(&addr), sizeof(UnixAddr)) != 0 {
+		e := C.WSAGetLastError()
+		C.closesocket(fd)
+		return error('dial_unix: connect to unix:${path} failed (WSA ${e})')
+	}
+	mut nb := u32(1)
+	C.ioctlsocket(fd, int(C.FIONBIO), &nb)
+	return fd
 }
 
 // close_fd closes a dialed fd — here so callers need no C declarations.

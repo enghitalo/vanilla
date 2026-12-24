@@ -1,8 +1,6 @@
 module main
 
-// CPU offload for the argon2 password verify (epoll/kqueue only — this file is
-// excluded from Windows builds by the `_nix` suffix; see offload_windows.c.v for
-// the stub that makes handle() fall back to a synchronous verify there).
+// CPU offload for the argon2 password verify.
 //
 // WHY: argon2id is ~200 ms and 64 MiB PER call, by design. Running it on the
 // worker's event loop would block that worker for the whole span, stalling every
@@ -10,14 +8,15 @@ module main
 // as for any slow dependency — park the connection and resume it from the reactor
 // when the result is ready (see examples/async_pipe). Here the "result" is CPU
 // work, so we hand it to a bounded pool of verifier threads and wake the worker
-// over a pipe.
+// over a pipe (wake_nix.c.v; on Windows, which can only watch sockets, a pair of
+// connected ones: wake_windows.c.v).
 //
 // SHAPE (per request):
 //   handle() → try_offload(): clone the password OUT of the request buffer (the
-//     zero-copy view dies at .suspend), make a pipe, queue {password, pipe_w} on
+//     zero-copy view dies at .suspend), make a pipe, queue {password, wake_w} on
 //     this worker's pool, watch the pipe read-end, return .suspend.
-//   pool thread (hash_worker): run argon2, write a 1-byte verdict to pipe_w,
-//     close pipe_w. It touches ONLY its own job — never the reactor, the
+//   pool thread (hash_worker): run argon2, write a 1-byte verdict to wake_w,
+//     close wake_w. It touches ONLY its own job — never the reactor, the
 //     connection, or worker_state — so there is no cross-thread sharing to race.
 //   token_done() (on the worker thread, when the pipe is readable): read the
 //     verdict byte, close the read-end, append the 200+JWT (signed with the
@@ -25,16 +24,8 @@ module main
 //
 // The pool is PER WORKER (built in make_state): shared-nothing, so verifier
 // threads never contend across workers, and the resume always lands on the
-// worker that parked the request (the pipe is registered in that worker's epoll).
+// worker that parked the request (that worker's reactor watches the pipe).
 import core
-
-#include <unistd.h>
-#include "@VMODROOT/core/libc_shim.h"
-
-fn C.pipe(fds &i32) int
-fn C.vanilla_write(fd int, buf voidptr, n u64) int
-fn C.vanilla_read(fd int, buf voidptr, n u64) int
-fn C.close(fd int) int
 
 // Bounds. hash_pool_size caps concurrent argon2 computations PER WORKER, so peak
 // login memory is bounded at hash_pool_size × 64 MiB per worker instead of
@@ -44,11 +35,11 @@ const hash_pool_size = 2
 const hash_queue_cap = 64
 
 // HashJob carries one verify off the worker. `password` is an OWNED copy (the
-// request-buffer view is invalid the moment handle() returns .suspend). `pipe_w`
+// request-buffer view is invalid the moment handle() returns .suspend). `wake_w`
 // is the write-end the pool thread signals and then closes.
 struct HashJob {
 	password []u8
-	pipe_w   int
+	wake_w   int
 }
 
 // HashPool is a worker's offload handle (AuthState.pool): one channel +
@@ -83,9 +74,9 @@ fn hash_worker(jobs chan HashJob) {
 		}
 		// The client may have disconnected mid-hash; the runtime then closed the
 		// read-end, so this write can fail with EPIPE — ignore it, just release
-		// the write-end. The pool thread owns pipe_w; the request owns pipe_r.
-		C.vanilla_write(job.pipe_w, &verdict, 1)
-		C.close(job.pipe_w)
+		// the write-end. The pool thread owns wake_w; the request owns wake_r.
+		write_wake(job.wake_w, verdict)
+		close_wake(job.wake_w)
 	}
 }
 
@@ -93,15 +84,12 @@ fn hash_worker(jobs chan HashJob) {
 // offload could not be set up (pipe failure, or the pool queue is full) — the
 // caller then sheds the request with 503 instead of blocking the worker.
 fn try_offload(pool &HashPool, password []u8, mut event_loop core.EventLoop) bool {
-	mut fds := [2]i32{} // C ints: V int is 64-bit
-	if C.pipe(unsafe { &fds[0] }) != 0 {
-		return false
-	}
+	wake_r, wake_w := new_wake() or { return false }
 	// password.clone(): copy out of the request buffer before it is recycled at
 	// .suspend. This is the slow path, so the copy is free relative to argon2.
 	job := HashJob{
 		password: password.clone()
-		pipe_w:   int(fds[1])
+		wake_w:   wake_w
 	}
 	mut queued := false
 	select {
@@ -112,14 +100,14 @@ fn try_offload(pool &HashPool, password []u8, mut event_loop core.EventLoop) boo
 		}
 	}
 	if !queued {
-		C.close(int(fds[0]))
-		C.close(int(fds[1]))
+		close_wake(wake_r)
+		close_wake(wake_w)
 		return false
 	}
 	// Watch the read-end; token_done fires on the worker thread when the pool
 	// signals. Non-persistent: the runtime closes this fd if the client
 	// disconnects while parked.
-	event_loop.watch_fd(int(fds[0]), .readable, token_done, unsafe { nil })
+	event_loop.watch_fd(wake_r, .readable, token_done, unsafe { nil })
 	return true
 }
 
@@ -128,12 +116,11 @@ fn try_offload(pool &HashPool, password []u8, mut event_loop core.EventLoop) boo
 // synchronous path would. worker_state is this worker's AuthState: a request
 // is only parked when it has a pool.
 fn token_done(mut out []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
-	mut verdict := u8(0)
 	// Read the data byte even on HUP: the pool writes the verdict and THEN closes
-	// pipe_w, so a readable+hung-up read-end still carries the verdict first.
-	nread := C.vanilla_read(ready_fd, &verdict, 1)
-	C.close(ready_fd) // the request owns the read-end
-	if nread != 1 || verdict != 1 {
+	// wake_w, so a readable+hung-up read-end still carries the verdict first.
+	verdict := read_wake(ready_fd) or { u8(0) }
+	close_wake(ready_fd) // the request owns the read-end
+	if verdict != 1 {
 		core.append_str(mut out, resp_401)
 		return .done
 	}

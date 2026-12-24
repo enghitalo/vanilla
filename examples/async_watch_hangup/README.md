@@ -14,9 +14,9 @@ it again. This example shows that path.
 v -prod run examples/async_watch_hangup
 ```
 
-It listens on `:8098` (fixed in [main.v](main.v)) with the epoll backend, the
-only one that runs `on_worker_start`, so it is Linux-only. At startup every
-worker logs its hangup once:
+It listens on `:8098` (fixed in [main.v](main.v)), on epoll (Linux) or kqueue
+(macOS). It does not build on Windows: there is no `pipe(2)` there, and the
+IOCP worker watches sockets only. At startup every worker logs its hangup once:
 
 ```
 [worker] background source fd 8 hung up — releasing (no spin)

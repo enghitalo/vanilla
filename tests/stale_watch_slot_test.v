@@ -1,4 +1,3 @@
-// vtest build: !windows
 // A watch slot that stays active after the app closed its fd must never get
 // a later file's events (vanilla#342), on the epoll and on the kqueue worker.
 // The epoll worker sends an event on a
@@ -51,6 +50,7 @@ import testkit
 import time
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <fcntl.h>
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
@@ -540,6 +540,7 @@ fn report(name string) {
 }
 
 fn start(backend server.IOBackend, cfg server.ServerConfig) &vtest.Harness {
+	testkit.one_cpu()
 	return vtest.start(server.ServerConfig{
 		...cfg
 		io_multiplexing: backend
@@ -954,5 +955,67 @@ fn test_epoll_background_watch_on_the_number_a_timed_out_request_closed() {
 fn test_epoll_request_owned_fd_on_the_number_of_a_pooled_one() {
 	$if linux {
 		check_request_owned_fd_on_the_number_of_a_pooled_one(.epoll)
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_timed_out_continuation_closing_its_persistent_fd() {
+	$if windows {
+		check_timed_out_continuation_closing_its_persistent_fd(.iocp)
+	}
+}
+
+fn test_iocp_timed_out_continuation_closing_its_persistent_fd_births_on() {
+	$if windows {
+		check_timed_out_continuation_closing_its_persistent_fd_births_on(.iocp)
+	}
+}
+
+fn test_iocp_queue_whose_head_closes_the_fd() {
+	$if windows {
+		check_queue_whose_head_closes_the_fd(.iocp)
+	}
+}
+
+fn test_iocp_request_parked_on_an_fd_closed_under_it() {
+	$if windows {
+		check_request_parked_on_an_fd_closed_under_it(.iocp)
+	}
+}
+
+fn test_iocp_new_watch_on_the_number_of_a_closed_fd() {
+	$if windows {
+		check_new_watch_on_the_number_of_a_closed_fd(.iocp)
+	}
+}
+
+fn test_iocp_head_reopening_its_fd_under_the_same_number() {
+	$if windows {
+		check_head_reopening_its_fd_under_the_same_number(.iocp)
+	}
+}
+
+fn test_iocp_background_watch_on_the_number_a_resumed_request_closed() {
+	$if windows {
+		check_background_watch_on_the_number_a_resumed_request_closed(.iocp)
+	}
+}
+
+fn test_iocp_background_watch_on_the_number_a_timed_out_request_closed() {
+	$if windows {
+		check_background_watch_on_the_number_a_timed_out_request_closed(.iocp)
+	}
+}
+
+fn test_iocp_background_watch_on_the_number_a_tombstone_closed() {
+	$if windows {
+		check_background_watch_on_the_number_a_tombstone_closed(.iocp)
+	}
+}
+
+fn test_iocp_request_owned_fd_on_the_number_of_a_pooled_one() {
+	$if windows {
+		check_request_owned_fd_on_the_number_of_a_pooled_one(.iocp)
 	}
 }

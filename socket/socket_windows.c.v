@@ -90,10 +90,9 @@ pub fn create_server_socket_on_windows(port int) !int {
 	// from a plain blocking accept() loop (no readiness reactor exists to poll
 	// it), and closesocket() on shutdown unblocks that loop with an error.
 
-	opt := 1
-	if C.setsockopt(server_fd, C.SOL_SOCKET, C.SO_REUSEADDR, &opt, sizeof(opt)) == socket_error {
-		return wsa_listen_error(server_fd, 'setsockopt SO_REUSEADDR', port)
-	}
+	// No SO_REUSEADDR: on Windows it lets bind() take a port that another
+	// listener with the option holds, instead of failing. Without it a port whose
+	// listener has just closed can be bound again at once.
 
 	// Bind to INADDR_ANY (0.0.0.0)
 	println('[server] Binding to 0.0.0.0:${port}')
