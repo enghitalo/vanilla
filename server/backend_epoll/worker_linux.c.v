@@ -224,10 +224,7 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 	mut reactor := Reactor{
 		watches: []WatchEntry{len: conn_table_min}
 	} // flat fd-indexed table of parked requests (grows by doubling)
-	// This worker can stream file bodies with sendfile(2): let handlers hand a
-	// file off via core.queue_file instead of copying it through write_buf.
-	core.enable_sendfile()
-	// ...and it can hand a connection over to another protocol's state machine
+	// This worker can hand a connection over to another protocol's state machine
 	// (the conn-mode seam, issue #136): handlers upgrade via core.queue_takeover.
 	core.enable_takeover()
 	mut events := [socket.max_connection_size]C.epoll_event{}
@@ -253,6 +250,12 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 		if _ := core.take_queued_takeover() {
 		}
 	}
+	// This worker can stream file bodies with sendfile(2): let handlers hand a
+	// file off via core.queue_file instead of copying it through write_buf.
+	// Enabled after on_worker_start, which is no handler call: queue_file
+	// answers false there, where a region it took would follow the first
+	// response this worker serves (#411).
+	core.enable_sendfile()
 	// Only run the clock and the timeout sweep if a deadline is actually
 	// configured (sweep_interval_ms is 0 when read, write and idle are all off).
 	sweep_ms := limits.sweep_interval_ms()
