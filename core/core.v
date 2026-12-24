@@ -252,8 +252,17 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // made before, if any). Check the fd before the call and answer without
 // suspending when there is none.
 pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
-	event_loop.timeout_ms = 0
+	event_loop.set_deadline(fd, 0)
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)
+}
+
+// set_deadline notes the deadline of the watch about to be made. A fd below 0
+// is no watch: the one the call made before keeps its own.
+@[inline]
+fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
+	if fd >= 0 {
+		event_loop.timeout_ms = timeout_ms
+	}
 }
 
 // watch_fd_persistent is watch_fd() for an fd the CALLER owns and reuses across
@@ -268,7 +277,7 @@ pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, conti
 // that watches such an fd again (the reply came in part) calls this again: a
 // plain watch_fd() there makes the fd the request's, closed on disconnect.
 pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
-	event_loop.timeout_ms = 0
+	event_loop.set_deadline(fd, 0)
 	event_loop.persistent = true
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)
 	event_loop.persistent = false
@@ -288,7 +297,7 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInte
 // A clientless background watch (on_worker_start, watch_fd_background) has no
 // deadline.
 pub fn (mut event_loop EventLoop) watch_fd_deadline(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr, timeout_ms int) {
-	event_loop.timeout_ms = timeout_ms
+	event_loop.set_deadline(fd, timeout_ms)
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)
 }
 
@@ -300,7 +309,7 @@ pub fn (mut event_loop EventLoop) watch_fd_deadline(fd int, interest WatchIntere
 // discarded response buffer, exactly as after a client disconnect (see
 // EventLoop.timed_out and EventLoop.orphaned).
 pub fn (mut event_loop EventLoop) watch_fd_persistent_deadline(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr, timeout_ms int) {
-	event_loop.timeout_ms = timeout_ms
+	event_loop.set_deadline(fd, timeout_ms)
 	event_loop.persistent = true
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)
 	event_loop.persistent = false

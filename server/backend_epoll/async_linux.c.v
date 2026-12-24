@@ -244,21 +244,26 @@ fn (mut r Reactor) reactor_clear_if_drained(ext_fd int) {
 	}
 }
 
-// heads reports whether client_fd's slot is still the head of ext_fd's queue,
-// after its continuation ran from there. It is not when the run closed ext_fd
-// and gave the number, a new file's by then, to a clientless watch
-// (waits_on): the slot went with the old file.
+// heads reports whether `slot`, as it was before its continuation ran from the
+// head of ext_fd's queue, still has that place. It has not when the run
+//   • closed ext_fd and gave the number, a new file's by then, to a clientless
+//     watch (waits_on): the slot went with the old file;
+//   • watched ext_fd again, then another fd (register_watch): the reply it
+//     asked for there is still due, and its slot stays as the tombstone that
+//     consumes it.
 @[direct_array_access; inline]
-fn (r &Reactor) heads(ext_fd int, client_fd int) bool {
-	return r.watches[ext_fd].queue.len > 0 && r.watches[ext_fd].queue[0].client_fd == client_fd
+fn (r &Reactor) heads(ext_fd int, slot &ParkSlot) bool {
+	return r.watches[ext_fd].queue.len > 0
+		&& r.watches[ext_fd].queue[0].client_fd == slot.client_fd
+		&& r.watches[ext_fd].queue[0].dead == slot.dead
 }
 
-// pop_head takes the slot that just ran for client_fd off ext_fd's queue, and
-// deactivates the watch if it was the last one. Nothing to do when the slot is
-// gone already (heads): what the entry holds then is the new file's watch.
+// pop_head takes the slot that just ran off ext_fd's queue, and deactivates the
+// watch if it was the last one. Nothing to do when the slot has not its place
+// any more (heads).
 @[direct_array_access; inline]
-fn (mut r Reactor) pop_head(ext_fd int, client_fd int) {
-	if r.heads(ext_fd, client_fd) {
+fn (mut r Reactor) pop_head(ext_fd int, slot &ParkSlot) {
+	if r.heads(ext_fd, slot) {
 		r.watches[ext_fd].queue.delete(0)
 		r.reactor_clear_if_drained(ext_fd)
 	}
@@ -1870,7 +1875,7 @@ fn run_tombstone(mut reactor Reactor, epoll_fd int, ext_fd int, slot ParkSlot, r
 	// Done with ext_fd: finished, or stepped to another fd (or tried to).
 	// Pop it: left at the head with its old continuation, it would run
 	// against the next client's reply on ext_fd (#231).
-	reactor.pop_head(ext_fd, client_fd)
+	reactor.pop_head(ext_fd, slot)
 	if stepped_away && !reactor.watches[ext_fd].active {
 		// Nothing else waits on ext_fd: detach it, never close it (the
 		// app owns it, and may have closed it: a re-dial closes a lost
@@ -1931,10 +1936,11 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 			state, mut event_loop)
 		core.set_queue_file_allowed(true)
 		if pipelined_step != .suspend && event_loop.last_watched >= 0
-			&& event_loop.last_watched != ext_fd {
+			&& (event_loop.last_watched != ext_fd || !reactor.heads(ext_fd, slot)) {
 			// Continuation watched a DIFFERENT fd but did not park: stray watch —
 			// tear it down. (A non-suspend re-watch of ext_fd itself just updated
-			// this same queue slot, which the .done/.close arms below then pop.)
+			// this same queue slot, which the .done/.close arms below then pop.
+			// Unless that slot had ended (heads): the re-watch is another one.)
 			detach_rejected_watch(mut reactor, epoll_fd, event_loop.last_watched, client_fd)
 		}
 		// Same slot discipline as on_watch_ready: drain per step, install on .done.
@@ -1948,7 +1954,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 				// the former trailing "queue empty ⇒ active=false" epilogue ran AFTER
 				// that re-park had updated the stale head fields in place, deactivating
 				// its watch and stranding the request forever (vanilla#100 hazard 1).
-				reactor.pop_head(ext_fd, client_fd)
+				reactor.pop_head(ext_fd, slot)
 				if qt.cont != unsafe { nil } && cs.takeover == unsafe { nil } {
 					if !install_takeover(mut cs, qt) {
 						flush_then_close(epoll_fd, client_fd, limits, active_conns, mut
@@ -1983,7 +1989,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 			.suspend {
 				stepped := event_loop.last_watched
 				if stepped != ext_fd && (stepped >= 0 || reactor.refused
-					|| !reactor.heads(ext_fd, client_fd)) {
+					|| !reactor.heads(ext_fd, slot)) {
 					// The head stepped to another fd (a backoff timer after a
 					// serialization failure, a second upstream), or tried to and
 					// was refused: it no longer waits on ext_fd. Pop it, or its old
@@ -1991,7 +1997,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 					// (#231, #414), and park the client on the fd it now waits on.
 					// The edge may carry the next replies too: go on with the new
 					// head.
-					reactor.pop_head(ext_fd, client_fd)
+					reactor.pop_head(ext_fd, slot)
 					if !reactor.watches[ext_fd].active {
 						reactor.detach_watch_fd(epoll_fd, ext_fd) // as on_watch_ready
 					}
@@ -2038,7 +2044,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 				break
 			}
 			.close {
-				reactor.pop_head(ext_fd, client_fd)
+				reactor.pop_head(ext_fd, slot)
 				flush_then_close(epoll_fd, client_fd, limits, active_conns, mut st, mut cs)
 			}
 		}

@@ -142,6 +142,13 @@ fn pd_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		event_loop.watch_fd_deadline(never, .readable, pd_never_cont, unsafe { nil }, 300)
 		return .suspend
 	}
+	if pd_has_prefix(req, 'GET /never300-none ') {
+		// A second watch on a fd that failed to open is no watch: the first
+		// one stays the call's, with its deadline.
+		event_loop.watch_fd_deadline(never, .readable, pd_never_cont, unsafe { nil }, 300)
+		event_loop.watch_fd(-1, .readable, pd_never_cont, unsafe { nil })
+		return .suspend
+	}
 	if pd_has_prefix(req, 'GET /exempt ') {
 		event_loop.watch_fd_deadline(never, .readable, pd_never_cont, unsafe { nil }, -1)
 		return .suspend
@@ -398,6 +405,12 @@ fn check_watch_deadline_fires_with_default_limits(backend server.IOBackend) ! {
 	// not close anything.
 	assert testkit.fd_write_all(fd, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 1000)
 	assert testkit.fd_read_until(fd, '\r\n\r\nok', 1000).ends_with('ok')
+	// The same with a fd that is none watched after it: no watch, and no
+	// deadline of its own in place of the one that stands.
+	assert testkit.fd_write_all(fd, 'GET /never300-none HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(),
+		1000)
+	got2 := testkit.fd_read_until(fd, '\r\n\r\n', 3000)
+	assert got2.starts_with('HTTP/1.1 504 '), 'a watch on no fd took the deadline of the one before: ${got2}'
 }
 
 // park_timeout_ms 0, every other timeout set (the issue's measurement): the
