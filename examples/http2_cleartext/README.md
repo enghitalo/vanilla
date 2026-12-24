@@ -94,6 +94,36 @@ upgrade) gets a plain HTTP/1.1 answer. A request with a version other than
 `HTTP/1.0`/`HTTP/1.1` that is not the preface (`GET / HTTP/2.0`, say) gets a
 GOAWAY frame with `PROTOCOL_ERROR`, then the connection closes.
 
+## Over TLS: ALPN picks h2
+
+Built with `-d vanilla_tls`, the example also listens on `:3443` with HTTPS
+(a self-signed localhost certificate, so clients pass `-k`), serving the
+same `handle`. Browsers only speak HTTP/2 this way: the client offers `h2`
+in the TLS handshake (ALPN, RFC 7301), and `https_config` lists `h2` first,
+then `http/1.1`. A client that picks `h2` still opens with the connection
+preface (RFC 9113 §3.4), so the connection flips exactly as on `:3000`; one
+that picks `http/1.1` is served HTTP/1.1.
+
+```sh
+v -prod -d vanilla_tls run examples/http2_cleartext/src
+```
+
+```sh
+curl -k -i --http2 https://localhost:3443/
+```
+
+```
+HTTP/2 200
+content-type: text/plain
+content-length: 23
+
+hello over one handler
+```
+
+A TLS server advertises only `http/1.1` unless told otherwise
+(`tls.default_alpn`): offer `h2` (`Config.set_alpn('h2,http/1.1')`) only
+from a handler that takes the preface over, as this one does.
+
 ## How it works
 
 - **Preface, then takeover.** `handle` spots `PRI *`, takes a

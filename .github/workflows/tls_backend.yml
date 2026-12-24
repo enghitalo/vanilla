@@ -42,6 +42,8 @@ on:
       - 'tests/tls_async_test.v'
       - 'examples/https_upstream/**'
       - 'examples/https/**'
+      - 'http2/**'
+      - 'examples/http2_cleartext/**'
       - '.github/workflows/tls_backend.yml'
   pull_request:
     branches: [ main ]
@@ -62,6 +64,8 @@ on:
       - 'tests/tls_async_test.v'
       - 'examples/https_upstream/**'
       - 'examples/https/**'
+      - 'http2/**'
+      - 'examples/http2_cleartext/**'
       - '.github/workflows/tls_backend.yml'
 
 env:
@@ -225,6 +229,47 @@ jobs:
           VANILLA_NO_IOURING: '1'
         run: |
           v -cc gcc -no-parallel -d vanilla_tls test examples/https/src
+      # HTTP/2 over TLS (#142): ALPN offers h2 then http/1.1, and the
+      # connection preface flips an h2 connection into the http2 bridge, as
+      # on the cleartext port. The example's tests (an h2 client and an
+      # http/1.1 one, both on vanilla's TLS client), then the real thing:
+      # curl negotiating h2 with ALPN, and the h2spec suite over TLS. h2spec
+      # 2.6.0 is built with Go 1.12, where TLS 1.3 is opt-in
+      # (GODEBUG=tls13=1); vanilla's server speaks TLS 1.3 only.
+      - name: HTTP/2 over TLS (ALPN h2) e2e, curl and h2spec
+        shell: bash
+        env:
+          VANILLA_NO_IOURING: '1'
+        run: |
+          v -cc gcc -no-parallel -d vanilla_tls test examples/http2_cleartext/src
+          v -cc gcc -no-parallel -d vanilla_tls -o /tmp/h2tls examples/http2_cleartext/src
+          /tmp/h2tls > /tmp/h2tls.log 2>&1 &
+          pid=$!
+          for i in $(seq 1 40); do
+            if python3 -c "import socket;socket.create_connection(('127.0.0.1',3443),0.3)" 2>/dev/null; then
+              break
+            fi
+            sleep 0.25
+          done
+          version=$(curl -sk --http2 -o /tmp/h2tls.body -w '%{http_version}' https://127.0.0.1:3443/)
+          echo "curl --http2: HTTP/$version, body: $(cat /tmp/h2tls.body)"
+          test "$version" = 2
+          grep -q 'hello over one handler' /tmp/h2tls.body
+          curl -sSL -o /tmp/h2spec.tar.gz \
+            https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz
+          tar -xzf /tmp/h2spec.tar.gz -C /tmp
+          set +e
+          GODEBUG=tls13=1 /tmp/h2spec -h 127.0.0.1 -p 3443 -t -k -o 5 > /tmp/h2spec_tls.txt 2>&1
+          code=$?
+          set -e
+          tail -6 /tmp/h2spec_tls.txt
+          kill $pid 2>/dev/null || true
+          if [ "$code" -ne 0 ]; then
+            echo "::error::h2spec over TLS reported conformance failures."
+            sed -n '/^Failures:/,$p' /tmp/h2spec_tls.txt
+            tail -20 /tmp/h2tls.log
+            exit 1
+          fi
       # What HTTPS gets from the epoll worker it shares with plain HTTP:
       # .suspend (the requests pipelined behind a park answered after it),
       # park deadlines, on_worker_start, takeover + server push (a post from
