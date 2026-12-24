@@ -1,21 +1,39 @@
-// vtest build: !windows
 module transport
 
 // dial_addr (#229 phase 2): IPv4 and IPv6, close-on-exec, tuned, and no
 // allocation on a failed dial.
-#include <netinet/tcp.h>
+$if !windows {
+	#include <netinet/tcp.h>
+}
+
+#flag windows -I @VMODROOT/testkit/windows
+#include <sys/socket.h>
 #include <poll.h>
 
+const econnrefused = $if windows { 10061 } $else { int(C.ECONNREFUSED) } // WSAECONNREFUSED
+
+fn C.close(int) int
+fn C.fcntl(int, int, int) int
 fn C.bind(fd int, addr voidptr, len u32) int
 fn C.listen(fd int, backlog int) int
 fn C.getsockname(fd int, addr voidptr, len &u32) int
 fn C.getsockopt(fd int, level int, name int, val voidptr, len &u32) int
 fn C.vanilla_poll(fds voidptr, nfds u64, timeout int) int
 
+struct C.pollfd {
+	fd      int
+	events  i16
+	revents i16
+}
+
 // listener binds a blocking listener on `ip` port 0 and returns its fd and the
 // Addr to dial it; none where the family is unavailable (no IPv6).
 fn listener(ip string) ?(int, Addr) {
 	mut a := ip_addr(ip, 0) or { return none }
+	$if windows {
+		// The first call starts Winsock, which nothing else here does.
+		assert dial_addr(&a, TcpOpts{}) == -10049 // WSAEADDRNOTAVAIL: port 0
+	}
 	fd := C.socket(a.family, C.SOCK_STREAM, 0)
 	if fd < 0 {
 		return none
@@ -38,12 +56,14 @@ fn opt(fd int, level int, name int) int {
 	return int(v)
 }
 
-// wait_writable polls fd for POLLOUT (a connect completing) up to 2 s.
+// wait_writable polls fd for POLLOUT (a connect completing) up to 5 s: Windows
+// takes 2 s to give up on a refused one.
 fn wait_writable(fd int) bool {
-	mut p := [2]i32{} // struct pollfd: int fd; short events, revents
-	p[0] = i32(fd)
-	p[1] = i32(C.POLLOUT)
-	return C.vanilla_poll(voidptr(&p[0]), 1, 2000) == 1
+	mut p := C.pollfd{
+		fd:     fd
+		events: i16(C.POLLOUT)
+	}
+	return C.vanilla_poll(voidptr(&p), 1, 5000) == 1
 }
 
 fn test_dial_addr_ipv4_and_ipv6() {
@@ -61,7 +81,9 @@ fn test_dial_addr_ipv4_and_ipv6() {
 		assert wait_writable(fd), ip
 		assert socket_error(fd) == 0, ip
 		// Non-blocking, close-on-exec, and tuned per the TcpOpts defaults.
-		assert C.fcntl(fd, C.F_GETFL, 0) & C.O_NONBLOCK != 0, ip
+		$if !windows {
+			assert C.fcntl(fd, C.F_GETFL, 0) & C.O_NONBLOCK != 0, ip // Winsock does not tell
+		}
 		assert C.fcntl(fd, C.F_GETFD, 0) & C.FD_CLOEXEC != 0, ip
 		assert opt(fd, C.IPPROTO_TCP, C.TCP_NODELAY) != 0, ip
 		assert opt(fd, C.SOL_SOCKET, C.SO_KEEPALIVE) != 0, ip
@@ -70,6 +92,12 @@ fn test_dial_addr_ipv4_and_ipv6() {
 			assert opt(fd, C.IPPROTO_TCP, C.TCP_KEEPINTVL) == 10, ip
 			assert opt(fd, C.IPPROTO_TCP, C.TCP_KEEPCNT) == 3, ip
 			assert opt(fd, C.IPPROTO_TCP, C.TCP_USER_TIMEOUT) == 30_000, ip
+		}
+		$if windows {
+			assert opt(fd, C.IPPROTO_TCP, C.TCP_KEEPIDLE) == 30, ip
+			assert opt(fd, C.IPPROTO_TCP, C.TCP_KEEPINTVL) == 10, ip
+			assert opt(fd, C.IPPROTO_TCP, C.TCP_KEEPCNT) == 3, ip
+			assert opt(fd, C.IPPROTO_TCP, C.TCP_MAXRT) == 30, ip
 		}
 		$if macos {
 			// The user timeout, as the two options macOS has for it.
@@ -111,11 +139,11 @@ fn test_dial_addr_refused() {
 	C.close(lfd) // nothing listens on that port now
 	fd := dial_addr(&a, TcpOpts{})
 	if fd < 0 {
-		assert -fd == C.ECONNREFUSED
+		assert -fd == econnrefused
 		return
 	}
 	assert wait_writable(fd)
-	assert socket_error(fd) == C.ECONNREFUSED
+	assert socket_error(fd) == econnrefused
 	close_fd(fd)
 }
 

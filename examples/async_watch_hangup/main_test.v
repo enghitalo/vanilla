@@ -1,6 +1,6 @@
 // vtest build: !windows
-// main.v arms its watch from on_worker_start, which the Linux epoll and the
-// macOS kqueue workers run.
+// main.v watches a pipe(2). Windows has none, and its IOCP worker watches
+// sockets only.
 module main
 
 import time

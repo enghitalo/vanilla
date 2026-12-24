@@ -280,8 +280,8 @@ fn test_sheds_503_when_every_group_is_in_flight() {
 	assert event_loop.last_watched == -1
 }
 
-// A backend that cannot watch (IOCP, poll) refuses the watch: 503, and the
-// request's fds are closed.
+// A backend that cannot watch (poll) refuses the watch: 503, and the request's
+// fds are closed.
 fn test_a_refused_watch_answers_503_and_closes_every_fd() {
 	base_t, base_p := open_fds()
 	state := new_state()

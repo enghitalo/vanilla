@@ -1,4 +1,3 @@
-// vtest build: !windows
 // Connection-reaping edge cases on the plain epoll worker that
 // backend_behaviors_test.v does not cover: what the read/idle deadlines must
 // NOT reap (a taken-over connection, also once a frame split across bursts
@@ -50,6 +49,7 @@ import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include "@VMODROOT/core/libc_shim.h"
 
 #include <sys/socket.h>
@@ -78,6 +78,8 @@ fn C.getpid() int
 fn C.clock() i64 // this process's CPU time, in CLOCKS_PER_SEC (1e6 on POSIX) units
 fn C.vanilla_send(__fd int, __buf voidptr, __n u64, __flags int) int
 fn C.vanilla_recv(__fd int, __buf voidptr, __n u64, __flags int) int
+fn C.vt_socket_id(fd int) u64 // testkit/windows/sys/socket.h
+fn C.vt_open_sockets() int
 
 // et_fd_room makes fd number `n` usable: it raises the RLIMIT_NOFILE soft
 // limit past `n`, up to the hard limit. false when the hard limit is too low
@@ -1137,6 +1139,9 @@ fn et_pool_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 
 // et_fd_inode is the inode of what fd refers to now (0 if it is closed).
 fn et_fd_inode(fd int) u64 {
+	$if windows {
+		return C.vt_socket_id(fd)
+	}
 	st := os.stat('${et_fd_dir}/${fd}') or { return 0 }
 	return st.inode
 }
@@ -1706,6 +1711,9 @@ fn check_vanished_streams_released(backend server.IOBackend) ! {
 }
 
 fn et_open_fds() int {
+	$if windows {
+		return C.vt_open_sockets()
+	}
 	fds := os.ls(et_fd_dir) or { return 0 }
 	return fds.len
 }
@@ -2001,9 +2009,7 @@ fn check_pooled_fd_eof_no_spin(backend server.IOBackend, uds string) ! {
 		},
 	])!
 	assert !pool.conns[0].unmet, '${backend} ${uds}: /pool not answered: ${pool.conns[0].raw.bytestr()}'
-	cpu0 := C.clock()
-	witness := h.fire([et_silent])!
-	cpu_us := C.clock() - cpu0
+	witness, cpu_us := et_fire_cpu(mut h, [et_silent])!
 	assert witness.conns[0].eof, '${backend} ${uds}: the silent witness must be reaped'
 	assert cpu_us < 100_000, '${backend} ${uds}: the worker busy-looped on a pooled fd whose upstream closed: ${cpu_us} us of CPU in a window of at least 500 ms'
 	again := h.send(pool.group, et_req, vtest.frames(2))!
@@ -2085,6 +2091,19 @@ fn et_one(req []u8) vtest.Script {
 			},
 		]
 	}
+}
+
+// et_fire_cpu is h.fire, with the CPU time (us) the process used meanwhile. The
+// collector is off for that long: one collection can take over 100 ms of it on
+// Windows, which is not a worker that spins.
+fn et_fire_cpu(mut h vtest.Harness, scripts []vtest.Script) !(vtest.Outcome, i64) {
+	gc_disable()
+	defer {
+		gc_enable()
+	}
+	cpu0 := C.clock()
+	o := h.fire(scripts)!
+	return o, C.clock() - cpu0
 }
 
 // check_408_to_vanished_peer_no_sigpipe (#155): the sweep's 408 goes to a
@@ -2171,9 +2190,7 @@ fn check_stepped_away_watch(limits server.Limits) ! {
 		h.stop()
 	}
 	label := et_births(limits)
-	cpu0 := C.clock()
-	w := h.fire([et_one(et_stepw_req)])!
-	cpu_us := C.clock() - cpu0
+	w, cpu_us := et_fire_cpu(mut h, [et_one(et_stepw_req)])!
 	assert !w.conns[0].unmet && w.conns[0].frames.len == 1, '${label}: /stepw not answered: ${w.conns[0].raw.bytestr()}'
 	assert cpu_us < 100_000, '${label}: the worker busy-looped on an end a continuation stepped away from: ${cpu_us} us of CPU in 500 ms'
 	r := h.fire([et_one(et_stepr_req)])!
@@ -2574,7 +2591,7 @@ fn check_tombstone_refused_step_pops(backend server.IOBackend, limits server.Lim
 	et_ch_reset()
 	mut c := unsafe { et_ch }
 	stdatomic.store_i64(&c.step, step)
-	mut null := os.open('/dev/null')!
+	mut null := os.open(os.path_devnull)!
 	stdatomic.store_i64(&c.bad, i64(null.fd))
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
@@ -2776,9 +2793,7 @@ fn check_pooled_fd_eof_births_off(uds string) ! {
 		},
 	])!
 	assert !pool.conns[0].unmet, '${uds}: /pool not answered: ${pool.conns[0].raw.bytestr()}'
-	cpu0 := C.clock()
-	window := h.fire([et_one(et_delay_req)])!
-	cpu_us := C.clock() - cpu0
+	window, cpu_us := et_fire_cpu(mut h, [et_one(et_delay_req)])!
 	assert window.conns[0].frames.len == 1, '${uds}: /delay not answered'
 	assert cpu_us < 100_000, '${uds}: the worker busy-looped on a pooled fd whose upstream closed: ${cpu_us} us of CPU in 900 ms'
 	again := h.send(pool.group, et_req, vtest.frames(2))!
@@ -3486,6 +3501,258 @@ fn test_kqueue_pipelined_head_flush_failure() ! {
 
 fn test_kqueue_pipelined_head_steps_to_new_fd() ! {
 	$if macos {
+		check_pipelined_head_steps_to_new_fd(server.Limits{})!
+		check_pipelined_head_steps_to_new_fd(et_births_on)!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+// Not here: the two that are not run on kqueue for what a tombstone's run is
+// told of its dead client (see above), and that is the same on this worker.
+
+fn test_iocp_takeover_not_idle_reaped() ! {
+	$if windows && !tinyc {
+		check_takeover_not_idle_reaped(.iocp, server.Limits{
+			read_timeout_ms: 300
+		})!
+		check_takeover_not_idle_reaped(.iocp, server.Limits{
+			idle_timeout_ms: 300
+		})!
+	}
+}
+
+fn test_iocp_takeover_quiet_after_partial_frame() ! {
+	$if windows && !tinyc {
+		check_takeover_quiet_after_partial_frame(.iocp)!
+	}
+}
+
+fn test_iocp_reaped_under_gc_signals() ! {
+	$if windows {
+		check_reaped_under_gc_signals(.iocp)!
+	}
+}
+
+fn test_iocp_pipelined_expect_gets_its_100() ! {
+	$if windows {
+		check_pipelined_expect_gets_its_100(.iocp)!
+	}
+}
+
+fn test_iocp_streamed_expect_uploads_get_their_100() ! {
+	$if windows {
+		check_streamed_expect_uploads_get_their_100(.iocp)!
+	}
+}
+
+fn test_iocp_unwatched_suspend_closed() ! {
+	$if windows {
+		check_unwatched_suspend_closed(.iocp)!
+	}
+}
+
+fn test_iocp_expect_100_under_timeouts() ! {
+	$if windows {
+		check_expect_100_under_timeouts(.iocp)!
+	}
+}
+
+fn test_iocp_streamed_upload_under_timeouts() ! {
+	$if windows {
+		check_streamed_upload_under_timeouts(.iocp)!
+	}
+}
+
+fn test_iocp_connect_storm_served() ! {
+	$if windows {
+		check_connect_storm_served(.iocp, server.Limits{
+			read_timeout_ms: 2000
+		})!
+		check_connect_storm_served(.iocp, server.Limits{
+			idle_timeout_ms: 2000
+		})!
+	}
+}
+
+fn test_iocp_pipelined_partial_fresh_deadline() ! {
+	$if windows {
+		check_pipelined_partial_fresh_deadline(.iocp, 'GET / HTTP/1.1\r\nHost: x\r\n'.bytes(),
+			'\r\nGET / HTTP/1.1\r\nHo'.bytes(), 'st: x\r\n\r\n'.bytes())!
+		head := 'POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: ${et_upload_body_len}\r\n\r\n'.bytes()
+		chunk := []u8{len: et_upload_chunk_len, init: u8(0x61)}
+		rest := []u8{len: et_upload_body_len - et_upload_chunk_len, init: u8(0x61)}
+		check_pipelined_partial_fresh_deadline(.iocp, et_concat(head, chunk), et_concat(rest,
+			'GET / HTTP/1.1\r\nHo'.bytes()), 'st: x\r\n\r\n'.bytes())!
+	}
+}
+
+fn test_iocp_no_408_inside_pending_response() ! {
+	$if windows {
+		check_no_408_inside_pending_response(.iocp)!
+	}
+}
+
+fn test_iocp_stalled_upload_408() ! {
+	$if windows {
+		check_stalled_upload_408(.iocp)!
+	}
+}
+
+fn test_iocp_stalled_upload_408_after_expect() ! {
+	$if windows {
+		check_stalled_upload_408_after_expect(.iocp)!
+	}
+}
+
+fn test_iocp_self_watch_keepalive() ! {
+	$if windows {
+		check_self_watch_keepalive(.iocp)!
+	}
+}
+
+fn test_iocp_parked_request_not_reaped() ! {
+	$if windows {
+		check_parked_request_not_reaped(.iocp, server.Limits{
+			read_timeout_ms: 300
+		})!
+		check_parked_request_not_reaped(.iocp, server.Limits{
+			idle_timeout_ms: 300
+		})!
+	}
+}
+
+fn test_iocp_streaming_watch_not_idle_reaped() ! {
+	$if windows {
+		check_streaming_watch_not_idle_reaped(.iocp, server.Limits{
+			read_timeout_ms: 300
+		})!
+	}
+}
+
+fn test_iocp_lost_resume_closed() ! {
+	$if windows {
+		check_lost_resume_closed(.iocp)!
+	}
+}
+
+fn test_iocp_vanished_streams_released() ! {
+	$if windows {
+		check_vanished_streams_released(.iocp)!
+	}
+}
+
+fn test_iocp_stepped_away_watch_not_adopted() ! {
+	$if windows {
+		check_stepped_away_watch_not_adopted(.iocp, '')!
+		check_stepped_away_watch_not_adopted(.iocp, et_uds('sock'))!
+	}
+}
+
+fn test_iocp_pooled_fd_eof_no_spin() ! {
+	$if windows {
+		check_pooled_fd_eof_no_spin(.iocp, '')!
+		check_pooled_fd_eof_no_spin(.iocp, et_uds('pool'))!
+	}
+}
+
+fn test_iocp_pooled_fd_eof_births_off() ! {
+	$if windows {
+		check_pooled_fd_eof_births_off('')!
+		check_pooled_fd_eof_births_off(et_uds('pool_off'))!
+	}
+}
+
+fn test_iocp_stepped_away_watch() ! {
+	$if windows {
+		check_stepped_away_watch(server.Limits{})!
+		check_stepped_away_watch(et_births_on)!
+	}
+}
+
+fn test_iocp_408_to_vanished_peer_no_sigpipe() ! {
+	$if windows {
+		check_408_to_vanished_peer_no_sigpipe()!
+	}
+}
+
+fn test_iocp_stale_event_after_close() ! {
+	$if windows {
+		for limits in [server.Limits{}, et_births_on] {
+			check_stale_event_after_close(limits, et_hupfirst_req)!
+			check_stale_event_after_close(limits, et_readyfirst_req)!
+		}
+	}
+}
+
+fn test_iocp_stale_event_not_routed_to_new_watch() ! {
+	$if windows {
+		testkit.one_cpu()
+		defer {
+			testkit.all_cpus()
+		}
+		check_stale_event_not_routed_to_new_watch(server.Limits{})!
+		check_stale_event_not_routed_to_new_watch(et_births_on)!
+	}
+}
+
+fn test_iocp_tombstone_steps_to_new_fd() ! {
+	$if windows {
+		testkit.one_cpu()
+		defer {
+			testkit.all_cpus()
+		}
+		// Numbers go in steps of 4, so past the watch table is past 4096. Not the
+		// same one twice: a number just freed goes to the next server's first fd.
+		check_tombstone_steps_to_new_fd(.iocp, server.Limits{}, 8000)!
+		check_tombstone_steps_to_new_fd(.iocp, et_births_on, 8400)!
+		for limits in [server.Limits{}, et_births_on] {
+			check_tombstone_steps_to_new_fd(.iocp, limits, 0)!
+		}
+	}
+}
+
+fn test_iocp_tombstone_multi_step_same_fd() ! {
+	$if windows {
+		check_tombstone_multi_step_same_fd(server.Limits{})!
+		check_tombstone_multi_step_same_fd(et_births_on)!
+	}
+}
+
+fn test_iocp_tombstone_repeat_step_one_slot() ! {
+	$if windows {
+		check_tombstone_repeat_step_one_slot(.iocp, server.Limits{})!
+		check_tombstone_repeat_step_one_slot(.iocp, et_births_on)!
+	}
+}
+
+fn test_iocp_tombstone_refused_step_pops() ! {
+	$if windows {
+		check_tombstone_refused_step_pops(.iocp, server.Limits{}, 4)!
+		check_tombstone_refused_step_pops(.iocp, server.Limits{}, 5)!
+		check_tombstone_refused_step_pops(.iocp, et_births_on, 5)!
+	}
+}
+
+fn test_iocp_tombstone_steps_to_pooled_fd_on_its_number() ! {
+	$if windows {
+		testkit.one_cpu()
+		defer {
+			testkit.all_cpus()
+		}
+		check_tombstone_steps_to_pooled_fd_on_its_number(.iocp, server.Limits{})!
+		check_tombstone_steps_to_pooled_fd_on_its_number(.iocp, et_births_on)!
+	}
+}
+
+fn test_iocp_pipelined_head_flush_failure() ! {
+	$if windows {
+		check_pipelined_head_flush_failure(et_births_on)!
+		check_pipelined_head_flush_failure(server.Limits{})!
+	}
+}
+
+fn test_iocp_pipelined_head_steps_to_new_fd() ! {
+	$if windows {
 		check_pipelined_head_steps_to_new_fd(server.Limits{})!
 		check_pipelined_head_steps_to_new_fd(et_births_on)!
 	}

@@ -1,4 +1,3 @@
-// vtest build: !windows
 // core.Step.close: "whatever is in `res` is flushed, then the connection is
 // closed" (vanilla#171), and so is every other "append, then close" the worker
 // does itself. All the bytes must arrive, also when the socket cannot take
@@ -42,6 +41,7 @@ import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -342,7 +342,7 @@ fn cf_file(tag string) !os.File {
 	path := os.join_path(os.temp_dir(), 'vanilla_close_flush_${tag}_${os.getpid()}.bin')
 	os.write_file_array(path, []u8{len: cf_big_len, init: `f`})!
 	f := os.open(path)!
-	os.rm(path)!
+	testkit.remove_open(path, -1)!
 	return f
 }
 
@@ -363,10 +363,10 @@ fn cf_file_handler(file_fd int, head []u8, step core.Step, accepted &core.Counte
 }
 
 // cf_handoffs_wanted is the number of queue_file hand-offs the worker must
-// accept for `n` handler calls: the epoll worker (Linux) and the kqueue
-// worker (macOS, its only backend) take them, except in a tcc build, where
-// the slot is compiled inert. No other backend does (the IOBackend enum has
-// `epoll` on Linux only).
+// accept for `n` handler calls: the epoll worker (Linux) and the kqueue and
+// IOCP workers (the only backends of macOS and Windows) take them, except in a
+// tcc build, where the slot is compiled inert. No other backend does (the
+// IOBackend enum has `epoll` on Linux only).
 fn cf_handoffs_wanted(backend server.IOBackend, n i64) i64 {
 	$if tinyc {
 		return 0
@@ -376,7 +376,7 @@ fn cf_handoffs_wanted(backend server.IOBackend, n i64) i64 {
 			return n
 		}
 	}
-	$if macos {
+	$if macos || windows {
 		return n
 	}
 	return 0
@@ -1085,5 +1085,113 @@ fn test_kqueue_pipelined_resume_close() ! {
 fn test_kqueue_pipelined_resume_close_backpressure() ! {
 	$if macos {
 		check_pipelined_resume_close_backpressure(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_takeover_close_backpressure() ! {
+	$if windows {
+		$if tinyc {
+			eprintln('[test] takeover is inert under tcc; skipping')
+			return
+		}
+		check_takeover_close_backpressure(.iocp)!
+	}
+}
+
+fn test_iocp_resume_close() ! {
+	$if windows {
+		check_resume_close(.iocp)!
+	}
+}
+
+fn test_iocp_resume_close_backpressure() ! {
+	$if windows {
+		check_resume_close_backpressure(.iocp)!
+	}
+}
+
+fn test_iocp_resume_close_after_request_during_park() ! {
+	$if windows {
+		check_resume_close_after_request_during_park(.iocp)!
+	}
+}
+
+fn test_iocp_handler_close_backpressure() ! {
+	$if windows {
+		check_handler_close_backpressure(.iocp)!
+	}
+}
+
+fn test_iocp_handler_close_with_read_timeout() ! {
+	$if windows {
+		check_handler_close_with_read_timeout(.iocp)!
+	}
+}
+
+fn test_iocp_handler_close_file_backpressure() ! {
+	$if windows {
+		check_handler_close_file_backpressure(.iocp)!
+	}
+}
+
+fn test_iocp_close_serves_nothing_more() ! {
+	$if windows {
+		check_close_serves_nothing_more(.iocp)!
+	}
+}
+
+fn test_iocp_close_half_closed_peer() ! {
+	$if windows {
+		check_close_half_closed_peer(.iocp)!
+	}
+}
+
+fn test_iocp_error_close_behind_large_response() ! {
+	$if windows {
+		check_error_close_behind_large_response(.iocp)!
+	}
+}
+
+fn test_iocp_suspend_without_watch_flushes() ! {
+	$if windows {
+		check_suspend_without_watch_flushes(.iocp)!
+	}
+}
+
+fn test_iocp_half_close_with_partial_request() ! {
+	$if windows {
+		check_half_close_with_partial_request(.iocp)!
+	}
+}
+
+fn test_iocp_close_drops_pipelined_leftover() ! {
+	$if windows {
+		check_close_drops_pipelined_leftover(.iocp)!
+	}
+}
+
+fn test_iocp_close_with_partial_behind() ! {
+	$if windows {
+		check_close_with_partial_behind(.iocp)!
+	}
+}
+
+fn test_iocp_half_closed_peer_sleeps_while_parked() ! {
+	$if windows {
+		check_half_closed_peer_sleeps_while_parked(.iocp)!
+	}
+}
+
+fn test_iocp_pipelined_resume_close() ! {
+	$if windows {
+		check_pipelined_resume_close(.iocp)!
+	}
+}
+
+fn test_iocp_pipelined_resume_close_backpressure() ! {
+	$if windows {
+		check_pipelined_resume_close_backpressure(.iocp)!
 	}
 }

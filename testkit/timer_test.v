@@ -1,4 +1,3 @@
-// vtest build: !windows
 // testkit.timer_fd keeps one contract on every OS: 8 bytes to read per
 // expiration, nothing before it (EAGAIN when non-blocking), a repeat every
 // interval, and no expiration at all for a timer that was never armed.

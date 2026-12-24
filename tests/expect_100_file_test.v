@@ -1,4 +1,3 @@
-// vtest build: !windows
 // An interim 100 Continue must not land inside a core.queue_file body still
 // owed to an earlier response (vanilla#275 gap 1). The plain epoll worker
 // sends the pending region first, with sendfile(2), and holds the 100 until
@@ -19,8 +18,10 @@ import os
 import server
 import core
 import sync.stdatomic
+import testkit
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
@@ -41,7 +42,7 @@ fn ec_file(tag string, n int) !os.File {
 	path := os.join_path(os.temp_dir(), 'vanilla_expect100_${tag}_${os.getpid()}.bin')
 	os.write_file_array(path, []u8{len: n, init: `f`})!
 	f := os.open(path)!
-	os.rm(path)!
+	testkit.remove_open(path, -1)!
 	return f
 }
 
@@ -199,5 +200,19 @@ fn test_kqueue_expect_100_behind_file_region_same_write() ! {
 fn test_kqueue_expect_100_while_file_region_parked() ! {
 	$if macos {
 		check_expect_100_while_file_region_parked(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_expect_100_behind_file_region_same_write() ! {
+	$if windows {
+		check_expect_100_behind_file_region_same_write(.iocp)!
+	}
+}
+
+fn test_iocp_expect_100_while_file_region_parked() ! {
+	$if windows {
+		check_expect_100_while_file_region_parked(.iocp)!
 	}
 }

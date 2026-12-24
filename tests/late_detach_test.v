@@ -1,4 +1,3 @@
-// vtest build: !windows
 // A watch fd that a continuation closes, then steps away from (or times out
 // on), must not take a new client out of the worker's epoll set
 // (vanilla#337). The epoll runtime takes a watch fd it stops waiting on out of
@@ -44,17 +43,28 @@
 // fds are testkit signal fds (one end of a socketpair: macOS has no eventfd
 // and no timerfd), a fd that is readable at once stands for the 1 ms timer,
 // and "registered in the worker's event loop" is testkit.loop_has_fd.
+//
+// The IOCP worker (Windows) runs them too, but the pg_async one: pg_async does
+// not build there. A late detach would show there as a client whose requests
+// the worker takes for the stale watch's. The timer and the signal fds are as
+// on macOS (a pipe and a socketpair are sockets there). Windows keeps the free
+// numbers of each CPU apart and gives the one freed last first, hence
+// testkit.one_cpu.
 module main
 
-import os
 import core
 import server
-import pg_async
 import sync.stdatomic
 import testkit
 import time
 import vtest
 
+$if !windows {
+	import os
+	import pg_async
+}
+
+#flag windows -I @VMODROOT/testkit/windows
 #include <fcntl.h>
 #include <sys/socket.h>
 
@@ -474,6 +484,7 @@ fn report(name string, still bool) {
 }
 
 fn start(backend server.IOBackend, cfg server.ServerConfig) &vtest.Harness {
+	testkit.one_cpu()
 	return vtest.start(server.ServerConfig{
 		...cfg
 		io_multiplexing: backend
@@ -560,10 +571,17 @@ fn check_background_continuation_closing_its_fd(backend server.IOBackend) {
 		h.stop()
 	}
 	assert wait_for(&rp.shared_fd, 0), 'the background watch was not armed'
+	c0 := tcp_socket()
 	socks := tcp_sockets(victims) // before the continuation frees its number
 	defer {
+		C.close(c0)
 		close_all(socks)
 	}
+	// A client first, as in the other cases: on Windows a thread's first
+	// accept() opens handles of its own, and one would take the freed number.
+	tcp_connect(c0, h.port())
+	send_str(c0, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert read_until(c0, ok_resp.len) == ok_resp
 	testkit.signal_fd_fire(int(stdatomic.load_i64(&rp.shared_fd))) // the background watch fires
 	assert wait_go(), 'the background continuation never ran'
 	clients := connect_until_reused(h.port(), socks)
@@ -710,190 +728,192 @@ fn check_step_away_from_an_app_socket_on_the_listener_port(backend server.IOBack
 
 // ── pg_async: a re-dial in a continuation that steps away ───────────────────
 
-const redialed_resp = 'HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\nredialed'
+$if !windows {
+	const redialed_resp = 'HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\nredialed'
 
-struct FakePg {
-mut:
-	proc &os.Process = unsafe { nil }
-	port int
-}
-
-// start_fake_pg launches tests/testdata/fake_pg.py on an ephemeral port, or
-// returns none (the test then skips) when python3 is not installed. With
-// VANILLA_REQUIRE_FAKE_PG set (CI) a missing python3 is a failure instead.
-fn start_fake_pg() ?FakePg {
-	python := os.find_abs_path_of_executable('python3') or {
-		if os.getenv('VANILLA_REQUIRE_FAKE_PG') != '' {
-			// CI: the case must run (as testkit.fake_pg_available has it).
-			panic('VANILLA_REQUIRE_FAKE_PG is set but python3 is not on PATH')
-		}
-		eprintln('late_detach pg case: python3 not found, skipping')
-		return none
+	struct FakePg {
+	mut:
+		proc &os.Process = unsafe { nil }
+		port int
 	}
-	script := os.join_path(os.dir(@FILE), 'testdata', 'fake_pg.py')
-	port_file := os.join_path(os.vtmp_dir(), 'vanilla_fake_pg_${os.getpid()}_${time.sys_mono_now()}.port')
-	mut p := os.new_process(python)
-	p.set_args([script, port_file, '120'])
-	p.run()
-	for _ in 0 .. 1000 {
-		if os.exists(port_file) {
-			port := (os.read_file(port_file) or { '' }).trim_space().int()
-			os.rm(port_file) or {}
-			if port > 0 {
-				return FakePg{
-					proc: p
-					port: port
+
+	// start_fake_pg launches tests/testdata/fake_pg.py on an ephemeral port, or
+	// returns none (the test then skips) when python3 is not installed. With
+	// VANILLA_REQUIRE_FAKE_PG set (CI) a missing python3 is a failure instead.
+	fn start_fake_pg() ?FakePg {
+		python := os.find_abs_path_of_executable('python3') or {
+			if os.getenv('VANILLA_REQUIRE_FAKE_PG') != '' {
+				// CI: the case must run (as testkit.fake_pg_available has it).
+				panic('VANILLA_REQUIRE_FAKE_PG is set but python3 is not on PATH')
+			}
+			eprintln('late_detach pg case: python3 not found, skipping')
+			return none
+		}
+		script := os.join_path(os.dir(@FILE), 'testdata', 'fake_pg.py')
+		port_file := os.join_path(os.vtmp_dir(), 'vanilla_fake_pg_${os.getpid()}_${time.sys_mono_now()}.port')
+		mut p := os.new_process(python)
+		p.set_args([script, port_file, '120'])
+		p.run()
+		for _ in 0 .. 1000 {
+			if os.exists(port_file) {
+				port := (os.read_file(port_file) or { '' }).trim_space().int()
+				os.rm(port_file) or {}
+				if port > 0 {
+					return FakePg{
+						proc: p
+						port: port
+					}
 				}
 			}
+			if !p.is_alive() {
+				break
+			}
+			time.sleep(10 * time.millisecond)
 		}
-		if !p.is_alive() {
-			break
+		p.signal_kill()
+		p.wait()
+		panic('fake_pg.py did not start')
+	}
+
+	fn (mut f FakePg) stop() {
+		f.proc.signal_kill()
+		f.proc.wait()
+		f.proc.close()
+	}
+
+	// redial_password is the pool's password_fn. During the re-dial of the lost
+	// connection it runs after redial_start closed the old socket and before it
+	// makes the new one: the choreography runs there.
+	fn redial_password() !string {
+		if stdatomic.load_i64(&rp.redial) == 1 {
+			mut p := unsafe { rp }
+			stdatomic.store_i64(&p.redial, 0)
+			choreograph(freed(), loop_fd())
 		}
-		time.sleep(10 * time.millisecond)
+		return 'secret'
 	}
-	p.signal_kill()
-	p.wait()
-	panic('fake_pg.py did not start')
-}
 
-fn (mut f FakePg) stop() {
-	f.proc.signal_kill()
-	f.proc.wait()
-	f.proc.close()
-}
+	fn make_redial_pool() voidptr {
+		cfg := pg_async.ConnConfig{
+			host:        '127.0.0.1'
+			port:        os.getenv('VANILLA_FAKE_PG_PORT').int()
+			user:        'u'
+			password_fn: redial_password
+			database:    'd'
+		}
+		pool := pg_async.new_pool(cfg, 2) or { panic('pool bring-up failed: ${err}') }
+		return voidptr(pool)
+	}
 
-// redial_password is the pool's password_fn. During the re-dial of the lost
-// connection it runs after redial_start closed the old socket and before it
-// makes the new one: the choreography runs there.
-fn redial_password() !string {
-	if stdatomic.load_i64(&rp.redial) == 1 {
-		mut p := unsafe { rp }
-		stdatomic.store_i64(&p.redial, 0)
-		choreograph(freed(), loop_fd())
-	}
-	return 'secret'
-}
-
-fn make_redial_pool() voidptr {
-	cfg := pg_async.ConnConfig{
-		host:        '127.0.0.1'
-		port:        os.getenv('VANILLA_FAKE_PG_PORT').int()
-		user:        'u'
-		password_fn: redial_password
-		database:    'd'
-	}
-	pool := pg_async.new_pool(cfg, 2) or { panic('pool bring-up failed: ${err}') }
-	return voidptr(pool)
-}
-
-// pg_handle parks on connection 0 with a query the fake answers by
-// terminating the backend (FATAL 57P01, then close).
-fn pg_handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
-	if !(req.len > 9 && req[5] == `r`) { // GET /redial
-		core.append_str(mut out, ok_resp)
-		return .done
-	}
-	mut pool := unsafe { &pg_async.PgPool(worker_state) }
-	idx := pool.acquire() or {
-		core.append_str(mut out, error_resp)
-		return .done
-	}
-	mut conn := pool.conn(idx)
-	if !conn.async_submit('select fatal', []?[]u8{}) {
-		pool.release(idx)
-		core.append_str(mut out, error_resp)
-		return .done
-	}
-	conn.async_flush() or {}
-	event_loop.watch_fd_persistent(pool.fd(idx), .readable, on_lost, unsafe { nil })
-	return .suspend
-}
-
-// on_lost finds the connection lost, hands it back and runs the request on
-// another one: acquire() re-dials the lost one first, closing its socket.
-fn on_lost(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
-	mut pool := unsafe { &pg_async.PgPool(worker_state) }
-	idx := pool.idx_of_fd(ready_fd) or { return .close }
-	mut conn := pool.conn(idx)
-	poll := conn.async_on_readable() or {
-		pool.release(idx)
-		mut p := unsafe { rp }
-		stdatomic.store_i64(&p.freed, ready_fd)
-		stdatomic.store_i64(&p.loop_fd, event_loop.loop_fd)
-		stdatomic.store_i64(&p.redial, 1)
-		next := pool.acquire() or {
+	// pg_handle parks on connection 0 with a query the fake answers by
+	// terminating the backend (FATAL 57P01, then close).
+	fn pg_handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+		if !(req.len > 9 && req[5] == `r`) { // GET /redial
+			core.append_str(mut out, ok_resp)
+			return .done
+		}
+		mut pool := unsafe { &pg_async.PgPool(worker_state) }
+		idx := pool.acquire() or {
 			core.append_str(mut out, error_resp)
 			return .done
 		}
-		mut c := pool.conn(next)
-		if !c.async_submit('select 7', []?[]u8{}) {
-			pool.release(next)
+		mut conn := pool.conn(idx)
+		if !conn.async_submit('select fatal', []?[]u8{}) {
+			pool.release(idx)
 			core.append_str(mut out, error_resp)
 			return .done
 		}
-		c.async_flush() or {}
-		event_loop.watch_fd_persistent(pool.fd(next), .readable, on_second, unsafe { nil })
+		conn.async_flush() or {}
+		event_loop.watch_fd_persistent(pool.fd(idx), .readable, on_lost, unsafe { nil })
 		return .suspend
 	}
-	if !poll.ready {
-		event_loop.watch_fd_persistent(ready_fd, .readable, on_lost, unsafe { nil })
-		return .suspend
-	}
-	pool.release(idx) // a reply instead of the FATAL
-	core.append_str(mut out, error_resp)
-	return .done
-}
 
-fn on_second(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
-	mut pool := unsafe { &pg_async.PgPool(worker_state) }
-	idx := pool.idx_of_fd(ready_fd) or { return .close }
-	mut conn := pool.conn(idx)
-	poll := conn.async_on_readable() or {
-		pool.release(idx)
+	// on_lost finds the connection lost, hands it back and runs the request on
+	// another one: acquire() re-dials the lost one first, closing its socket.
+	fn on_lost(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+		mut pool := unsafe { &pg_async.PgPool(worker_state) }
+		idx := pool.idx_of_fd(ready_fd) or { return .close }
+		mut conn := pool.conn(idx)
+		poll := conn.async_on_readable() or {
+			pool.release(idx)
+			mut p := unsafe { rp }
+			stdatomic.store_i64(&p.freed, ready_fd)
+			stdatomic.store_i64(&p.loop_fd, event_loop.loop_fd)
+			stdatomic.store_i64(&p.redial, 1)
+			next := pool.acquire() or {
+				core.append_str(mut out, error_resp)
+				return .done
+			}
+			mut c := pool.conn(next)
+			if !c.async_submit('select 7', []?[]u8{}) {
+				pool.release(next)
+				core.append_str(mut out, error_resp)
+				return .done
+			}
+			c.async_flush() or {}
+			event_loop.watch_fd_persistent(pool.fd(next), .readable, on_second, unsafe { nil })
+			return .suspend
+		}
+		if !poll.ready {
+			event_loop.watch_fd_persistent(ready_fd, .readable, on_lost, unsafe { nil })
+			return .suspend
+		}
+		pool.release(idx) // a reply instead of the FATAL
 		core.append_str(mut out, error_resp)
 		return .done
 	}
-	if !poll.ready {
-		event_loop.watch_fd_persistent(ready_fd, .readable, on_second, unsafe { nil })
-		return .suspend
-	}
-	pool.release(idx)
-	core.append_str(mut out, redialed_resp)
-	return .done
-}
 
-fn check_redial_in_a_continuation_that_steps_away(backend server.IOBackend) {
-	mut fake := start_fake_pg() or { return }
-	defer {
-		fake.stop()
+	fn on_second(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+		mut pool := unsafe { &pg_async.PgPool(worker_state) }
+		idx := pool.idx_of_fd(ready_fd) or { return .close }
+		mut conn := pool.conn(idx)
+		poll := conn.async_on_readable() or {
+			pool.release(idx)
+			core.append_str(mut out, error_resp)
+			return .done
+		}
+		if !poll.ready {
+			event_loop.watch_fd_persistent(ready_fd, .readable, on_second, unsafe { nil })
+			return .suspend
+		}
+		pool.release(idx)
+		core.append_str(mut out, redialed_resp)
+		return .done
 	}
-	os.setenv('VANILLA_FAKE_PG_PORT', fake.port.str(), true)
-	rp_reset(true)
-	mut h := start(backend, server.ServerConfig{
-		handler:    pg_handle
-		make_state: make_redial_pool
-	})
-	defer {
-		h.stop()
+
+	fn check_redial_in_a_continuation_that_steps_away(backend server.IOBackend) {
+		mut fake := start_fake_pg() or { return }
+		defer {
+			fake.stop()
+		}
+		os.setenv('VANILLA_FAKE_PG_PORT', fake.port.str(), true)
+		rp_reset(true)
+		mut h := start(backend, server.ServerConfig{
+			handler:    pg_handle
+			make_state: make_redial_pool
+		})
+		defer {
+			h.stop()
+		}
+		c1 := tcp_socket()
+		socks := tcp_sockets(victims)
+		defer {
+			C.close(c1)
+			close_all(socks)
+		}
+		tcp_connect(c1, h.port())
+		send_str(c1, 'GET /redial HTTP/1.1\r\nHost: x\r\n\r\n')
+		assert wait_go(), 'the re-dial never reached password_fn'
+		clients := connect_until_reused(h.port(), socks)
+		r1 := read_until(c1, redialed_resp.len)
+		still := testkit.loop_has_fd(loop_fd(), freed())
+		report('pg re-dial, socket closed', still)
+		served := all_served('pg re-dial, socket closed', clients)
+		assert reused(), 'interleaving not reached: no client got the freed number'
+		assert r1 == redialed_resp
+		assert still, 'a late EPOLL_CTL_DEL took the client on fd ${freed()} out of the worker epoll'
+		assert served, 'a client was never served'
 	}
-	c1 := tcp_socket()
-	socks := tcp_sockets(victims)
-	defer {
-		C.close(c1)
-		close_all(socks)
-	}
-	tcp_connect(c1, h.port())
-	send_str(c1, 'GET /redial HTTP/1.1\r\nHost: x\r\n\r\n')
-	assert wait_go(), 'the re-dial never reached password_fn'
-	clients := connect_until_reused(h.port(), socks)
-	r1 := read_until(c1, redialed_resp.len)
-	still := testkit.loop_has_fd(loop_fd(), freed())
-	report('pg re-dial, socket closed', still)
-	served := all_served('pg re-dial, socket closed', clients)
-	assert reused(), 'interleaving not reached: no client got the freed number'
-	assert r1 == redialed_resp
-	assert still, 'a late EPOLL_CTL_DEL took the client on fd ${freed()} out of the worker epoll'
-	assert served, 'a client was never served'
 }
 
 // --- kqueue (macOS) ----------------------------------------------------------
@@ -945,6 +965,50 @@ fn test_kqueue_step_away_from_an_app_socket_on_the_listener_port() {
 fn test_kqueue_redial_in_a_continuation_that_steps_away() {
 	$if macos {
 		check_redial_in_a_continuation_that_steps_away(unsafe { server.IOBackend(0) })
+	}
+}
+
+// --- iocp (Windows) ---------------------------------------------------------
+
+fn test_iocp_step_away_keeping_the_fd_open() {
+	$if windows {
+		check_step_away_keeping_the_fd_open(.iocp)
+	}
+}
+
+fn test_iocp_step_away_after_closing_the_fd() {
+	$if windows {
+		check_step_away_after_closing_the_fd(.iocp)
+	}
+}
+
+fn test_iocp_timed_out_continuation_closing_its_fd() {
+	$if windows {
+		check_timed_out_continuation_closing_its_fd(.iocp)
+	}
+}
+
+fn test_iocp_background_continuation_closing_its_fd() {
+	$if windows {
+		check_background_continuation_closing_its_fd(.iocp)
+	}
+}
+
+fn test_iocp_last_queued_continuation_closing_its_fd() {
+	$if windows {
+		check_last_queued_continuation_closing_its_fd(.iocp)
+	}
+}
+
+fn test_iocp_tombstone_continuation_closing_its_fd() {
+	$if windows {
+		check_tombstone_continuation_closing_its_fd(.iocp)
+	}
+}
+
+fn test_iocp_step_away_from_an_app_socket_on_the_listener_port() {
+	$if windows {
+		check_step_away_from_an_app_socket_on_the_listener_port(.iocp)
 	}
 }
 

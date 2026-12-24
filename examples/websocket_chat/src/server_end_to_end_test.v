@@ -1,16 +1,18 @@
 module main
 
-// The chat end to end on the epoll worker (Linux) and the kqueue worker
-// (macOS), vanilla#230, with raw WebSocket clients: two members on different workers talk both ways; the
-// keepalive pings through wake_after and closes a peer that never answers
-// (1001); a member that leaves is gone from the room (.closed), and a message
-// sent after that reaches only those still there. Takeover is inert under
-// tcc (#173): these run with gcc / clang.
+// The chat end to end on the epoll worker (Linux), the kqueue worker (macOS)
+// and the IOCP worker (Windows), vanilla#230, with raw WebSocket clients: two
+// members on different workers talk both ways; the keepalive pings through
+// wake_after and closes a peer that never answers (1001); a member that leaves
+// is gone from the room (.closed), and a message sent after that reaches only
+// those still there. Takeover is inert under tcc (#173): these run with gcc /
+// clang.
 import socket
 import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 

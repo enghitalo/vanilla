@@ -18,8 +18,8 @@ and refreshes it lazily, when a request sees the second has changed (see
 v -prod run examples/date_header/src
 ```
 
-It listens on `:3000` (set in [main.v](src/main.v)), on epoll on Linux and
-kqueue on macOS. Every method and path gets the same reply:
+It listens on `:3000` (set in [main.v](src/main.v)), on epoll on Linux, kqueue
+on macOS and IOCP on Windows. Every method and path gets the same reply:
 
 ```sh
 curl -i localhost:3000/
@@ -75,7 +75,7 @@ ok
 | Refresh | a ticker thread, every ~1 s | lazily, by the first request in a new second |
 | Per-request work | one atomic load + copy | one `time.unix_now()` + copy |
 | Freshness | up to ~1 s behind (sleep-paced, not aligned to the second) | always the current second |
-| Backends | epoll, kqueue | epoll (Linux) only |
+| Backends | epoll, kqueue, IOCP | epoll (Linux) only |
 
 Both servers polled side by side every half second:
 

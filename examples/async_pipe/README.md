@@ -77,9 +77,10 @@ Connection: close
 - **`.readable`, not `EPOLLIN`.** `core.WatchInterest` is portable: each
   backend maps `.readable` / `.writable` to its own flag (epoll
   `EPOLLIN`/`EPOLLOUT`, kqueue `EVFILT_READ`/`EVFILT_WRITE`). The poll
-  backend (`-d vanilla_poll`) and the Windows IOCP worker have no watch
-  reactor, so there a `.suspend` drops the connection (HTTPS has one: it runs
-  on the epoll worker); the test is built everywhere but Windows.
+  backend (`-d vanilla_poll`) has no watch reactor, so there a `.suspend` drops
+  the connection. The Windows IOCP worker has one, but it watches sockets
+  only, and a pipe is none: this example does not build there.
+  [examples/auth](../auth/) parks on a pair of connected sockets instead.
 - **Routing in place.** `route_is` compares the path bytes up to the first
   `?` without copying the request; the replies are consts appended with
   `core.append_str`
