@@ -162,15 +162,20 @@ from a handler that takes the preface over, as this one does.
 - **Pooled connection state.** Under `-gc none` nothing is freed, so state
   allocated for each connection would grow the process with every client that
   comes and goes. `make_state` gives each worker a pool (`Worker`): the
-  preface takes a `BridgeState` from it (`take_bridge` resets it,
-  `ServerConn.reset` included), and the connection's `.closed` wake, its last
-  call on every close path, gives it back (`bridge_event`). Once a worker has
-  seen its peak of concurrent connections, a new one allocates nothing.
+  preface takes a `BridgeState` from it (`take_bridge`), and the connection's
+  `.closed` wake, its last call on every close path, resets it
+  (`ServerConn.reset` included) and gives it back (`bridge_event`). Once a
+  worker has seen its peak of concurrent connections, a new one allocates
+  nothing. A buffer that a large body grew past 16 KiB is freed, not pooled.
 - **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
   naming the last stream the server will answer (RFC 9113 §6.8). The open
   streams finish, a parked one included, and the connection closes after them;
   a stream the client opened before it read the GOAWAY is refused, so it can
-  be retried elsewhere.
+  be retried elsewhere. `Server.shutdown()` itself waits for running handlers
+  and parked streams, not for a response the client's flow-control window
+  still holds back, nor for a request body still arriving: a process that
+  exits right after it can cut those short
+  ([#141](https://github.com/enghitalo/vanilla/issues/141)).
 - **Static parts are consts.** The HTTP/1.1 responses are `const`s; the echo
   head is framed with `core.append_str` and `write_int` (a `strconv.write_dec`
   into a stack scratch) ([BEST_PRACTICES §3b](../../docs/BEST_PRACTICES.md#3b-dynamic-responses--append-parts-straight-into-out)).

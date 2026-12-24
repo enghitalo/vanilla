@@ -55,14 +55,14 @@ fn churn_request() []u8 {
 	return b
 }
 
-// churn_has reports whether buf[..n] holds churn_body, without allocating.
+// churn_has reports whether buf[..n] holds want, without allocating.
 @[direct_array_access]
-fn churn_has(buf []u8, n int) bool {
-	m := churn_body.len
+fn churn_has(buf []u8, n int, want string) bool {
+	m := want.len
 	for i := 0; i + m <= n; i++ {
 		mut hit := true
 		for j in 0 .. m {
-			if buf[i + j] != churn_body[j] {
+			if buf[i + j] != want[j] {
 				hit = false
 				break
 			}
@@ -74,9 +74,9 @@ fn churn_has(buf []u8, n int) bool {
 	return false
 }
 
-// churn_one connects to 127.0.0.1:port, sends the opening, reads until the
-// answer's body arrived, and closes.
-fn churn_one(port int, req []u8, mut buf []u8) bool {
+// churn_one connects to 127.0.0.1:port, sends req, reads until `want`
+// arrived, and closes.
+fn churn_one(port int, req []u8, want string, mut buf []u8) bool {
 	fd := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
 	if fd < 0 {
 		return false
@@ -105,44 +105,94 @@ fn churn_one(port int, req []u8, mut buf []u8) bool {
 			return false
 		}
 		got += n
-		if churn_has(buf, got) {
+		if churn_has(buf, got, want) {
 			return true
 		}
 	}
 	return false
 }
 
-fn test_h2_connection_churn_allocates_nothing() ! {
+// churn_grown is how much the heap grows over `conns` connections that each
+// send req and wait for `want`, after a warm-up.
+fn churn_grown(req []u8, want string, conns int) !i64 {
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: .epoll
+		handler:         handle
+		make_state:      make_worker
+		workers:         2
+	})!
+	defer {
+		h.stop()
+	}
+	mut buf := []u8{len: 4096}
+	for _ in 0 .. 200 {
+		assert churn_one(h.port(), req, want, mut buf), 'warm-up connection failed'
+	}
+	before := churn_heap()
+	for _ in 0 .. conns {
+		assert churn_one(h.port(), req, want, mut buf), 'connection failed'
+	}
+	return churn_heap() - before
+}
+
+// churn_measures: takeover is inert under tcc, a collector frees what a
+// connection leaks, and ThreadSanitizer's allocator hides from mallinfo2.
+fn churn_measures() bool {
 	$if tinyc {
-		return // takeover is inert under tcc
+		return false
 	}
 	$if gcboehm ? {
-		return // a collector frees what a connection leaks
+		return false
 	}
 	$if race ? {
-		return // ThreadSanitizer's allocator replaces malloc, and mallinfo2 does not see it
+		return false
 	}
-	$if linux {
-		mut h := vtest.start(server.ServerConfig{
-			io_multiplexing: .epoll
-			handler:         handle
-			make_state:      make_worker
-			workers:         2
-		})!
-		defer {
-			h.stop()
-		}
-		req := churn_request()
-		mut buf := []u8{len: 4096}
-		for _ in 0 .. 200 {
-			assert churn_one(h.port(), req, mut buf), 'warm-up connection failed'
-		}
-		conns := 2000
-		before := churn_heap()
-		for _ in 0 .. conns {
-			assert churn_one(h.port(), req, mut buf), 'connection failed'
-		}
-		grown := churn_heap() - before
-		assert grown < 128 * 1024, '${conns} h2 connections grew the heap by ${grown} bytes'
+	return true
+}
+
+fn test_h2_connection_churn_allocates_nothing() ! {
+	if !churn_measures() {
+		return
 	}
+	grown := churn_grown(churn_request(), churn_body, 2000)!
+	assert grown < 128 * 1024, '2000 h2 connections grew the heap by ${grown} bytes'
+}
+
+// The preface as an HTTP/2 request, 20 streams of it on each connection: each
+// is refused without a state of its own.
+fn test_prefaces_over_http2_allocate_nothing() ! {
+	if !churn_measures() {
+		return
+	}
+	mut req := []u8{}
+	req << http2.preface
+	http2.write_settings(mut req, [])
+	mut block := []u8{}
+	http2.encode_literal(mut block, ':method', 'PRI')
+	http2.encode_literal(mut block, ':scheme', 'http')
+	http2.encode_literal(mut block, ':path', '*')
+	for i in 0 .. 20 {
+		http2.write_frame_header(mut req, .headers, http2.flag_end_headers | http2.flag_end_stream,
+			u32(2 * i + 1), block.len)
+		req << block
+	}
+	opening := churn_request()
+	first := http2.preface.len + http2.frame_header_len // its own preface and SETTINGS
+	mut get := opening[first..].clone()
+	get[8] = 41 // on stream 41, after the refused ones
+	req << get
+	grown := churn_grown(req, churn_body, 500)!
+	assert grown < 128 * 1024, '500 connections grew the heap by ${grown} bytes'
+}
+
+// A preface that announces a body too large to buffer: the worker streams the
+// body and takes no connection over, so the state goes straight back.
+fn test_prefaces_with_a_streamed_body_allocate_nothing() ! {
+	if !churn_measures() {
+		return
+	}
+	mut req := 'PRI * HTTP/2.0\r\nContent-Length: 2000000\r\n\r\n'.bytes()
+	req << []u8{len: 9000, init: `x`}
+	grown := churn_grown(req, '501 Not Implemented', 500)!
+	assert grown < 128 * 1024, '500 connections grew the heap by ${grown} bytes'
 }

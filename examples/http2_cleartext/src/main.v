@@ -119,14 +119,20 @@ fn handle(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event
 		// with the server preface if this worker can actually flip the mode.
 		mut bridge := take_bridge(worker_state)
 		if !core.queue_takeover(http2_takeover_conn, voidptr(bridge)) {
-			give_back_bridge(worker_state, bridge) // never handed out
+			give_back_bridge(worker_state, mut bridge) // never handed out
 			core.append_str(mut res, cannot_takeover_response)
 			return .close
 		}
 		// The connection's close gives its state back (#269): the wake fn's
-		// .closed is its last call, on every close path. Every worker that can
-		// take a connection over can subscribe it.
-		event_loop.subscribe(bridge_event, voidptr(bridge))
+		// .closed is its last call, on every close path. Where it cannot
+		// subscribe, the worker does not take the connection over either: a
+		// preface with a body so large that the worker streams it.
+		if event_loop.subscribe(bridge_event, voidptr(bridge)).is_nil() {
+			core.take_queued_takeover()
+			give_back_bridge(worker_state, mut bridge)
+			core.append_str(mut res, cannot_takeover_response)
+			return .close
+		}
 		bridge.conn.write_server_preface(mut res)
 		return .done
 	}
@@ -225,10 +231,14 @@ fn main() {
 		serve_https(backend) or { println('no HTTPS listener: ${err}') }
 	}
 	mut srv := server.new_server(server.ServerConfig{
-		port:            3000
-		io_multiplexing: backend
-		handler:         handle
-		make_state:      make_worker
+		port:                 3000
+		io_multiplexing:      backend
+		handler:              handle
+		make_state:           make_worker
+		// A subscribed connection that has this much unsent is closed when its
+		// wake fn runs (bridge_event). An h2 connection's unsent bytes are
+		// responses, not pushes: the bound every connection has.
+		push_watermark_bytes: core.max_pending_write_bytes
 	})!
 	println('HTTP/2 (cleartext, prior knowledge) + HTTP/1.1 on http://localhost:3000')
 	println('  curl --http2-prior-knowledge http://localhost:3000/')
