@@ -568,3 +568,35 @@ fn test_shutdown_waits_for_a_half_received_header_block() {
 	assert step == .close
 	assert split_frames(answer).last().payload.bytestr() == 'hello over one handler\n'
 }
+
+// A connection that closes while its stream waits on a caller-owned fd keeps
+// its state out of the pool: the worker still wakes it for the reply due.
+fn test_a_state_parked_on_a_shared_fd_is_not_pooled() {
+	w := make_worker()
+	mut closed := core.EventLoop{
+		reason: .closed
+	}
+	mut out := []u8{}
+	for shared in [true, false] {
+		mut b := take_bridge(w)
+		mut capture := WatchCapture{}
+		mut app_loop := core.EventLoop{
+			reactor:  unsafe { voidptr(&capture) }
+			register: capture_register
+		}
+		if shared {
+			app_loop.watch_fd_persistent(9, .readable, finish_slow, unsafe { nil })
+		} else {
+			app_loop.watch_fd(9, .readable, finish_slow, unsafe { nil })
+		}
+		mut engine := WatchCapture{}
+		mut el := core.EventLoop{
+			reactor:  unsafe { voidptr(&engine) }
+			register: capture_register
+		}
+		assert bridge_park(mut b, 1, capture, mut out, mut el)
+		bridge_event(mut out, -1, false, voidptr(b), w, mut closed)
+		again := take_bridge(w)
+		assert (voidptr(again) == voidptr(b)) == !shared
+	}
+}

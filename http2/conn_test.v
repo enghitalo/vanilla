@@ -1058,3 +1058,21 @@ fn test_goaway_keeps_its_last_stream() {
 	assert last.fh.type_ == .goaway
 	assert last.payload[..4] == [u8(0), 0, 0, 1]
 }
+
+// A malformed request is reset at once, and its client may never end it: it
+// does not keep a connection that is going away open.
+fn test_a_malformed_stream_is_not_an_open_one() {
+	mut c := new_server_conn()
+	handshake(mut c)
+	mut block := []u8{}
+	encode_indexed(mut block, 2) // :method alone
+	mut input := []u8{}
+	write_frame_header(mut input, .headers, flag_end_headers, 1, block.len)
+	input << block
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	_, closing := c.consume(input, mut out, mut reqs)
+	assert !closing && reqs.len == 0
+	assert frames_of(out).last().fh.type_ == .rst_stream
+	assert c.open_streams() == 0
+}

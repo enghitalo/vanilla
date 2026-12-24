@@ -129,13 +129,17 @@ const kept_buffer_bytes = 16 * 1024
 
 // clear_buffer empties buf for the next connection. It keeps its capacity,
 // unless a large message grew it past kept_buffer_bytes: a pooled state would
-// otherwise hold the largest body it has ever seen for good.
+// otherwise hold the largest body it has ever seen for good. The buffer then
+// frees each block it outgrows (.noslices), which V otherwise leaves to the
+// collector: under -gc none, every large message would leak its growth. So
+// nothing may view buf across an append.
 pub fn clear_buffer(mut buf []u8) {
 	if buf.cap > kept_buffer_bytes {
 		unsafe { buf.free() }
 		buf = []u8{}
 	}
 	buf.clear()
+	unsafe { buf.flags.set(.noslices) }
 }
 
 // new_server_conn returns a fresh connection state (heap — it must outlive
@@ -197,6 +201,7 @@ fn clear_fields(mut fields []HeaderField) {
 		fields = []HeaderField{}
 	}
 	fields.clear()
+	unsafe { fields.flags.set(.noslices) }
 }
 
 // goaway appends a GOAWAY naming the last stream this connection processes:
@@ -225,9 +230,16 @@ pub fn (c &ServerConn) refuses(stream_id u32) bool {
 
 // open_streams is how many streams still await the end of their request or of
 // their response: one parked on flow control counts, and so does one whose
-// header block is still arriving.
+// header block is still arriving. A malformed one, already reset, does not:
+// its client may never send anything on it again. Walks the stream table.
 pub fn (c &ServerConn) open_streams() int {
-	return if c.hdr_expecting && !c.hdr_trailers { c.streams.len + 1 } else { c.streams.len }
+	mut n := if c.hdr_expecting && !c.hdr_trailers { 1 } else { 0 }
+	for i in 0 .. stream_slots {
+		if c.streams.ids[i] != 0 && !c.streams.vals[i].rejected {
+			n++
+		}
+	}
+	return n
 }
 
 // write_server_preface appends the server connection preface — the SETTINGS
@@ -597,14 +609,19 @@ fn (mut c ServerConn) finish_header_block(mut out []u8, mut reqs []Http2Request)
 // hdr_bytes, sized before the first copy so it never reallocates under the
 // fields pointing into it, and each field is re-pointed at its copy. Both
 // buffers are retained across the pooled StreamState's lives, so this
-// allocates nothing in steady state.
+// allocates nothing in steady state, and frees what it outgrows.
 fn (mut s StreamState) store_headers(fields []HeaderField) {
 	mut total := 0
 	for f in fields {
 		total += f.name.len + f.value.len
 	}
 	if s.hdr_bytes.cap < total {
+		unsafe { s.hdr_bytes.free() }
 		s.hdr_bytes = []u8{cap: total}
+	}
+	if s.headers.cap < fields.len {
+		unsafe { s.headers.free() }
+		s.headers = []HeaderField{cap: fields.len}
 	}
 	for f in fields {
 		name := s.hdr_copy(f.name)
@@ -639,10 +656,18 @@ fn (mut c ServerConn) complete_stream(stream_id u32, mut out []u8, mut reqs []Ht
 		c.release_stream(stream_id)
 		return
 	}
+	mut headers := unsafe { s.headers }
+	mut body := unsafe { s.body }
+	unsafe {
+		// The stream's buffers free what they outgrow (clear_buffer): a
+		// caller that appends to its request must not.
+		headers.flags.clear(.noslices)
+		body.flags.clear(.noslices)
+	}
 	reqs << Http2Request{
 		stream_id: stream_id
-		headers:   s.headers
-		body:      s.body
+		headers:   headers
+		body:      body
 	}
 }
 
