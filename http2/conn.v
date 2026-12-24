@@ -34,9 +34,9 @@ import core
 // stream, so copy anything that must outlive it.
 pub struct Http2Request {
 pub:
-	stream_id u32
-	headers   []HeaderField
-	body      []u8
+	stream_id u32           // the stream to answer on
+	headers   []HeaderField // pseudo-headers first, then the regular fields, as sent
+	body      []u8          // the DATA payloads, reassembled
 }
 
 // max_concurrent_streams is advertised in the server preface SETTINGS and
@@ -128,22 +128,63 @@ pub fn new_server_conn() &ServerConn {
 	}
 }
 
+// reset returns the connection state to what new_server_conn gives, for a new
+// connection, keeping every buffer it grew: the stream table, the retired
+// StreamStates and their buffers, the HPACK decoder's table and arena, the
+// header-block scratch. A server that keeps ServerConns in a per-worker pool
+// (#269) resets one when it takes it, so a connection allocates nothing once
+// the pool is warm. Open streams are retired too: whatever referenced their
+// headers and bodies is gone with the old connection.
+pub fn (mut c ServerConn) reset() {
+	c.streams.ids_into(mut c.iter_ids)
+	for id in c.iter_ids {
+		c.release_stream(id)
+	}
+	c.iter_ids.clear()
+	c.dec.reset()
+	c.preface_seen = false
+	c.last_stream = 0
+	c.scratch_fields.clear()
+	c.hdr_expecting = false
+	c.hdr_stream = 0
+	c.hdr_end_stream = false
+	c.hdr_refused = false
+	c.hdr_trailers = false
+	c.hdr_malformed = false
+	c.hdr_block.clear()
+	c.peer_max_frame = default_max_frame_size
+	c.init_send_window = i64(default_window_size)
+	c.conn_send_window = i64(default_window_size)
+	c.conn_recv_window = i64(default_window_size)
+}
+
+// last_stream_id is the highest stream id the client has opened on this
+// connection: the one a GOAWAY of the server names as the last it processes
+// (RFC 9113 §6.8).
+pub fn (c &ServerConn) last_stream_id() u32 {
+	return c.last_stream
+}
+
 // write_server_preface appends the server connection preface — the SETTINGS
 // frame RFC 9113 §3.4 requires as the server's first bytes. The upgrade
 // handler appends this as its "switching response" when queueing the
 // takeover, so it is flushed before any client frame is answered.
 pub fn (mut c ServerConn) write_server_preface(mut out []u8) {
-	write_settings(mut out, [
-		Setting{
-			id:  setting_max_concurrent_streams
-			val: u32(max_concurrent_streams)
-		},
-		Setting{
-			id:  setting_header_table_size
-			val: u32(hpack_default_table_size)
-		},
-	])
+	write_settings(mut out, server_settings)
 }
+
+// server_settings is what the server preface announces. A const, built once:
+// an array literal at the call site allocated it again for every connection.
+const server_settings = [
+	Setting{
+		id:  setting_max_concurrent_streams
+		val: u32(max_concurrent_streams)
+	},
+	Setting{
+		id:  setting_header_table_size
+		val: u32(hpack_default_table_size)
+	},
+]
 
 // consume processes as many complete frames as `buf` holds. Completed
 // requests are appended to `reqs`; protocol-mandated replies (SETTINGS ack,

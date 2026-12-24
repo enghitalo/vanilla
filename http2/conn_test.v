@@ -838,3 +838,113 @@ fn test_request_headers_survive_an_interleaved_block() {
 		hf(':path', '/first/path'), hf(':authority', 'x.test'), hf('x-tag', 'one')]
 	assert reqs[1].body.bytestr() == 'hi'
 }
+
+// A connection that is reset serves a new one from scratch (#269): its open
+// streams are retired, the client's stream ids start over, the HPACK table
+// is empty again and the windows are back to the defaults, while its buffers
+// stay.
+fn test_reset_starts_a_new_connection() ! {
+	mut c := new_server_conn()
+	handshake(mut c)
+	// Stream 1 asks with an indexed literal (a dynamic-table entry) and is
+	// left open with response data parked on a shrunk window.
+	mut block := []u8{}
+	encode_indexed(mut block, 2)
+	encode_indexed(mut block, 6)
+	encode_indexed(mut block, 4)
+	block << u8(0x41) // :authority, literal with incremental indexing
+	encode_str(mut block, 'x.test')
+	mut input := []u8{}
+	write_settings(mut input, [Setting{
+		id:  setting_initial_window_size
+		val: 4
+	}])
+	write_frame_header(mut input, .headers, flag_end_headers | flag_end_stream, 1, block.len)
+	input << block
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	consumed, closing := c.consume(input, mut out, mut reqs)
+	assert consumed == input.len && !closing
+	assert reqs.len == 1
+	assert c.dec.dynamic_size() > 0
+	mut resp := []u8{}
+	encode_status(mut resp, 200)
+	c.write_response_headers(mut out, 1, resp, false)
+	c.write_response_data(mut out, 1, 'more than four bytes'.bytes())
+	assert c.streams.len == 1 // parked on flow control
+
+	c.reset()
+	assert c.streams.len == 0
+	assert c.dec.dynamic_size() == 0
+	assert c.last_stream == 0
+	assert c.init_send_window == i64(default_window_size)
+	// The new connection: the preface again, and stream 1 is new again.
+	handshake(mut c)
+	block2 := get_request_block()
+	mut input2 := []u8{}
+	write_frame_header(mut input2, .headers, flag_end_headers | flag_end_stream, 1, block2.len)
+	input2 << block2
+	out.clear()
+	reqs.clear()
+	consumed2, closing2 := c.consume(input2, mut out, mut reqs)
+	assert consumed2 == input2.len && !closing2
+	assert reqs.len == 1
+	assert reqs[0].headers == get_request_fields()
+	// A whole response fits the default window again.
+	c.write_response_headers(mut out, 1, resp, false)
+	c.write_response_data(mut out, 1, 'more than four bytes'.bytes())
+	assert c.streams.len == 0
+	// Index 62 named the old connection's entry: the table is empty now.
+	mut stale := []u8{}
+	encode_indexed(mut stale, 62)
+	mut input3 := []u8{}
+	write_frame_header(mut input3, .headers, flag_end_headers | flag_end_stream, 3, stale.len)
+	input3 << stale
+	out.clear()
+	_, closing3 := c.consume(input3, mut out, mut reqs)
+	assert closing3 // COMPRESSION_ERROR: GOAWAY
+}
+
+// A pooled connection costs nothing once warm: reset, handshake, a request
+// with an indexed header and its response, many times over (#269).
+fn test_reset_and_reuse_allocate_nothing() {
+	$if gcboehm ? {
+		mut c := new_server_conn()
+		mut out := []u8{cap: 4096}
+		mut reqs := []Http2Request{cap: 4}
+		mut opening := []u8{}
+		opening << preface_tail
+		write_settings(mut opening, [])
+		mut block := []u8{}
+		encode_indexed(mut block, 2)
+		encode_indexed(mut block, 6)
+		encode_indexed(mut block, 4)
+		block << u8(0x41)
+		encode_str(mut block, 'x.test')
+		write_frame_header(mut opening, .headers, flag_end_headers | flag_end_stream, 1,
+			block.len)
+		opening << block
+		mut resp := []u8{}
+		encode_status(mut resp, 200)
+		body := 'pooled'.bytes()
+		cycle := fn [opening, resp, body] (mut c ServerConn, mut out []u8, mut reqs []Http2Request) {
+			c.reset()
+			unsafe {
+				out.len = 0
+				reqs.len = 0
+			}
+			c.consume(opening, mut out, mut reqs)
+			c.write_response_headers(mut out, 1, resp, false)
+			c.write_response_data(mut out, 1, body)
+		}
+		cycle(mut c, mut out, mut reqs)
+		rounds := 20_000
+		before := gc_heap_usage().total_bytes
+		for _ in 0 .. rounds {
+			cycle(mut c, mut out, mut reqs)
+		}
+		grown := gc_heap_usage().total_bytes - before
+		assert grown < 4096, 'reset + reuse allocated ${grown} bytes over ${rounds} connections'
+		assert reqs.len == 1
+	}
+}
