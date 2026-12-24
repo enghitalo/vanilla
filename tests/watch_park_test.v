@@ -390,6 +390,19 @@ fn wp_until(counter &i64, want i64) bool {
 	return stdatomic.load_i64(counter) == want
 }
 
+// wp_none_in_flight waits, for at most two seconds, until no request of a live
+// server counts as in flight, and reports whether that came: the last answer's
+// request leaves the count as its pass ends, a moment after the answer is out.
+fn wp_none_in_flight(mut h vtest.Harness) !bool {
+	for _ in 0 .. 2000 {
+		if h.wait(vtest.Group([]int{}), wp_any)!.inflight_after == 0 {
+			return true
+		}
+		time.sleep(time.millisecond)
+	}
+	return false
+}
+
 // wp_parked waits until `n` requests have parked, then a moment more: the
 // handler counts just before it returns .suspend.
 fn wp_parked(backend server.IOBackend, n i64) ! {
@@ -498,7 +511,7 @@ fn check_pipelined_behind_parked(backend server.IOBackend) ! {
 	assert c.frames[0] == wp_waited, '${backend}: the parked request must be answered first, got ${c.frames[0].bytestr()}'
 	assert c.frames[1] == wp_ok && c.frames[2] == wp_ok
 	assert !c.eof, '${backend}: the connection must stay open'
-	assert done.inflight_after == 0
+	assert wp_none_in_flight(mut h)!
 }
 
 // A client that leaves while its request is parked is noticed without the
@@ -517,8 +530,7 @@ fn check_parked_client_gone(backend server.IOBackend) ! {
 	assert stdatomic.load_i64(&srv.active_conns.n) == 1
 	transport.close_fd(fd)
 	assert wp_until(&srv.active_conns.n, 0), '${backend}: the parked connection outlived its client'
-	o := h.wait(vtest.Group([]int{}), wp_any)!
-	assert o.inflight_after == 0, '${backend}: a request whose client left still counts as in flight'
+	assert wp_none_in_flight(mut h)!, '${backend}: a request whose client left still counts as in flight'
 	// The read end is closed, so the write fails instead of waking anything.
 	w := int(stdatomic.load_i64(&s.wait_w))
 	b := u8(1)
@@ -851,17 +863,7 @@ fn check_stream_as_you_go(backend server.IOBackend) ! {
 	want << wp_ok
 	assert c.raw == want, '${backend}: got ${c.raw.bytestr()}'
 	assert !c.eof
-	// The last answer's request leaves the in-flight count as its pass ends, a
-	// moment after the answer is out.
-	mut in_flight := done.inflight_after
-	for _ in 0 .. 200 {
-		if in_flight == 0 {
-			break
-		}
-		time.sleep(time.millisecond)
-		in_flight = h.wait(o.group, wp_any)!.inflight_after
-	}
-	assert in_flight == 0
+	assert wp_none_in_flight(mut h)!
 }
 
 // A handler dials out without waiting for the connect, and parks on it: the
