@@ -279,11 +279,11 @@ pub fn new_decoder(max_size int) HpackDecoder {
 }
 
 // reset empties the dynamic table and restores its limit, as for a new
-// connection, keeping every buffer's capacity (a pooled decoder).
+// connection, keeping its buffers (a pooled decoder; see clear_buffer).
 pub fn (mut d HpackDecoder) reset() {
 	d.cur_max = d.max_size
 	d.evict(0)
-	d.arena.clear()
+	clear_buffer(mut d.arena)
 }
 
 // decode decompresses one complete header block (the concatenated fragments

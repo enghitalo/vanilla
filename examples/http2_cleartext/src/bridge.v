@@ -39,11 +39,6 @@ mut:
 	h1_res       []u8
 	resp_block   []u8
 	name_scratch []u8
-	// The server is shutting down (bridge_event): the GOAWAY went out, naming
-	// goaway_last. The streams up to it are finished, later ones are refused,
-	// and the connection closes once none is left.
-	goaway      bool
-	goaway_last u32
 }
 
 // Worker is this example's per-worker state (ServerConfig.make_state): the
@@ -63,16 +58,14 @@ fn make_worker() voidptr {
 	return &Worker{}
 }
 
-// take_bridge is a connection's state: a pooled one, reset, or a new one
+// take_bridge is a connection's state: a pooled one, or a new one
 // when the pool is empty, or when there is no Worker (a server without
 // make_state, a test).
 fn take_bridge(worker_state voidptr) &BridgeState {
 	if worker_state != unsafe { nil } {
 		mut w := unsafe { &Worker(worker_state) }
 		if w.free_bridges.len > 0 {
-			mut b := w.free_bridges.pop()
-			b.reset()
-			return b
+			return w.free_bridges.pop()
 		}
 	}
 	return &BridgeState{
@@ -80,33 +73,32 @@ fn take_bridge(worker_state voidptr) &BridgeState {
 	}
 }
 
-// give_back_bridge returns a connection's state to its worker's pool, once
-// nothing references it any more: the connection closed (bridge_event's
+// give_back_bridge returns a connection's state, reset, to its worker's pool
+// once nothing references it any more: the connection closed (bridge_event's
 // .closed), or never got it (a takeover the worker refused). Without a Worker
 // it is left to the collector.
-fn give_back_bridge(worker_state voidptr, b &BridgeState) {
+fn give_back_bridge(worker_state voidptr, mut b BridgeState) {
 	if worker_state != unsafe { nil } {
 		mut w := unsafe { &Worker(worker_state) }
-		w.free_bridges << b
+		b.reset()
+		w.free_bridges << unsafe { &b }
 	}
 }
 
-// reset makes a pooled state a new connection's: the protocol state from
-// scratch, every buffer cleared with its capacity kept.
+// reset makes the state a new connection's: the protocol state from scratch,
+// every buffer cleared, its capacity kept unless a large message grew it.
 fn (mut b BridgeState) reset() {
 	b.conn.reset()
 	b.parked = false
 	b.park_stream_id = 0
 	b.park_cont = unsafe { nil }
 	b.park_udata = unsafe { nil }
-	b.park_res.clear()
+	http2.clear_buffer(mut b.park_res)
 	b.reqs.clear()
-	b.h1_req.clear()
-	b.h1_res.clear()
-	b.resp_block.clear()
-	b.name_scratch.clear()
-	b.goaway = false
-	b.goaway_last = 0
+	http2.clear_buffer(mut b.h1_req)
+	http2.clear_buffer(mut b.h1_res)
+	http2.clear_buffer(mut b.resp_block)
+	http2.clear_buffer(mut b.name_scratch)
 }
 
 // bridge_event is the h2 connection's wake fn (core.EventLoop.subscribe,
@@ -122,13 +114,11 @@ fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 	mut bridge := unsafe { &BridgeState(watch_payload) }
 	match event_loop.reason() {
 		.shutdown {
-			bridge.goaway = true
-			bridge.goaway_last = bridge.conn.last_stream_id()
-			http2.write_goaway(mut out, bridge.goaway_last, .no_error)
+			bridge.conn.goaway(mut out, .no_error)
 			return if bridge.finished() { core.Step.close } else { core.Step.done }
 		}
 		.closed {
-			give_back_bridge(worker_state, bridge)
+			give_back_bridge(worker_state, mut bridge)
 		}
 		else {}
 	}
@@ -138,7 +128,7 @@ fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 // finished reports whether the connection said GOAWAY and has answered every
 // stream since: nothing is left but to close it.
 fn (b &BridgeState) finished() bool {
-	return b.goaway && b.conn.open_streams() == 0
+	return b.conn.going_away() && b.conn.open_streams() == 0
 }
 
 // WatchCapture records the ONE watch an app handler arms while served over
@@ -182,7 +172,7 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 	// already finished appending, so the length is fixed here.
 	for i in 0 .. bridge.reqs.len {
 		req := bridge.reqs[i]
-		if bridge.goaway && req.stream_id > bridge.goaway_last {
+		if conn.refuses(req.stream_id) {
 			// Sent before the client read the GOAWAY, which told it this
 			// stream was not processed: it may be retrying it elsewhere.
 			conn.abort_stream(mut out, req.stream_id, .refused_stream)
@@ -222,9 +212,10 @@ fn serve_http2_request(mut bridge BridgeState, req http2.Http2Request, mut out [
 			else {}
 		}
 	}
-	if method == '' || path == '' {
-		// Malformed request (§8.3.1) — answer 400 on the stream, keep the
-		// connection.
+	if method == '' || path == '' || method == 'PRI' {
+		// Malformed request (§8.3.1), or the connection preface sent as a
+		// request, which handle would answer by taking the connection over a
+		// second time — answer 400 on the stream, keep the connection.
 		bridge.resp_block.clear()
 		http2.encode_status(mut bridge.resp_block, 400)
 		blk := bridge.resp_block
@@ -299,7 +290,7 @@ fn serve_http2_request(mut bridge BridgeState, req http2.Http2Request, mut out [
 fn bridge_park(mut bridge BridgeState, stream_id u32, capture WatchCapture, mut out []u8, mut event_loop core.EventLoop) bool {
 	if capture.fd < 0 || capture.cont == unsafe { nil } {
 		// Suspended without arming a watch — nothing would resume the stream.
-		http2.write_goaway(mut out, stream_id, .internal_error)
+		bridge.conn.goaway(mut out, .internal_error)
 		return false
 	}
 	if bridge.parked {
@@ -347,7 +338,7 @@ fn bridge_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 	if step == .suspend {
 		if capture.fd < 0 || capture.cont == unsafe { nil } {
 			bridge.parked = false
-			http2.write_goaway(mut out, bridge.park_stream_id, .internal_error)
+			bridge.conn.goaway(mut out, .internal_error)
 			return .close
 		}
 		// Multi-hop park: the same stream stays parked, on the app's next fd.
@@ -365,7 +356,7 @@ fn bridge_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 	if step == .close {
 		// The app asked to drop the connection after its response — say so in
 		// the protocol the peer speaks.
-		http2.write_goaway(mut out, 0, .no_error)
+		bridge.conn.goaway(mut out, .no_error)
 		return .close
 	}
 	return if bridge.finished() { core.Step.close } else { core.Step.done }
@@ -387,7 +378,7 @@ fn frame_h1_response(mut bridge BridgeState, stream_id u32, h1_res []u8, mut out
 	total := client.frame_response(h1_res)
 	status := client.status_code(h1_res)
 	if total <= 0 || status < 0 {
-		http2.write_goaway(mut out, stream_id, .internal_error)
+		bridge.conn.goaway(mut out, .internal_error)
 		return false
 	}
 	head := client.head_len(h1_res)
