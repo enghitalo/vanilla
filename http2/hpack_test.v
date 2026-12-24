@@ -639,6 +639,50 @@ fn test_a_literal_after_pinned_fields_does_not_move_them() ! {
 	}
 }
 
+// The ring needs 2 * max_size bytes: a small entry between two large ones
+// stays live while the second large one is stored, and must not be
+// overwritten by it (it is in a buffer 1.5 times the table).
+fn test_a_large_insert_leaves_the_small_live_entry_alone() ! {
+	mut d := new_decoder(512)
+	for i, n in [399, 19, 419] {
+		mut b := []u8{}
+		b << u8(0x40)
+		encode_str(mut b, 'k')
+		encode_str(mut b, model_str(n, i))
+		d.decode(b)!
+	}
+	assert d.dynamic_size() == (1 + 19 + 32) + (1 + 419 + 32)
+	mut b := []u8{}
+	encode_int(mut b, 0x80, 7, 62)
+	encode_int(mut b, 0x80, 7, 63)
+	mut out := []HeaderField{}
+	d.decode_into(b, mut out)!
+	assert out[0] == field('k', model_str(419, 2))
+	assert out[1] == field('k', model_str(19, 1))
+}
+
+// A table full of empty entries (32 bytes each, §4.1) holds the most entries
+// it can, and still reaches the oldest one.
+fn test_a_table_full_of_empty_entries_reaches_the_oldest() ! {
+	mut d := new_decoder(33 + 127 * 32)
+	mut b := []u8{}
+	b << u8(0x40)
+	encode_str(mut b, 'a')
+	encode_str(mut b, '')
+	for _ in 0 .. 127 {
+		b << u8(0x40)
+		encode_str(mut b, '')
+		encode_str(mut b, '')
+	}
+	d.decode(b)!
+	assert d.dynamic_size() == 33 + 127 * 32
+	mut last := []u8{}
+	encode_int(mut last, 0x80, 7, 62 + 127)
+	mut out := []HeaderField{}
+	d.decode_into(last, mut out)!
+	assert out == [field('a', '')]
+}
+
 // Once warm, decoding blocks that insert ever new values into the dynamic
 // table (and evict the old ones) allocates nothing: the entries and the
 // block's strings live in buffers the decoder keeps (#147). Before, every
