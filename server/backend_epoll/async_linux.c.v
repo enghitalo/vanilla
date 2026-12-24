@@ -1136,8 +1136,9 @@ fn serve_takeover_conn(mut reactor Reactor, epoll_fd int, fd int, limits core.Li
 			// ConnHandler answers close frames with .close); a bare EOF means the
 			// peer is gone. What the ConnHandler already appended for the frames
 			// that came ahead of the FIN goes out first, on the open write half,
-			// and so does a file region the upgrade response still owes.
-			if cs.write_buf.len > cs.write_off || cs.file_remaining > 0 {
+			// and so does the upgrade response's file region, in the buffer too
+			// (install_takeover).
+			if cs.write_buf.len > cs.write_off {
 				flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 			} else {
 				close_conn(epoll_fd, fd, active_conns, mut st)
@@ -1158,6 +1159,50 @@ fn serve_takeover_conn(mut reactor Reactor, epoll_fd int, fd int, limits core.Li
 	if cs.write_buf.len > cs.write_off {
 		flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 	}
+}
+
+// takeover_file_max is the largest file region read into the write buffer of a
+// connection being taken over (install_takeover): the pending-write cap, which
+// is what one connection may hold unsent for its peer.
+const takeover_file_max = i64(core.max_pending_write_bytes)
+
+// install_takeover hands the connection to the ConnHandler that its request
+// queued (issue #136). A file region still owed is read into the write buffer
+// first (materialise_file): the upgrade response's own (core.queue_file). From
+// here on a ConnHandler and wake fns append to that buffer, and flush_batch
+// sends all of it before a pending region: their bytes went out in the middle
+// of the HTTP body (#412). They cannot queue a region themselves (the gate is
+// closed around their calls), so a taken-over connection never has one
+// pending. http_end marks where HTTP's bytes end in the buffer (pending_own).
+//
+// Returns false when the connection must close once what it owes is out:
+//   • a short read (the file shrank after queue_file): what is there goes;
+//   • a region of more than takeover_file_max bytes, which is not read into
+//     memory: it stays pending, so the response goes out whole, with
+//     sendfile(2), and the connection is not taken over (the ConnHandler never
+//     runs; a subscription the handler made gets its .closed).
+@[noinline]
+fn install_takeover(mut cs ConnState, qt core.QueuedTakeover) bool {
+	if cs.file_remaining > 0
+		&& (cs.file_remaining > takeover_file_max || !materialise_file(mut cs)) {
+		return false
+	}
+	cs.takeover = qt.cont
+	cs.takeover_state = qt.state
+	cs.http_end = cs.write_buf.len
+	return true
+}
+
+// pending_own is how many unsent bytes count against the limits on a peer that
+// does not read (core.max_pending_write_bytes, the push watermark): on a
+// taken-over connection, not the file region that HTTP/1.1 left in the buffer
+// (up to http_end), which is a response's body, owed whatever its size, as one
+// sent with sendfile(2) is. file_fd says whether one is still there: the flush
+// that empties the buffer resets it.
+@[inline]
+fn pending_own(cs &ConnState) int {
+	from := if cs.file_fd >= 0 && cs.http_end > cs.write_off { cs.http_end } else { cs.write_off }
+	return cs.write_buf.len - from
 }
 
 // drain_takeover feeds the buffered bytes to the connection's ConnHandler until
@@ -1243,7 +1288,7 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 		// Peer floods without reading: bail before the batch is unbounded. One
 		// flush, then the close — not flush_then_close: a peer that reads
 		// nothing would hold the connection open.
-		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
+		if pending_own(cs) > core.max_pending_write_bytes {
 			if flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) {
 				close_conn(epoll_fd, fd, active_conns, mut st)
 			}
@@ -1454,7 +1499,9 @@ fn drain_requests(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, lim
 				cs.file_remaining = qf.len
 				// sendfile(2) cannot reach the connection: the file's first chunk
 				// goes behind the headers now (tls_file_lead).
-				if cs.no_sendfile && !tls_file_lead(mut cs) {
+				// Not when the connection is handed over: install_takeover then
+				// reads all of the region.
+				if cs.no_sendfile && qt.cont == unsafe { nil } && !tls_file_lead(mut cs) {
 					flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 					return false
 				}
@@ -1468,8 +1515,10 @@ fn drain_requests(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, lim
 				// below) for the takeover drain, which runs after the switching
 				// response flushes.
 				if qt.cont != unsafe { nil } {
-					cs.takeover = qt.cont
-					cs.takeover_state = qt.state
+					if !install_takeover(mut cs, qt) {
+						flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+						return false
+					}
 					break
 				}
 			}
@@ -1658,8 +1707,10 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 	match cont_step {
 		.done {
 			if qt.cont != unsafe { nil } && cs.takeover == unsafe { nil } {
-				cs.takeover = qt.cont
-				cs.takeover_state = qt.state
+				if !install_takeover(mut cs, qt) {
+					flush_then_close(epoll_fd, client_fd, limits, active_conns, mut st, mut cs)
+					return
+				}
 				// Flush the switching response, then the takeover drain owns the
 				// leftover buffered bytes and the socket.
 				if cs.write_buf.len > cs.write_off {
@@ -1899,8 +1950,11 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 				// its watch and stranding the request forever (vanilla#100 hazard 1).
 				reactor.pop_head(ext_fd, client_fd)
 				if qt.cont != unsafe { nil } && cs.takeover == unsafe { nil } {
-					cs.takeover = qt.cont
-					cs.takeover_state = qt.state
+					if !install_takeover(mut cs, qt) {
+						flush_then_close(epoll_fd, client_fd, limits, active_conns, mut
+							st, mut cs)
+						continue
+					}
 					if cs.write_buf.len > cs.write_off {
 						if !flush_batch(epoll_fd, client_fd, limits, active_conns, mut st, mut cs) {
 							continue

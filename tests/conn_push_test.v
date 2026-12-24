@@ -20,7 +20,8 @@
 // default Limits, a timer re-armed, cancelled, and one whose connection
 // closes; .shutdown, with the mailbox on and off; the unsupported paths; a
 // wake fn that tries to hand a file off (core.queue_file) is refused; a post
-// to a connection that still owes a file region (kqueue); and
+// to a connection that still owes a file region; a wake fn whose watches close
+// its own parked connection, or leave it parked on nothing; and
 // no allocation per post under -gc none. Takeover is inert under tcc (#173):
 // run with gcc or clang.
 import os
@@ -49,6 +50,7 @@ fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.vanilla_recv(fd int, buf voidptr, len u64, flags int) int
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
 fn C.pipe(fds &i32) int
+fn C.dup2(from int, to int) int
 fn C.close(fd int) int
 fn C.shutdown(fd int, how int) int
 
@@ -73,6 +75,16 @@ const cp_tag_bye = u64(0xb7e)
 
 // cp_tag_file: a post with this tag makes the wake fn try core.queue_file.
 const cp_tag_file = u64(0xf11e)
+
+// Posts that make the wake fn of a parked connection (`park`) misuse its
+// watches: see cp_swap and cp_tag_two's arm in cp_wake.
+const cp_tag_swap = u64(0x5a0)
+
+const cp_tag_swap_bye = u64(0x5a1) // the same, and the wake fn returns .close
+
+const cp_tag_swap_own = u64(0x5a2) // the same, and it then watches its connection's own number
+
+const cp_tag_two = u64(0x2)
 
 // The file a wake fn tries to hand off (check_push_wake_fn_cannot_queue_a_file).
 const cp_file_data = 'a file region no wake fn may hand off|'
@@ -109,6 +121,11 @@ mut:
 	next_worker i64
 	park_runs   i64 // runs of the `park` continuation
 	park_w      i64 = -1 // the write end of the last `park`'s pipe: the test's to write and close
+	park_r      i64 = -1 // its read end, the fd the connection is parked on
+	swap_w      i64 = -1 // the write end of the pipe cp_swap put under park_r's number,
+	swap_runs   i64 // and runs of the background watch on it
+	own_w       i64 = -1 // the write end of the pipe under the closed connection's number (cp_tag_swap_own),
+	own_fd      i64 = -1 // which is this one
 	file_fd     i64 = -1 // the file cp_try_file hands off (-1: none, it does nothing), and cp_file sends,
 	file_len    i64 // and how much of it cp_file sends
 	file_taken  i64 // hand-offs core.queue_file accepted from a wake fn
@@ -169,6 +186,11 @@ fn cp_reset() {
 	stdatomic.store_i64(&c.next_worker, 0)
 	stdatomic.store_i64(&c.park_runs, 0)
 	stdatomic.store_i64(&c.park_w, -1)
+	stdatomic.store_i64(&c.park_r, -1)
+	stdatomic.store_i64(&c.swap_w, -1)
+	stdatomic.store_i64(&c.swap_runs, 0)
+	stdatomic.store_i64(&c.own_w, -1)
+	stdatomic.store_i64(&c.own_fd, -1)
 	stdatomic.store_i64(&c.file_fd, -1)
 	stdatomic.store_i64(&c.file_len, 0)
 	stdatomic.store_i64(&c.file_taken, 0)
@@ -311,6 +333,7 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 			C.pipe(&fds[0])
 			mut c := unsafe { cp }
 			stdatomic.store_i64(&c.park_w, i64(fds[1]))
+			stdatomic.store_i64(&c.park_r, i64(fds[0]))
 			event_loop.watch_fd(int(fds[0]), .readable, cp_park_cont, voidptr(sub))
 			return consumed, core.Step.suspend
 		} else if cp_prefix(line, 'wait ') {
@@ -373,6 +396,27 @@ fn cp_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 				core.append_str(mut out, 'tried\n')
 				return .done
 			}
+			if event_loop.post_tag() in [cp_tag_swap, cp_tag_swap_bye, cp_tag_swap_own] {
+				cp_swap(ready_fd, mut event_loop)
+				core.append_str(mut out, 'secret\n') // the connection is closed: nobody's
+				return if event_loop.post_tag() == cp_tag_swap_bye {
+					core.Step.close
+				} else {
+					core.Step.done
+				}
+			}
+			if event_loop.post_tag() == cp_tag_two {
+				// The park's fd, then another one: the second watch ends the
+				// first, and a wake fn does not park on the second.
+				mut fds := [2]i32{}
+				C.pipe(&fds[0])
+				stdatomic.store_i64(&c.swap_w, i64(fds[1]))
+				event_loop.watch_fd(int(stdatomic.load_i64(&c.park_r)), .readable, cp_park_cont,
+					watch_payload)
+				event_loop.watch_fd(int(fds[0]), .readable, cp_park_cont, watch_payload)
+				core.append_str(mut out, 'two\n')
+				return .done
+			}
 			data := event_loop.post_data()
 			if data.len == 0 {
 				core.append_str(mut out, 'wake:')
@@ -407,6 +451,41 @@ fn cp_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 		}
 		else {}
 	}
+	return .done
+}
+
+// cp_swap is a wake fn that gives up on the fd its connection `fd` is parked
+// on: it closes it, puts another pipe under the number and arms a background
+// watch there. The runtime then closes whoever was parked on the old file:
+// the very connection this wake fn runs for.
+fn cp_swap(fd int, mut event_loop core.EventLoop) {
+	mut c := unsafe { cp }
+	parked := int(stdatomic.load_i64(&c.park_r))
+	mut fds := [2]i32{}
+	C.pipe(&fds[0])
+	C.close(parked)
+	C.dup2(int(fds[0]), parked)
+	C.close(int(fds[0]))
+	event_loop.watch_fd_background(parked, .readable, cp_swap_cont, unsafe { nil })
+	if event_loop.post_tag() == cp_tag_swap_own {
+		// The connection's number is free: the next file gets it, and is no
+		// connection's to watch.
+		C.pipe(&fds[0])
+		if int(fds[0]) != fd {
+			C.dup2(int(fds[0]), fd)
+			C.close(int(fds[0]))
+		}
+		event_loop.watch_fd(fd, .readable, cp_park_cont, unsafe { nil })
+		stdatomic.store_i64(&c.own_w, i64(fds[1]))
+		stdatomic.store_i64(&c.own_fd, fd)
+	}
+	stdatomic.store_i64(&c.swap_w, i64(fds[1]))
+}
+
+// cp_swap_cont is the background watch's continuation (cp_swap).
+fn cp_swap_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut c := unsafe { cp }
+	stdatomic.add_i64(&c.swap_runs, 1)
 	return .done
 }
 
@@ -544,6 +623,23 @@ fn cp_sub(port int, path string) !(CpClient, int, int) {
 fn cp_until(p &i64, want i64, ms int) i64 {
 	for _ in 0 .. ms {
 		if stdatomic.load_i64(p) >= want {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	return stdatomic.load_i64(p)
+}
+
+// cp_conns_until waits until the server has `want` open connections, for at
+// most ms, and returns the count.
+fn cp_conns_until(mut h vtest.Harness, want i64, ms int) i64 {
+	srv := h.server_ref()
+	return cp_until_is(&srv.active_conns.n, want, ms)
+}
+
+fn cp_until_is(p &i64, want i64, ms int) i64 {
+	for _ in 0 .. ms {
+		if stdatomic.load_i64(p) == want {
 			break
 		}
 		time.sleep(time.millisecond)
@@ -1312,9 +1408,99 @@ fn check_push_close_while_parked(backend server.IOBackend) ! {
 	assert sw.elapsed().milliseconds() < 1000, 'a closed park still holds the drain'
 }
 
-// The unsupported paths: a plain EventLoop (unit tests) and an HTTP/1.1
-// connection subscribe to nothing; the nil handle and a handle without a
-// mailbox post nothing.
+// A wake fn that closes the fd its connection is parked on and arms a
+// background watch on the number (another file's by then) closes its own
+// connection (cp_swap). The connection is closed once: its bytes reach nobody,
+// the count of open connections is right, .closed runs once, and the next
+// client, whose connection takes the closed one's state, gets its own response
+// and nothing else, also after a .close. The background watch works.
+fn check_push_wake_fn_closes_its_own_connection(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	for tag in [cp_tag_swap, cp_tag_swap_bye, cp_tag_swap_own] {
+		cp_reset()
+		mut h := vtest.start(cp_config(backend, 1, 64, 0))!
+		defer {
+			h.stop()
+			cp_close_park()
+		}
+		mut c := unsafe { cp }
+		mut a, idx, _ := cp_sub(h.port(), '/sub')!
+		a.send('park\n')!
+		assert cp_until(&c.park_r, 0, 2000) >= 0
+		time.sleep(50 * time.millisecond) // parked
+		assert cp_reg_get(idx).post_wake(tag) == .ok
+		assert a.eof(3000), '${backend}, ${tag}: the connection whose fd was given up is still open'
+		assert a.acc.len == 0, '${backend}, ${tag}: ${a.acc.bytestr()}'
+		a.close()
+		assert cp_until(&c.closed, 1, 3000) == 1
+		assert cp_until(&c.swap_w, 0, 2000) >= 0
+		open := cp_conns_until(mut h, 0, 500)
+		assert open == 0, '${backend}, ${tag}: ${open} open connection(s) counted, with none open'
+		two := (cp_ok_head + '2\r\n\r\nok').repeat(2)
+		next := cp_two_ok(h.port())!
+		assert next == two, '${backend}, ${tag}: the next client got ${next}'
+		one := u8(1)
+		if tag == cp_tag_swap_own {
+			// The number's new file is nobody's: what happens on it reaches no
+			// continuation, and the worker neither reads nor closes it.
+			w := int(stdatomic.load_i64(&c.own_w))
+			assert C.vanilla_write(w, &one, 1) == 1
+			time.sleep(50 * time.millisecond)
+			assert C.vanilla_write(w, &one, 1) == 1, '${backend}: the worker closed a file that is not a connection'
+			C.close(w)
+			C.close(int(stdatomic.load_i64(&c.own_fd)))
+		} else {
+			w := int(stdatomic.load_i64(&c.swap_w))
+			assert C.vanilla_write(w, &one, 1) == 1
+			assert cp_until(&c.swap_runs, 1, 2000) == 1, '${backend}, ${tag}: the background watch is dead'
+			C.close(w)
+		}
+		assert cp_conns_until(mut h, 0, 1000) == 0
+		assert stdatomic.load_i64(&c.closed) == 1
+		assert stdatomic.load_i64(&c.park_runs) == 0, '${backend}, ${tag}: the continuation of a closed connection ran'
+	}
+}
+
+// A wake fn that watches the fd its connection is parked on and then another
+// one leaves it parked on nothing: the second watch ends the first, and a wake
+// fn does not park on the second. Nothing would resume the connection, so it
+// closes, after what the wake fn appended; both watched fds are closed with it.
+fn check_push_wake_fn_leaves_no_park(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	defer {
+		cp_close_park()
+	}
+	mut h := vtest.start(cp_config(backend, 1, 64, 0))!
+	defer {
+		h.stop()
+	}
+	c := unsafe { cp }
+	mut a, idx, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	a.send('park\n')!
+	assert cp_until(&c.park_r, 0, 2000) >= 0
+	time.sleep(50 * time.millisecond) // parked
+	assert cp_reg_get(idx).post_wake(cp_tag_two) == .ok
+	assert a.eof(3000), '${backend}: a connection parked on nothing is still open: ${a.acc.bytestr()}'
+	assert a.acc.bytestr() == 'two\n', '${backend}: ${a.acc.bytestr()}'
+	assert cp_until(&c.closed, 1, 3000) == 1
+	assert cp_conns_until(mut h, 0, 1000) == 0
+	one := u8(1)
+	for w in [&c.park_w, &c.swap_w] {
+		wrote := C.vanilla_write(int(stdatomic.load_i64(w)), &one, 1)
+		assert wrote < 0 && C.errno == C.EPIPE, '${backend}: a watched fd of the closed connection is still open'
+	}
+	C.close(int(stdatomic.load_i64(&c.swap_w)))
+	assert stdatomic.load_i64(&c.park_runs) == 0, '${backend}: the continuation of a closed connection ran'
+}
+
 // cp_two_ok asks GET / twice on a fresh connection and returns what came
 // back, with whatever followed the two answers.
 fn cp_two_ok(port int) !string {
@@ -1378,7 +1564,7 @@ fn cp_region_run(backend server.IOBackend, port int, reqs string, sub_first bool
 	idx := cp_reg_next()
 	gone := stdatomic.load_i64(&c.closed)
 	mut a := cp_dial(port, '')!
-	small := 2048
+	small := 64 * 1024 // Linux: a few KiB would make 4 MiB take minutes
 	C.setsockopt(a.fd, C.SOL_SOCKET, C.SO_RCVBUF, &small, 4)
 	a.send(reqs)!
 	for _ in 0 .. 3000 {
@@ -1414,8 +1600,7 @@ fn cp_region_run(backend server.IOBackend, port int, reqs string, sub_first bool
 // still going out is delivered behind it. The region is a response's body,
 // not answers the subscriber fails to read, so it does not count against the
 // watermark. The same with the region owed by a request pipelined ahead of
-// the upgrade. kqueue only: the epoll worker sends what a wake fn appends
-// inside a region that is still going out.
+// the upgrade.
 fn check_push_while_a_file_is_going_out(backend server.IOBackend) ! {
 	$if tinyc {
 		return
@@ -1441,6 +1626,9 @@ fn check_push_while_a_file_is_going_out(backend server.IOBackend) ! {
 		cp_ok_head + cp_region_len.str() + '\r\n\r\n')!
 }
 
+// The unsupported paths: a plain EventLoop (unit tests) and an HTTP/1.1
+// connection subscribe to nothing; the nil handle and a handle without a
+// mailbox post nothing.
 fn check_push_unsupported_paths(backend server.IOBackend) ! {
 	mut el := core.EventLoop{}
 	nh := el.subscribe(cp_wake, unsafe { nil })
@@ -1746,6 +1934,24 @@ fn test_epoll_push_wake_fn_cannot_queue_a_file() ! {
 	}
 }
 
+fn test_epoll_push_wake_fn_closes_its_own_connection() ! {
+	$if linux {
+		check_push_wake_fn_closes_its_own_connection(.epoll)!
+	}
+}
+
+fn test_epoll_push_wake_fn_leaves_no_park() ! {
+	$if linux {
+		check_push_wake_fn_leaves_no_park(.epoll)!
+	}
+}
+
+fn test_epoll_push_while_a_file_is_going_out() ! {
+	$if linux {
+		check_push_while_a_file_is_going_out(.epoll)!
+	}
+}
+
 fn test_epoll_push_close_while_parked() ! {
 	$if linux {
 		check_push_close_while_parked(.epoll)!
@@ -1892,6 +2098,18 @@ fn test_kqueue_push_wake_fn_cannot_queue_a_file() ! {
 fn test_kqueue_push_while_a_file_is_going_out() ! {
 	$if macos {
 		check_push_while_a_file_is_going_out(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_wake_fn_closes_its_own_connection() ! {
+	$if macos {
+		check_push_wake_fn_closes_its_own_connection(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_wake_fn_leaves_no_park() ! {
+	$if macos {
+		check_push_wake_fn_leaves_no_park(unsafe { server.IOBackend(0) })!
 	}
 }
 

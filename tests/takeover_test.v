@@ -36,7 +36,7 @@
 //     reads no answer, are closed;
 //   - a file region the upgrade response handed off (core.queue_file) is
 //     sent, all of it, before anything the ConnHandler appends, also when
-//     the request came with its FIN; on kqueue it does not count against the
+//     the request came with its FIN; it does not count against the
 //     pending-write cap, one larger than that cap is sent and the connection
 //     closed, and one that comes short leaves no watch behind;
 //   - a connection is taken over once: a takeover queued by the continuation
@@ -1002,9 +1002,7 @@ fn tk_file_run(backend server.IOBackend, port int, path string, length int, apar
 // The upgrade response's file region goes out whole before what the
 // ConnHandler appends: with the line in the same write as the request (its
 // echo is appended before the first flush), and with a region too large for
-// the socket, still on its way when the line arrives. kqueue only: the epoll
-// worker sends the ConnHandler's bytes inside a region that is still going
-// out (the large runs fail there), which is its own fix to make.
+// the socket, still on its way when the line arrives.
 fn check_takeover_follows_its_file_region(backend server.IOBackend) ! {
 	tk_reset()
 	path := os.join_path(os.temp_dir(), 'vanilla_tk_file_${os.getpid()}.bin')
@@ -1055,8 +1053,8 @@ fn tk_file_then_close(backend server.IOBackend, port int, path string, length in
 }
 
 // The file region of an upgrade's response and the limits on a peer that
-// does not read (kqueue reads the region into the write buffer, where those
-// limits look). A region of the largest size it reads in,
+// does not read (the worker reads the region into the write buffer, where
+// those limits look). A region of the largest size it reads in,
 // core.max_pending_write_bytes, with a frame in the same read as the
 // request: the frame is answered behind the region, which is a response's
 // body and not answers left unread. A region one byte larger is not read
@@ -1558,6 +1556,30 @@ fn test_epoll_takeover_flood() ! {
 	$if linux {
 		if !tk_skip() {
 			check_takeover_flood(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_follows_its_file_region() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_follows_its_file_region(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_file_region_and_the_limits() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_file_region_and_the_limits(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_short_file_takes_its_watch_back() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_short_file_takes_its_watch_back(.epoll)!
 		}
 	}
 }
