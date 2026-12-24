@@ -1147,6 +1147,100 @@ fn check_push_shutdown_says_goodbye_without_mailbox(backend server.IOBackend) ! 
 	assert cp_until(&c.closed, 2, 2000) == 2
 }
 
+// A subscriber that stopped reading, with pushes still waiting to go out
+// (under the watermark), does not hold shutdown() either: the drain waits for
+// responses, and a stream has no end to wait for (#422). Its connection goes
+// on: once it reads again it gets every push, and the goodbye after them.
+fn check_push_shutdown_leaves_a_stalled_subscriber(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 1024, 8 * 1024 * 1024))!
+	defer {
+		h.stop()
+	}
+	mut a, idx, _ := cp_sub(h.port(), '/sub?small')!
+	defer {
+		a.close()
+	}
+	srv := h.server_ref()
+	cp_fill(srv, cp_reg_get(idx), 2000)
+	waited := cp_shutdown_ms(srv, 5000)
+	assert waited < 2000, 'a subscriber that stopped reading held shutdown(5000) for ${waited} ms'
+	$if !windows {
+		// (On Windows the workers end with the drain, and its connection with them.)
+		assert a.eof(10_000), 'the connection did not close'
+		got := a.acc.bytestr()
+		assert got.count('push:') == 2000, 'pushes lost before the close: ${got.count('push:')}'
+		assert got.ends_with('shutdown\n'), 'the goodbye was cut: ...${got#[-40..]}'
+	}
+	left := cp_until_is(&srv.inflight[0].n, 0, 2000)
+	assert left == 0, 'the stalled subscriber left ${left} in-flight count(s)'
+}
+
+// What a subscriber's ConnHandler answered it is a response like any other (an
+// HTTP/2 connection subscribes for its goodbye, and serves requests): the drain
+// waits until its client, which starts to read 500 ms late, has all of it. So
+// it does for an answer behind `pushes` messages, which alone would not hold it.
+fn check_push_shutdown_waits_for_a_subscribers_answers(backend server.IOBackend, pushes int, answers int) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 1024, 8 * 1024 * 1024))!
+	defer {
+		h.stop()
+	}
+	mut a, idx, _ := cp_sub(h.port(), '/sub?small')!
+	defer {
+		a.close()
+	}
+	srv := h.server_ref()
+	cp_fill(srv, cp_reg_get(idx), pushes)
+	line := 'q'.repeat(199) + '\n'
+	assert testkit.fd_write_all(a.fd, line.repeat(answers).bytes(), 5000)
+	counted := cp_until_is(&srv.inflight[0].n, 1, 2000)
+	time.sleep(100 * time.millisecond) // the worker has read them all
+	drain := spawn cp_shutdown_ms(srv, 5000)
+	time.sleep(500 * time.millisecond)
+	ended := a.eof(10_000)
+	waited := drain.wait()
+	got := a.acc.bytestr()
+	assert got.count('push:') == pushes && got.count('echo:') == answers
+		&& got.ends_with('shutdown\n'), '${got.count('push:')} of ${pushes} pushes, ${got.count('echo:')} of ${answers} answers, then ...${got#[-40..]}'
+	assert waited >= 250, 'shutdown(5000) returned after ${waited} ms with answers still going out'
+	assert ended && waited < 4500, 'shutdown(5000) waited ${waited} ms: the answers kept their count after they were sent'
+	assert counted == 1, 'answers still going out must count as in flight, the sum was ${counted}'
+	left := cp_until_is(&srv.inflight[0].n, 0, 2000)
+	assert left == 0, '${left} in-flight count(s) leaked'
+}
+
+// cp_fill posts n messages of 200 bytes to a subscriber that is not reading and
+// returns once its wake fn has written them all: what the sockets do not hold
+// waits in its write buffer.
+fn cp_fill(srv &server.Server, handle core.ConnHandle, n int) {
+	payload := []u8{len: 200, init: `z`}
+	for _ in 0 .. n {
+		for handle.post_bytes(1, payload) == .full {
+			time.sleep(100 * time.microsecond)
+		}
+	}
+	for _ in 0 .. 3000 {
+		if srv.push_stats().delivered == n {
+			return
+		}
+		time.sleep(time.millisecond)
+	}
+}
+
+// cp_shutdown_ms calls shutdown(grace_ms) and returns how long it blocked.
+fn cp_shutdown_ms(srv &server.Server, grace_ms int) i64 {
+	sw := time.new_stopwatch()
+	srv.shutdown(grace_ms)
+	return sw.elapsed().milliseconds()
+}
+
 // cp_shutdown_then_sub calls shutdown(grace_ms), then has x ask to subscribe.
 // On Windows the workers end with the drain, so there it all happens during
 // one: a parked request holds it open until x has its answers.
@@ -1950,6 +2044,19 @@ fn test_epoll_push_shutdown_says_goodbye_without_mailbox() ! {
 	}
 }
 
+fn test_epoll_push_shutdown_waits_for_a_subscribers_answers() ! {
+	$if linux {
+		check_push_shutdown_waits_for_a_subscribers_answers(.epoll, 0, 2000)!
+		check_push_shutdown_waits_for_a_subscribers_answers(.epoll, 2000, 1)!
+	}
+}
+
+fn test_epoll_push_shutdown_leaves_a_stalled_subscriber() ! {
+	$if linux {
+		check_push_shutdown_leaves_a_stalled_subscriber(.epoll)!
+	}
+}
+
 fn test_epoll_push_subscribe_after_shutdown_gets_shutdown() ! {
 	$if linux {
 		check_push_subscribe_after_shutdown_gets_shutdown(.epoll)!
@@ -2111,6 +2218,12 @@ fn test_kqueue_push_shutdown_says_goodbye_without_mailbox() ! {
 	}
 }
 
+fn test_kqueue_push_shutdown_leaves_a_stalled_subscriber() ! {
+	$if macos {
+		check_push_shutdown_leaves_a_stalled_subscriber(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_push_subscribe_after_shutdown_gets_shutdown() ! {
 	$if macos {
 		check_push_subscribe_after_shutdown_gets_shutdown(unsafe { server.IOBackend(0) })!
@@ -2266,6 +2379,12 @@ fn test_iocp_push_shutdown_says_goodbye() ! {
 fn test_iocp_push_shutdown_says_goodbye_without_mailbox() ! {
 	$if windows {
 		check_push_shutdown_says_goodbye_without_mailbox(.iocp)!
+	}
+}
+
+fn test_iocp_push_shutdown_leaves_a_stalled_subscriber() ! {
+	$if windows {
+		check_push_shutdown_leaves_a_stalled_subscriber(.iocp)!
 	}
 }
 

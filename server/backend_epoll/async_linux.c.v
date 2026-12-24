@@ -736,8 +736,9 @@ fn register_dead_watch(mut w core.EventLoop, mut r Reactor, ext_fd int, interest
 // watched-fd readiness to on_watch_ready and client reads here; the event
 // loop, accept, the busy-poll hybrid and the timeout sweep live there. `known`
 // is fd's state as the worker loop already looked it up — nil on the first
-// event of a connection with births off, whose state is created here.
-@[direct_array_access; manualfree]
+// event of a connection with births off, whose state is created here. inline:
+// it belongs in the worker loop, and on_writable calls it too.
+@[direct_array_access; inline; manualfree]
 fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, known &ConnState, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr) {
 	// In-flight window for the graceful-shutdown drain (per-worker counter, own
 	// cache line — uncontended, measured free on the hot path).
@@ -1408,6 +1409,8 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 		cs.body_drain = 0
 		end_read_deadline(mut st, mut cs) // the whole body was buffered: complete
 		cs.sent_100 = false
+	} else if cs.write_off < cs.write_buf.len || cs.file_remaining > 0 {
+		begin_write_wait(mut st, mut cs) // the reply waits for the rest of the body
 	}
 	unsafe {
 		cs.read_buf.len = 0 // head (and any buffered body bytes) consumed

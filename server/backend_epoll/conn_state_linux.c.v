@@ -125,7 +125,7 @@ mut:
 	write_buf      []u8 // persistent response buffer; [write_off..len) pending
 	write_off      int
 	read_deadline  u64 // monotonic ns; >0 while a request is mid-read (read_timeout) — from accept for the first one
-	write_deadline u64 // monotonic ns; >0 while a batch is parked (write_timeout)
+	write_deadline u64 // monotonic ns; >0 while response bytes wait to go out (begin_write_wait): write_timeout, or no_write_deadline
 	// Deferred file body to stream with sendfile(2) AFTER write_buf drains (a
 	// handler appended its headers to write_buf and handed the body off via
 	// core.queue_file). file_fd is BORROWED (the asset table owns it) and is
@@ -173,6 +173,9 @@ mut:
 	// into write_buf ahead of its answer (materialise_file), as any pipelined
 	// request does, and the 100 is then not needed.
 	held bool
+	// write_counted: its write wait (begin_write_wait) holds a count of the
+	// worker's in-flight counter.
+	write_counted bool
 	// The conn-mode seam (issue #136): nil (the default) means the HTTP/1.1
 	// state machine drives this connection — the hot path pays exactly one
 	// predictable nil-check in handle_readable. Set (via core.queue_takeover
@@ -604,11 +607,56 @@ fn unpark_conn(mut st PlainState, mut cs ConnState) {
 	}
 }
 
+// no_write_deadline is ConnState.write_deadline of a write wait
+// (begin_write_wait) with no time limit: a moment that never comes.
+const no_write_deadline = max_u64
+
+// begin_write_wait marks the connection as having response bytes that cannot
+// go out yet: its socket is full (park_write), or they are the reply to an
+// upload whose body is still arriving (start_body_drain). Until all that waits
+// is out or the connection closes (end_write_wait), it holds one count of the
+// worker's in-flight counter, so Server.shutdown() waits for it (#422).
+@[inline]
+fn begin_write_wait(mut st PlainState, mut cs ConnState) {
+	if cs.write_deadline == 0 {
+		cs.write_deadline = no_write_deadline
+	}
+	if !cs.write_counted {
+		cs.write_counted = true
+		stdatomic.add_i64(&st.inflight.n, 1)
+	}
+}
+
+// uncount_write_wait gives that count back, for a wait with nothing but what a
+// wake fn wrote (deliver_wake). A response that later waits behind it counts
+// again (park_write).
+@[inline]
+fn uncount_write_wait(mut st PlainState, mut cs ConnState) {
+	if cs.write_counted {
+		cs.write_counted = false
+		stdatomic.add_i64(&st.inflight.n, -1)
+	}
+}
+
+// end_write_wait ends it, and the deadline park_write gave it. A connection
+// whose bytes all went out at once pays the one compare.
+@[inline]
+fn end_write_wait(mut st PlainState, mut cs ConnState) {
+	if cs.write_deadline != 0 {
+		if cs.write_deadline != no_write_deadline {
+			st.parked--
+		}
+		cs.write_deadline = 0
+		uncount_write_wait(mut st, mut cs)
+	}
+}
+
 // park_write arms the write deadline (once) and subscribes the fd to EPOLLOUT so
 // a batch that couldn't fully drain is resumed on the next writable edge.
-@[inline]
+@[noinline]
 fn park_write(epoll_fd int, fd int, limits core.Limits, mut st PlainState, mut cs ConnState) {
-	if limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
+	begin_write_wait(mut st, mut cs)
+	if limits.write_timeout_ms > 0 && cs.write_deadline == no_write_deadline {
 		cs.write_deadline = st.now + u64(limits.write_timeout_ms) * 1_000_000
 		st.parked++
 	}
@@ -745,10 +793,7 @@ fn flush_batch(epoll_fd int, fd int, limits core.Limits, active_conns &core.Coun
 	cs.write_buf.clear()
 	cs.write_off = 0
 	cs.file_fd = -1 // borrowed — never closed here
-	if cs.write_deadline != 0 {
-		cs.write_deadline = 0
-		st.parked--
-	}
+	end_write_wait(mut st, mut cs)
 	if cs.close_after_flush {
 		close_drained(epoll_fd, fd, active_conns, mut st, mut cs)
 		return false
@@ -967,10 +1012,7 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 	cs.write_buf.clear()
 	cs.write_off = 0
 	cs.file_fd = -1 // borrowed — never closed here
-	if cs.write_deadline != 0 {
-		cs.write_deadline = 0
-		st.parked--
-	}
+	end_write_wait(mut st, mut cs)
 	// A closing connection (begin_close) and this was the last, backpressured
 	// chunk of its reply: the response is fully out, so close.
 	if cs.close_after_flush {
@@ -1062,9 +1104,7 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			if cs.read_deadline != 0 {
 				st.parked--
 			}
-			if cs.write_deadline != 0 {
-				st.parked--
-			}
+			end_write_wait(mut st, mut cs)
 			if cs.idle_deadline != 0 {
 				st.parked--
 			}
@@ -1084,7 +1124,6 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			}
 			cs.write_off = 0
 			cs.read_deadline = 0
-			cs.write_deadline = 0
 			cs.idle_deadline = 0
 			cs.file_fd = -1
 			cs.file_off = 0

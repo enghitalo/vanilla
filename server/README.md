@@ -136,7 +136,8 @@ fn main() {
 
 `new_server(ServerConfig) !Server` validates the config; `srv.run()`
 spawns the workers and blocks; `srv.shutdown(grace_ms int)` shuts the listeners
-and drains in-flight requests up to the grace period.
+and drains in-flight requests up to the grace period. On epoll and io_uring a
+response still going out to a slow client is in flight too.
 
 On POSIX, if SIGPIPE still has its default action, `new_server` makes the
 whole process ignore it: a write to a peer that has closed or reset the

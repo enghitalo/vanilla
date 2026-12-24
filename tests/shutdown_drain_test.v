@@ -19,6 +19,13 @@
 //     which only notices a parked client's hangup when it resumes, then);
 //   * a continuation that re-parks (a multi-step chain) is waited for to the
 //     end and counted once;
+//   * a response still going out to a client that reads slowly is waited for,
+//     to its last byte, whether it is in the write buffer or a file region
+//     (core.queue_file); one that its client never reads holds shutdown() for
+//     the grace and no longer; the connection does not count once it is idle
+//     (epoll and io_uring; kqueue, IOCP and poll do not wait for it yet, #422);
+//   * so is the reply to a streamed upload, held until the whole body came
+//     (epoll);
 //   * clients queued on one shared persistent fd (pg_async pipelining), one of
 //     them gone (a tombstone), are all waited for and leave nothing counted.
 //
@@ -28,6 +35,7 @@
 // are parked" (sd_until_parked): the handlers count their parks, then the
 // server's in-flight sum must reach that number — asserted too, after the
 // shutdown: a parked request must count as in flight.
+import os
 import server
 import core
 import socket
@@ -80,12 +88,30 @@ const sd_pq_req = 'GET /pq HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const sd_pq_prefix = 'GET /pq '.bytes()
 const sd_pq_head = 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n'.bytes()
 
+// How long the slow reader leaves a /big* response alone during shutdown().
+const sd_slow_ms = 700
+
 // /busy runs for 800 ms on the worker before it answers (a synchronous slow
 // handler, e.g. an inline password hash): it is in flight the whole time.
 const sd_busy_ms = 800
 const sd_busy_req = 'GET /busy HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const sd_busy_prefix = 'GET /busy '.bytes()
 const sd_busy = 'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nbusy'.bytes()
+
+// /big and /bigfile answer sd_big_len bytes, more than the sockets hold for a
+// client that is not reading: from the write buffer, and as a file region
+// (bytes where the worker takes no region).
+const sd_big_len = 6 * 1024 * 1024
+const sd_big_req = 'GET /big HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const sd_big_prefix = 'GET /big '.bytes()
+const sd_bigfile_req = 'GET /bigfile HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const sd_bigfile_prefix = 'GET /bigfile '.bytes()
+const sd_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: 6291456\r\nConnection: keep-alive\r\n\r\n'.bytes()
+
+// The head of an upload too large to buffer (above 1 MiB): answered from the
+// head, with sd_ok, once its body has come in two halves of sd_up_half.
+const sd_up_half = 1024 * 1024
+const sd_up_req = 'POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 2097152\r\n\r\n'.bytes()
 
 const sd_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'.bytes()
 
@@ -95,6 +121,7 @@ struct SdUpstream {
 mut:
 	up0 i64 = -1 // the end every /pq parks on (server side)
 	up1 i64 = -1 // the end the "DB" writes results into
+	big i64 = -1 // the file /bigfile sends
 }
 
 const sd_up = &SdUpstream{}
@@ -151,6 +178,16 @@ fn sd_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		stdatomic.add_i64(&r.n, 1)
 		time.sleep(sd_busy_ms * time.millisecond)
 		out << sd_busy
+		return .done
+	}
+	if sd_has_prefix(req, sd_big_prefix) || sd_has_prefix(req, sd_bigfile_prefix) {
+		big := int(stdatomic.load_i64(&sd_up.big))
+		out << sd_big_head
+		if sd_has_prefix(req, sd_big_prefix) || !core.queue_file(big, 0, sd_big_len) {
+			core.append_file_region(mut out, big, 0, sd_big_len)
+		}
+		r := unsafe { sd_runs }
+		stdatomic.add_i64(&r.n, 1)
 		return .done
 	}
 	out << sd_ok
@@ -486,7 +523,167 @@ fn check_shutdown_waits_for_pipelined_parks(backend server.IOBackend, hangup_see
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked by the pipelined queue'
 }
 
+// sd_big_open makes the file of /big and /bigfile and returns its path.
+fn sd_big_open() !(os.File, string) {
+	path := os.join_path(os.temp_dir(), 'vanilla_sd_big_${os.getpid()}.bin')
+	os.write_file(path, 'f'.repeat(sd_big_len))!
+	f := os.open(path)!
+	mut u := unsafe { sd_up }
+	stdatomic.store_i64(&u.big, i64(f.fd))
+	return f, path
+}
+
+// sd_until_answered waits, for at most 3 s, until the handler of `runs` /big*
+// requests has returned, then a moment more for what the sockets take.
+fn sd_until_answered(runs i64) {
+	r := unsafe { sd_runs }
+	for _ in 0 .. 3000 {
+		if stdatomic.load_i64(&r.n) >= runs {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	time.sleep(100 * time.millisecond)
+}
+
+// sd_read_big leaves the response alone for after_ms, then reads it, for at
+// most 10 s, and returns how many of its bytes came as they should.
+fn sd_read_big(fd int, after_ms int) int {
+	time.sleep(after_ms * time.millisecond)
+	mut buf := []u8{len: 64 * 1024}
+	mut got := 0
+	sw := time.new_stopwatch()
+	for got < sd_big_head.len + sd_big_len && sw.elapsed().milliseconds() < 10_000 {
+		n := C.vanilla_read(fd, buf.data, u64(buf.len))
+		if n == 0 {
+			break
+		}
+		if n < 0 {
+			time.sleep(time.millisecond)
+			continue
+		}
+		for i in 0 .. n {
+			want := if got < sd_big_head.len { sd_big_head[got] } else { u8(`f`) }
+			if buf[i] != want {
+				return got
+			}
+			got++
+		}
+	}
+	return got
+}
+
+// check_shutdown_waits_for_slow_reader: a response larger than the sockets
+// hold, and a client that starts to read it sd_slow_ms after shutdown(8000).
+// shutdown() returns once the last byte left the worker, with the connection
+// idle: before that, `shutdown(); exit(0)` cut the response short.
+fn check_shutdown_waits_for_slow_reader(backend server.IOBackend, req []u8) ! {
+	sd_reset_parks()
+	mut f, path := sd_big_open()!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut h := vtest.start(sd_config(backend))!
+	defer {
+		h.stop()
+	}
+	fd := sd_send(h.port(), req)!
+	defer {
+		transport.close_fd(fd)
+	}
+	sd_until_answered(1)
+	counted := sd_inflight(mut h)
+	reader := spawn sd_read_big(fd, sd_slow_ms)
+	waited := sd_shutdown(mut h, 8000)
+	got := reader.wait()
+	what := req.bytestr().all_before(' HTTP')
+	assert waited >= sd_slow_ms - 200, '${backend}, ${what}: shutdown(8000) returned after ${waited} ms with the response still going out'
+	assert got == sd_big_head.len + sd_big_len, '${backend}, ${what}: ${got} good bytes of ${sd_big_head.len + sd_big_len}'
+	assert waited < 7000, '${backend}, ${what}: shutdown(8000) waited ${waited} ms: the response kept its count after it was sent'
+	assert counted == 1, '${backend}, ${what}: a response still going out must count as in flight, the sum was ${counted}'
+	left := sd_until_inflight(mut h, 0)
+	assert left == 0, '${backend}, ${what}: ${left} in-flight count(s) leaked after the response was sent'
+	// The connection is open and idle, and holds nothing.
+	again := sd_shutdown(mut h, 5000)
+	assert again < 1000, '${backend}, ${what}: an idle connection held shutdown(5000) for ${again} ms'
+}
+
+// check_shutdown_grace_bounds_unread: a client that never reads its response
+// holds shutdown(500) for the grace, and no longer; its count goes with it.
+fn check_shutdown_grace_bounds_unread(backend server.IOBackend, req []u8) ! {
+	sd_reset_parks()
+	mut f, path := sd_big_open()!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut h := vtest.start(sd_config(backend))!
+	defer {
+		h.stop()
+	}
+	fd := sd_send(h.port(), req)!
+	sd_until_answered(1)
+	waited := sd_shutdown(mut h, 500)
+	transport.close_fd(fd)
+	left := sd_until_inflight(mut h, 0)
+	assert waited >= 450, '${backend}: shutdown(500) returned after ${waited} ms with a response nobody reads still going out'
+	assert waited < 2500, '${backend}: shutdown(500) waited ${waited} ms'
+	assert left == 0, '${backend}: ${left} in-flight count(s) leaked by a client that left without reading'
+}
+
+// check_shutdown_waits_for_a_streamed_upload: half of a large body is in, and
+// with it the handler's answer, which goes out only after the other half. The
+// client sends that sd_slow_ms after shutdown(8000), and gets its answer.
+fn check_shutdown_waits_for_a_streamed_upload(backend server.IOBackend) ! {
+	sd_reset_parks()
+	mut h := vtest.start(sd_config(backend))!
+	defer {
+		h.stop()
+	}
+	fd := sd_send(h.port(), sd_up_req)!
+	defer {
+		transport.close_fd(fd)
+	}
+	half := []u8{len: sd_up_half, init: `u`}
+	assert testkit.fd_write_all(fd, half, 3000)
+	counted := sd_until_inflight(mut h, 1)
+	sender := spawn fn [fd, half] () bool {
+		time.sleep(sd_slow_ms * time.millisecond)
+		return testkit.fd_write_all(fd, half, 3000)
+	}()
+	waited := sd_shutdown(mut h, 8000)
+	sent := sender.wait()
+	got := testkit.fd_read_until(fd, '\r\n\r\nok', 2000)
+	assert waited >= sd_slow_ms - 200, '${backend}: shutdown(8000) returned after ${waited} ms with an upload under way'
+	assert sent && got == sd_ok.bytestr(), '${backend}: the upload was not answered: ${got}'
+	assert waited < 7000, '${backend}: shutdown(8000) waited ${waited} ms: the upload kept its count after it was answered'
+	assert counted == 1, '${backend}: a held reply must count as in flight, the sum was ${counted}'
+	left := sd_until_inflight(mut h, 0)
+	assert left == 0, '${backend}: ${left} in-flight count(s) leaked after the upload was answered'
+}
+
 // --- epoll --------------------------------------------------------------------
+
+fn test_epoll_shutdown_waits_for_a_streamed_upload() ! {
+	$if linux {
+		check_shutdown_waits_for_a_streamed_upload(.epoll)!
+	}
+}
+
+fn test_epoll_shutdown_waits_for_slow_reader() ! {
+	$if linux {
+		check_shutdown_waits_for_slow_reader(.epoll, sd_big_req)!
+		check_shutdown_waits_for_slow_reader(.epoll, sd_bigfile_req)!
+	}
+}
+
+fn test_epoll_shutdown_grace_bounds_unread() ! {
+	$if linux {
+		check_shutdown_grace_bounds_unread(.epoll, sd_big_req)!
+		check_shutdown_grace_bounds_unread(.epoll, sd_bigfile_req)!
+	}
+}
 
 fn test_epoll_shutdown_waits_for_running() ! {
 	$if linux {
@@ -541,6 +738,26 @@ fn test_iouring_shutdown_waits_for_running() ! {
 			return
 		}
 		check_shutdown_waits_for_running(.io_uring)!
+	}
+}
+
+fn test_iouring_shutdown_waits_for_slow_reader() ! {
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_shutdown_waits_for_slow_reader(.io_uring, sd_big_req)!
+	}
+}
+
+fn test_iouring_shutdown_grace_bounds_unread() ! {
+	$if linux {
+		if !server.iou_backend_available() {
+			eprintln('[test] io_uring unavailable; skipping')
+			return
+		}
+		check_shutdown_grace_bounds_unread(.io_uring, sd_big_req)!
 	}
 }
 

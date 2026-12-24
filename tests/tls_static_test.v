@@ -851,6 +851,54 @@ fn check_past_cap_file(backend server.IOBackend, ktls bool, pipelined int) ! {
 	assert accepted == 1, 'ktls=${ktls} pipelined=${pipelined}: ${accepted} hand-offs, want 1'
 }
 
+// ts_shutdown calls shutdown(grace_ms) and returns how long it blocked, in ms.
+fn ts_shutdown(h &vtest.Harness, grace_ms int) i64 {
+	sw := time.new_stopwatch()
+	unsafe {
+		mut hm := &vtest.Harness(voidptr(h))
+		hm.server_ref().shutdown(grace_ms)
+	}
+	return sw.elapsed().milliseconds()
+}
+
+// Server.shutdown() waits for a body still going out over TLS (vanilla#422):
+// the client starts to read 500 ms after the call and gets all of it; one that
+// never reads holds shutdown() for the grace, and no longer. Over plain HTTP:
+// tests/shutdown_drain_test.v.
+fn check_shutdown_waits_for_the_body(backend server.IOBackend, ktls bool) ! {
+	$if tinyc {
+		return // the handler appends the body whole, past the pending-write cap
+	}
+	mut fx := ts_fixture('shutdown', false)!
+	defer {
+		ts_cleanup(mut fx)
+	}
+	mut h := ts_start(backend, fx, ktls)!
+	defer {
+		h.stop()
+	}
+	tx0 := ts_tls_tx()
+	mut c := ts_dial(h.port())!
+	defer {
+		ts_close(mut c)
+	}
+	mode_ok, mode_why := ts_mode_ok(mut c, ktls, tx0)
+	assert mode_ok, mode_why
+	want := ts_past_cap_head.len + int(ts_past_cap_len)
+	c.write(ts_get('/past_cap', ''))!
+	mut got := ts_read_n(mut c, 1024).len // the worker is in the body now
+	time.sleep(ts_park_wait) // not reading: it parks the rest
+	unread := ts_shutdown(h, 300)
+	t := spawn ts_shutdown(h, 5000)
+	time.sleep(500 * time.millisecond)
+	got += ts_read_n(mut c, want - got).len
+	waited := t.wait()
+	assert got == want, 'ktls=${ktls}: ${got} of ${want} bytes'
+	assert unread >= 250 && unread < 2000, 'ktls=${ktls}: shutdown(300) took ${unread} ms with a body nobody was reading'
+	assert waited >= 250, 'ktls=${ktls}: shutdown(5000) returned after ${waited} ms with the body still going out'
+	assert waited < 4500, 'ktls=${ktls}: shutdown(5000) waited ${waited} ms: the body kept its count after it was sent'
+}
+
 // A file replaced on disk (rename of a same-length file) is served on the
 // next request of the same keep-alive connection — on kTLS from the new
 // snapshot's fd — then on a fresh connection, and a restore by rename is
@@ -1229,6 +1277,15 @@ fn test_epoll_tls_static_slow_reader_parks_mid_file() ! {
 			check_slow_reader_parks_mid_file(.epoll, true, false)!
 			check_slow_reader_parks_mid_file(.epoll, false, true)!
 			check_slow_reader_parks_mid_file(.epoll, false, false)!
+		}
+	}
+}
+
+fn test_epoll_tls_static_shutdown_waits_for_the_body() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_shutdown_waits_for_the_body(.epoll, true)!
+			check_shutdown_waits_for_the_body(.epoll, false)!
 		}
 	}
 }

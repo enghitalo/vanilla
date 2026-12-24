@@ -127,9 +127,20 @@ pub fn (s &Server) push_stats() PushStats {
 // request parked for good (a stream that waits on a watch) holds the drain
 // for the whole grace. A parked client that disconnects stops counting at
 // once on epoll, kqueue and IOCP; io_uring notices only when its request
-// resumes. A subscribed connection (core.EventLoop.subscribe: an SSE stream, a
+// resumes.
+//
+// A response still going out to a client that reads slowly is in flight too, on
+// epoll and io_uring (not yet on kqueue, IOCP and poll: #422), until its last
+// byte is handed to the kernel, whether it waits in the write buffer or is a
+// file region (core.queue_file). A client that stops reading holds the drain
+// for the whole grace, unless Limits.write_timeout_ms closes it first. On epoll
+// so is the reply to a streamed upload (a body above 1 MiB), which goes out
+// only once the whole body came.
+//
+// A subscribed connection (core.EventLoop.subscribe: an SSE stream, a
 // WebSocket) is not parked: its wake fn gets .shutdown, and the drain waits
-// for that delivery, not for the connection.
+// for that delivery, not for the connection, nor for a client that is slow to
+// read what the wake fn wrote.
 //
 // The drain is PRECISE: it sums the per-worker in-flight counters and returns
 // the instant they all hit zero, so an idle server shuts down in ~milliseconds
