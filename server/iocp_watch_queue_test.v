@@ -165,6 +165,7 @@ fn qt_queue(w &WinWorker, fd int) []int {
 // does, without serving it; nil when none comes within 200 ms. The reports that
 // are stale (a watch armed again or closed since) are served on the way: they
 // change nothing.
+@[unsafe]
 fn qt_wait(mut w WinWorker) &WinOp {
 	mut got := []iocp.Completion{len: 1}
 	for {
@@ -186,7 +187,7 @@ fn qt_wait(mut w WinWorker) &WinOp {
 
 // qt_serve serves the next report, which must be fd's.
 fn qt_serve(mut w WinWorker, fd int) {
-	mut op := qt_wait(mut w)
+	mut op := unsafe { qt_wait(mut w) }
 	assert unsafe { op != nil } && op.fd == fd, 'no report of fd ${fd}'
 	w.on_watch_event(mut op)
 }
@@ -338,7 +339,7 @@ fn test_watch_for_another_caller_from_the_heads_run() {
 	assert qt_at(w, r2).armed()
 	assert w.run_src == -1
 	// The readiness is the new watch's own: its poll reports.
-	op := qt_wait(mut w)
+	op := unsafe { qt_wait(mut w) }
 	assert unsafe { op != nil } && op.fd == r2
 }
 
@@ -719,7 +720,7 @@ fn test_one_event_serves_the_queue() {
 	assert w.drain_fd == -1 && w.run_src == -1
 	// The next report: the third finishes, and the fourth with it.
 	rr.rearm = -1
-	mut op := qt_wait(mut w)
+	mut op := unsafe { qt_wait(mut w) }
 	assert unsafe { op != nil }
 	w.on_watch_event(mut op)
 	assert qt_runs.order == [0, 1, 2, 2, 3]
@@ -834,7 +835,7 @@ fn test_join_on_a_closed_fd_retires_its_waiters() {
 		w.drop_watch(r, qt_c1) // a tombstone behind the head
 		C.close(r)
 		if served {
-			mut op := qt_wait(mut w)
+			mut op := unsafe { qt_wait(mut w) }
 			assert unsafe { op != nil } && op.poll.events & iocp.afd_local_close != 0
 			w.on_watch_event(mut op)
 			assert qt_at(w, r).gone && qt_at(w, r).client_fd == parked && !qt_at(w, r).armed()
@@ -921,7 +922,7 @@ fn test_tombstone_run_watches() {
 	assert run.last_watched == other && qt_queue(w, other) == [win_watch_orphaned]
 	assert qt_at(w, other).queue[0].udata == voidptr(u64(8))
 	assert qt_at(w, other).writable && voidptr(qt_at(w, other).poll) != other_poll
-	op := qt_wait(mut w) // a socket with room is writable at once
+	op := unsafe { qt_wait(mut w) } // a socket with room is writable at once
 	assert unsafe { op != nil } && op.fd == other && op.poll.events & iocp.afd_send != 0
 	// A request-owned fd: not armed, not recorded, closed after the run.
 	timer, _ := qt_pipe()

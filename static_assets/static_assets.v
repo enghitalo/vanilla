@@ -51,7 +51,7 @@ module static_assets
 // Replace files atomically (write a temporary file in the same directory,
 // then rename it over the old one): an in-place rewrite can be caught half
 // written, and two same-size in-place writes within one kernel timestamp tick
-// look identical to stat(2).
+// (1-4 ms; up to 16 ms on Windows) look identical to stat(2).
 //
 // WINDOWS: the server holds the file of every disk-backed snapshot open, with or
 // without follow_disk, and there MoveFileEx, the usual rename, does not replace a

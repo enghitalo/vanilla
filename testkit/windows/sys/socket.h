@@ -49,8 +49,17 @@
 // Which sockets are the write end of a pipe, by number / 4.
 static unsigned char vt_pipe_write_end[1 << 16];
 
+// Whether fd can be a socket. The process also holds handles that it inherited,
+// and a Winsock call on a pipe that another process is reading waits until that
+// read ends: every program that a GitHub runner starts has such a pipe of the
+// runner. The access a handle was opened with tells them apart, and asking for
+// it leaves the pipe alone: a socket's has WRITE_DAC, a pipe's does not.
 static inline int vt_maybe_socket(int fd) {
-	return fd > 2 && (fd & 3) == 0;
+	static LONG (WINAPI *query)(HANDLE, int, void *, ULONG, ULONG *);
+	ULONG info[14]; // a PUBLIC_OBJECT_BASIC_INFORMATION: info[1] is the access
+	if (fd <= 2 || (fd & 3) != 0) return 0;
+	if (query == NULL) *(FARPROC *)&query = GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+	return query((HANDLE)(ULONG_PTR)fd, 0, info, sizeof info, NULL) >= 0 && (info[1] & WRITE_DAC) != 0;
 }
 
 static inline int vt_is_socket(int fd) {

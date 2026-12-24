@@ -900,6 +900,9 @@ fn check_same_length_rename(tag string, size int, memory_fallback bool) {
 		assert snap.in_memory == (size < fd_threshold || memory_fallback)
 		assert (snap.file_fd >= 0) == (size >= fd_threshold)
 	}
+	// Served from disk only, B has another ETag because it has another mtime,
+	// and file times advance in ticks (1-4 ms; up to 16 ms on Windows).
+	time.sleep(20 * time.millisecond)
 	replace(dir, 'f.bin', b)
 	r2 := get(s, '/f.bin')
 	assert body_of(r2) == b
@@ -956,7 +959,8 @@ fn test_follow_in_place_same_size() {
 	s := follow_server(dir, false)
 	assert body_of(get(s, '/f.txt')) == a
 	// Same inode, same size: only mtime_ns/ctime_ns change. Kernel timestamps
-	// are coarse (a tick is 1-4 ms), so the writes are 20 ms apart.
+	// are coarse (a tick is 1-4 ms, on Windows up to 16), so the writes are
+	// 20 ms apart.
 	time.sleep(20 * time.millisecond)
 	os.write_file_array(path, b) or { panic(err) }
 	assert os.stat(path) or { panic(err) }.inode == ino
