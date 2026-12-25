@@ -1471,3 +1471,525 @@ fn test_an_open_body_keeps_only_what_is_unsent() {
 	assert got == sent
 	assert c.streams.len == 0
 }
+
+// The bound on the request bodies of one connection (vanilla#436): above
+// max_held_bytes a stream does not get its window back, but the one with the
+// most of its body here does, so an upload always ends. The client below
+// keeps the windows as a real one does and sends whatever they let it: when it
+// can send nothing and has something left, the server has stalled it.
+
+struct UploadStream {
+	id   u32
+	size int
+mut:
+	sent   int
+	window int = default_window_size
+	ended  bool // its END_STREAM went out, or it was reset
+}
+
+struct Uploader {
+mut:
+	conn    &ServerConn
+	streams []UploadStream
+	window  int = default_window_size
+	reqs    []Http2Request
+	out     []u8
+	peak    i64 // of what the connection held
+	refused int
+}
+
+fn upload_byte(id u32, at int) u8 {
+	return u8((int(id) * 31 + at) % 251)
+}
+
+// new_uploader opens a stream for each size, in one burst.
+fn new_uploader(sizes []int) &Uploader {
+	mut u := &Uploader{
+		conn: new_server_conn()
+	}
+	mut input := []u8{}
+	input << preface_tail
+	write_settings(mut input, [])
+	block := post_request_block('/up', 'x')
+	for i, size in sizes {
+		id := u32(1 + 2 * i)
+		write_frame_header(mut input, .headers, flag_end_headers, id, block.len)
+		input << block
+		u.streams << UploadStream{
+			id:   id
+			size: size
+		}
+	}
+	u.feed(input)
+	return u
+}
+
+// feed gives the server bytes, and takes in the windows it opens.
+fn (mut u Uploader) feed(input []u8) {
+	consumed, closing := u.conn.consume(input, mut u.out, mut u.reqs)
+	assert consumed == input.len
+	assert !closing
+	if u.conn.body_held > u.peak {
+		u.peak = u.conn.body_held
+	}
+	u.read_windows()
+}
+
+fn (mut u Uploader) read_windows() {
+	for f in frames_of(u.out) {
+		if f.fh.type_ == .rst_stream {
+			u.refused++
+		}
+		if f.fh.type_ != .window_update {
+			continue
+		}
+		n := int(read_u32(f.payload, 0))
+		if f.fh.stream_id == 0 {
+			u.window += n
+			assert u.window <= default_window_size
+			continue
+		}
+		mut s := &u.streams[int(f.fh.stream_id - 1) / 2]
+		assert !s.ended, 'WINDOW_UPDATE on stream ${s.id}, which had ended'
+		s.window += n
+		assert s.window <= default_window_size
+	}
+	u.out.clear()
+	// What the server does not count, it gave back; what it kept, it owes.
+	for s in u.streams {
+		if st := u.conn.streams.get(s.id) {
+			assert s.ended || int(st.recv_window) == s.window
+		}
+	}
+}
+
+// send sends up to one frame on a stream, `keep` bytes short of its end, and
+// reports whether it could.
+fn (mut u Uploader) send(i int, keep int) bool {
+	mut s := &u.streams[i]
+	mut n := s.size - keep - s.sent
+	for limit in [default_max_frame_size, s.window, u.window] {
+		if n > limit {
+			n = limit
+		}
+	}
+	if s.ended || n <= 0 {
+		return false
+	}
+	mut input := []u8{cap: n + frame_header_len}
+	last := s.sent + n == s.size
+	write_data_header(mut input, s.id, n, last)
+	for at in s.sent .. s.sent + n {
+		input << upload_byte(s.id, at)
+	}
+	s.sent += n
+	s.window -= n
+	u.window -= n
+	s.ended = last
+	u.feed(input)
+	return true
+}
+
+// send_all goes round the streams until none can send.
+fn (mut u Uploader) send_all(keep int) {
+	for {
+		mut moved := false
+		for i in 0 .. u.streams.len {
+			if u.send(i, keep) {
+				moved = true
+			}
+		}
+		if !moved {
+			break
+		}
+	}
+}
+
+fn (mut u Uploader) reset_stream(i int) {
+	mut input := []u8{}
+	write_rst_stream(mut input, u.streams[i].id, .cancel)
+	u.streams[i].ended = true
+	u.feed(input)
+}
+
+// answer checks the bodies of the requests that completed, and answers them.
+fn (mut u Uploader) answer() int {
+	n := u.reqs.len
+	for req in u.reqs {
+		s := u.streams[int(req.stream_id - 1) / 2]
+		assert req.body.len == s.size
+		for at := 0; at < s.size; at += 97 {
+			assert req.body[at] == upload_byte(s.id, at), 'stream ${s.id}: byte ${at}'
+		}
+		u.conn.write_response_data(mut u.out, req.stream_id, [u8(1)])
+	}
+	u.reqs.clear()
+	u.read_windows()
+	return n
+}
+
+fn (u &Uploader) waiting() int {
+	mut n := 0
+	for s in u.streams {
+		if !s.ended {
+			n++
+		}
+	}
+	return n
+}
+
+// body_bytes is the sum body_held stands for.
+fn (c &ServerConn) body_bytes() i64 {
+	mut n := i64(0)
+	for i in 0 .. stream_slots {
+		if c.streams.ids[i] != 0 {
+			n += c.streams.vals[i].body.len
+		}
+	}
+	return n
+}
+
+// body_buffers is the sum body_memory stands for.
+fn (c &ServerConn) body_buffers() i64 {
+	mut n := i64(0)
+	for i in 0 .. stream_slots {
+		if c.streams.ids[i] != 0 {
+			n += c.streams.vals[i].body.cap
+		}
+	}
+	for s in c.free_streams {
+		n += s.body.cap
+	}
+	return n
+}
+
+// As many uploads as there are streams, 38 MiB together. While none ends (the
+// client keeps the last byte of each back) the server holds the bound, what is
+// left of each window, and one whole body. Then all of them end, each with its
+// own body.
+fn test_uploads_above_the_bound_all_end() {
+	size := 300_000
+	mut u := new_uploader([]int{len: max_concurrent_streams, init: size})
+	u.send_all(1)
+	assert u.reqs.len == 0
+	for i in 0 .. stream_slots {
+		if u.conn.streams.ids[i] != 0 {
+			// Its buffer frees the blocks it outgrows, from its first body on.
+			assert u.conn.streams.vals[i].body.flags.has(.noslices)
+		}
+	}
+	assert u.conn.above_bound
+	assert u.peak > max_held_bytes
+	assert u.peak <= max_held_bytes + i64(max_concurrent_streams) * default_window_size + size
+	mut served := 0
+	for u.waiting() > 0 {
+		before := served
+		u.send_all(0)
+		served += u.answer()
+		assert served > before, '${u.waiting()} uploads wait for a window nobody opens'
+	}
+	assert served == max_concurrent_streams
+	assert u.refused == 0
+	assert u.conn.body_held == 0 && !u.conn.above_bound
+	assert u.conn.streams.len == 0
+	assert u.conn.body_memory <= max_held_bytes + i64(max_concurrent_streams) * kept_buffer_bytes
+}
+
+// The same uploads, answered as each ends.
+fn test_uploads_answered_at_once_all_end() {
+	mut u := new_uploader([]int{len: max_concurrent_streams, init: 100_000 + index * 1000})
+	mut served := 0
+	for u.waiting() > 0 {
+		mut moved := false
+		for i in 0 .. u.streams.len {
+			if u.send(i, 0) {
+				moved = true
+				served += u.answer()
+			}
+		}
+		assert moved, '${u.waiting()} uploads wait for a window nobody opens'
+	}
+	assert served == max_concurrent_streams && u.refused == 0
+	assert u.conn.body_held == 0 && !u.conn.above_bound
+}
+
+// stalled returns a connection above the bound: the first stream has `most`
+// bytes, and the others have used up a window that was not given back.
+fn stalled(most int) &Uploader {
+	mut sizes := []int{len: 64, init: 1 << 20}
+	sizes[0] = most + 1
+	mut u := new_uploader(sizes)
+	for u.streams[0].sent < most {
+		assert u.send(0, 1)
+	}
+	for i in 1 .. u.streams.len {
+		for u.send(i, 1) {
+		}
+	}
+	assert u.conn.above_bound
+	assert u.conn.goes_on == 1
+	mut empty := 0
+	for s in u.streams {
+		if s.window == 0 {
+			empty++
+		}
+	}
+	assert empty > 30
+	return u
+}
+
+// The windows come back when room does, whichever way: the upload that had the
+// most ends and is answered, is reset by its client, by the application, or by
+// the server, for trailers that are not allowed.
+fn test_kept_windows_come_back() {
+	most := 6 * 1024 * 1024
+	for how in ['answered', 'reset', 'aborted', 'trailers'] {
+		mut u := stalled(most)
+		held := u.conn.body_held
+		match how {
+			'answered' {
+				assert u.send(0, 0)
+				assert u.reqs.len == 1
+				// Complete and not answered: it is still held.
+				assert u.conn.body_held > max_held_bytes && u.conn.above_bound
+				u.answer()
+			}
+			'reset' {
+				u.reset_stream(0)
+			}
+			'aborted' {
+				u.streams[0].ended = true
+				u.conn.abort_stream(mut u.out, 1, .cancel)
+				u.read_windows()
+			}
+			else {
+				// Trailers that are not allowed: the request is malformed.
+				mut block := []u8{}
+				encode_literal(mut block, ':path', '/')
+				mut input := []u8{}
+				write_frame_header(mut input, .headers, flag_end_headers | flag_end_stream, 1,
+					block.len)
+				input << block
+				u.streams[0].ended = true
+				u.feed(input)
+				assert u.refused == 1
+			}
+		}
+
+		assert u.conn.body_held <= held - most, how
+		assert !u.conn.above_bound, how
+		for i in 1 .. u.streams.len {
+			assert u.streams[i].window == default_window_size, '${how}: stream ${u.streams[i].id}'
+		}
+	}
+}
+
+// When the upload that goes on ends without making enough room, by its last
+// DATA or by trailers, the next one gets its window, and only that one.
+fn test_the_next_upload_goes_on() {
+	for how in ['data', 'trailers'] {
+		mut u := stalled(max_body_bytes - 1)
+		if how == 'data' {
+			assert u.send(0, 0)
+		} else {
+			mut block := []u8{}
+			encode_literal(mut block, 'x-sum', '1')
+			mut input := []u8{}
+			write_frame_header(mut input, .headers, flag_end_headers | flag_end_stream, 1,
+				block.len)
+			input << block
+			u.streams[0].ended = true
+			u.feed(input)
+		}
+		assert u.reqs.len == 1 // and nobody answers it
+		assert u.conn.above_bound
+		next := u.conn.goes_on
+		assert next > 1
+		for s in u.streams[1..] {
+			assert s.window == if s.id == next { default_window_size } else { 0 }, '${how}: stream ${s.id}'
+		}
+	}
+}
+
+// The upload whose reset makes room is one that waited itself: nothing is
+// sent on it any more (read_windows checks).
+fn test_no_window_for_a_stream_that_ended() {
+	mut u := stalled(6 * 1024 * 1024)
+	for i := u.streams.len - 1; u.conn.above_bound; i-- {
+		assert u.streams[i].window == 0
+		u.reset_stream(i)
+	}
+	assert u.conn.body_held <= max_held_bytes
+}
+
+// Complete requests nobody has answered hold their bodies too: above the bound
+// not even the largest upload goes on, until one of them is answered.
+fn test_unanswered_requests_hold_the_uploads_back() {
+	mut sizes := []int{len: 12, init: 1 << 20}
+	mut u := new_uploader(sizes)
+	for i in 0 .. 9 {
+		for u.send(i, 0) {
+		}
+	}
+	assert u.reqs.len == 9
+	u.send_all(0)
+	assert u.conn.goes_on == 0
+	assert u.reqs.len == 9
+	assert u.conn.body_held <= max_held_bytes + (1 << 20) + 3 * default_window_size
+	// One answer brings the complete ones to the bound, though the client has
+	// not opened a window for it: one upload goes on.
+	first := u.reqs[0]
+	u.reqs.delete(0)
+	u.conn.conn_send_window = 0
+	u.conn.write_response_data(mut u.out, first.stream_id, [u8(1)])
+	u.conn.conn_send_window = default_window_size
+	u.read_windows()
+	next := u.conn.goes_on
+	assert next != 0
+	assert u.streams[int(next - 1) / 2].window == default_window_size
+	mut served := 1
+	for u.waiting() > 0 {
+		u.send_all(0)
+		n := u.answer()
+		assert n > 0
+		served += n
+	}
+	assert served == sizes.len
+}
+
+// An answer that waits for the client's window does not hold its request.
+fn test_a_parked_response_does_not_hold_the_request() {
+	mut u := new_uploader([1000, 1000, 1000])
+	u.conn.conn_send_window = 0
+	u.send_all(0)
+	assert u.conn.body_held == 3000
+	u.conn.write_response_data(mut u.out, 1, u.reqs[0].body)
+	assert u.conn.body_held == 2000
+	u.conn.write_response_body(mut u.out, 3, [u8(1)], false)
+	assert u.conn.body_held == 2000
+	u.conn.write_response_body(mut u.out, 3, []u8{}, true)
+	assert u.conn.body_held == 1000
+	u.conn.write_response_body(mut u.out, 5, [u8(1)], false)
+	u.conn.write_response_trailers(mut u.out, 5, trailers_block())
+	assert u.conn.body_held == 0
+	assert u.out.len == 0
+	// The parked answer is a copy: the request's own body, as it was sent.
+	mut wu := []u8{}
+	write_window_update(mut wu, 0, 1000)
+	u.conn.consume(wu, mut u.out, mut u.reqs)
+	mut got := []u8{}
+	for f in frames_of(u.out) {
+		if f.fh.stream_id == 1 {
+			got << f.payload
+		}
+	}
+	assert got.len > 0 && got == []u8{len: got.len, init: upload_byte(1, index)}
+}
+
+// Above the bound a stream that is open but sends nothing, the first one here,
+// holds nobody up.
+fn test_an_idle_stream_holds_nobody_up() {
+	mut u := new_uploader([]int{len: 64, init: 300_000})
+	mut served := 0
+	mut above := false
+	for u.waiting() > 1 {
+		mut moved := false
+		for i in 1 .. u.streams.len {
+			if u.send(i, 0) {
+				moved = true
+				above = above || u.conn.above_bound
+				served += u.answer()
+			}
+		}
+		assert moved, '${u.waiting()} uploads wait for a window nobody opens'
+	}
+	assert above
+	assert served == 63
+}
+
+// Above the bound the upload with the most of its body here goes on, not the
+// oldest, and it stays the one though another passes it with what was left of
+// its window: or each stream in turn could grow to the largest body.
+fn test_one_upload_goes_on_until_it_ends() {
+	mut u := new_uploader([6 * 1024 * 1024, 6 * 1024 * 1024, 1 << 20])
+	for _ in 0 .. 255 {
+		assert u.send(0, 0)
+	}
+	for _ in 0 .. 256 {
+		assert u.send(1, 0)
+	}
+	assert u.send(2, 0) && !u.conn.above_bound
+	assert u.send(2, 0) && u.conn.above_bound
+	assert u.conn.goes_on == 3
+	for u.send(0, 0) {
+	}
+	assert u.streams[0].sent > u.streams[1].sent
+	assert u.streams[0].window == 0
+	assert u.conn.goes_on == 3
+	assert u.send(1, 0)
+	assert u.streams[1].window == default_window_size
+	assert u.streams[0].window == 0
+}
+
+// A handler may slice the body it was given: the buffer is still the stream's,
+// and still counted.
+fn test_a_sliced_body_keeps_its_buffer() {
+	mut u := new_uploader([1000])
+	u.send_all(0)
+	kept := u.conn.body_memory
+	assert kept >= 1000
+	u.conn.write_response_data(mut u.out, 1, u.reqs[0].body[..10])
+	assert u.conn.body_memory == kept
+	assert u.conn.body_buffers() == kept
+	u.conn.reset()
+	assert u.conn.body_memory == kept
+	assert u.conn.body_buffers() == kept
+}
+
+// A body of max_body_bytes alone goes through at full speed, beside two open
+// streams that hold nothing.
+fn test_one_largest_body_goes_through() {
+	mut u := new_uploader([1, max_body_bytes, 1])
+	for u.waiting() > 2 {
+		assert u.send(1, 0)
+		assert u.streams[1].ended || u.streams[1].window == default_window_size
+	}
+	assert !u.conn.above_bound
+	assert u.answer() == 1
+	u.send_all(0)
+	assert u.answer() == 2
+	// The next connection's state starts from nothing.
+	u = stalled(6 * 1024 * 1024)
+	u.conn.reset()
+	assert u.conn.body_held == 0 && !u.conn.above_bound
+	assert u.conn.body_memory == u.conn.body_buffers()
+}
+
+// body_held is the sum of the bodies, whatever the client does: bodies of all
+// sizes, ended, reset, reopened, answered late.
+fn test_body_held_is_the_sum() {
+	mut seed := u32(436)
+	for round in 0 .. 2 {
+		mut u := new_uploader([]int{len: max_concurrent_streams, init: 1 + (index * 7919 +
+			round * 104_729) % 400_000})
+		mut stuck := 0
+		for step := 0; u.waiting() > 0 || u.reqs.len > 0; step++ {
+			seed = seed * 1_103_515_245 + 12_345
+			i := int(seed >> 8) % u.streams.len
+			roll := int(seed >> 20) % 100
+			if roll < 2 && !u.streams[i].ended {
+				u.reset_stream(i)
+				u.reqs = u.reqs.filter(u.conn.streams.has(it.stream_id))
+			} else if roll < 10 {
+				u.answer()
+			} else if u.send(i, 0) {
+				stuck = 0
+			}
+			stuck++
+			assert u.conn.body_held == u.conn.body_bytes()
+			assert u.conn.body_memory == u.conn.body_buffers()
+			assert stuck < 20_000, 'the uploads stopped'
+		}
+		assert u.conn.body_held == 0 && !u.conn.above_bound
+	}
+}

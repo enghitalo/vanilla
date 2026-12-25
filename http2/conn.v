@@ -18,8 +18,8 @@ import core
 //     pure functions of a whole request, same as the h1 path.
 //   - flow control is honored on the send side (DATA parks in the stream's
 //     pending buffer until WINDOW_UPDATE) and replenished eagerly on the
-//     receive side (bodies are consumed on arrival, so both windows snap
-//     back to full after every DATA frame).
+//     receive side, until the bodies a connection holds pass max_held_bytes:
+//     then one stream at a time gets its window back (see return_windows).
 //   - a response may end with trailers: write_response_body(end_stream=false)
 //     then write_response_trailers, which waits behind any DATA still parked
 //     on flow control (gRPC's grpc-status travels this way).
@@ -30,8 +30,8 @@ import core
 
 // Http2Request is one complete request: decoded header list (pseudo-headers
 // like :method/:path included, in wire order) plus the reassembled body. Both
-// live in the stream's pooled storage: valid until the response ends the
-// stream, or until the next consume, which may read the client's reset of it.
+// live in the stream's pooled storage: valid until the response is written
+// whole, or until the next consume, which may read the client's reset of it.
 // Copy anything that must outlive that.
 pub struct Http2Request {
 pub:
@@ -51,6 +51,13 @@ const max_header_block = 64 * 1024
 // A request body larger than this closes the connection — mirrors the h1
 // engine's built-in request ceiling.
 const max_body_bytes = core.default_max_request_bytes
+
+// max_held_bytes is how much request body one connection may hold, over all
+// its streams, before it stops giving every stream its window back. Above it
+// the client waits, and is not refused: only the stream with the most of its
+// body here goes on (return_windows). Each of the others may still send what
+// is left of its window, 64 KiB at most.
+const max_held_bytes = i64(max_body_bytes)
 
 // max_parked_bytes caps the response DATA one connection holds back while its
 // client's flow-control windows are shut, over all its streams but the one that
@@ -126,6 +133,15 @@ mut:
 	init_send_window i64 = i64(default_window_size)
 	conn_send_window i64 = i64(default_window_size)
 	conn_recv_window i64 = i64(default_window_size)
+	// request body bytes held, over the streams: those still arriving, and
+	// those of requests whose response is not written yet
+	body_held i64
+	// what the body buffers take, those of the retired streams included
+	body_memory i64
+	// above_bound: body_held is above max_held_bytes, and only the stream
+	// goes_on gets its window back (0 = none, see may_go_on)
+	above_bound bool
+	goes_on     u32
 	// a GOAWAY went out (goaway): the last stream it named
 	goaway_sent bool
 	goaway_last u32
@@ -148,8 +164,10 @@ pub fn clear_buffer(mut buf []u8) {
 		unsafe { buf.free() }
 		buf = []u8{}
 	}
-	buf.clear()
-	unsafe { buf.flags.set(.noslices) }
+	unsafe {
+		buf.len = 0 // not clear(): it drops the block of a buffer that was sliced
+		buf.flags.set(.noslices)
+	}
 }
 
 // new_server_conn returns a fresh connection state (heap — it must outlive
@@ -171,14 +189,19 @@ pub fn new_server_conn() &ServerConn {
 // warm. Open streams are retired too: whatever referenced their headers and
 // bodies is gone with the old connection.
 pub fn (mut c ServerConn) reset() {
+	c.above_bound = false // the client is gone: nobody to give a window back to
+	c.goes_on = 0
+	mut unsent := []u8{}
 	c.streams.ids_into(mut c.iter_ids)
 	for id in c.iter_ids {
-		c.release_stream(id)
+		c.release_stream(mut unsent, id)
 	}
 	c.iter_ids.clear()
+	c.body_memory = 0
 	for i in 0 .. c.free_streams.len {
 		mut s := c.free_streams[i]
 		clear_buffer(mut s.body)
+		c.body_memory += i64(s.body.cap)
 		clear_buffer(mut s.pending)
 		clear_buffer(mut s.trailers)
 		clear_buffer(mut s.hdr_bytes)
@@ -199,6 +222,7 @@ pub fn (mut c ServerConn) reset() {
 	c.init_send_window = i64(default_window_size)
 	c.conn_send_window = i64(default_window_size)
 	c.conn_recv_window = i64(default_window_size)
+	c.body_held = 0
 	c.goaway_sent = false
 	c.goaway_last = 0
 	c.retired = false
@@ -411,7 +435,7 @@ fn (mut c ServerConn) frame(fh FrameHeader, payload []u8, mut out []u8, mut reqs
 			if dep == fh.stream_id {
 				// A stream cannot depend on itself — stream error (§5.3.1).
 				write_rst_stream(mut out, fh.stream_id, .protocol_error)
-				c.release_stream(fh.stream_id)
+				c.release_stream(mut out, fh.stream_id)
 			}
 			return .no_error // deprecated scheme — parsed, otherwise ignored (§6.3)
 		}
@@ -422,7 +446,7 @@ fn (mut c ServerConn) frame(fh FrameHeader, payload []u8, mut out []u8, mut reqs
 			if payload.len != 4 {
 				return .frame_size_error
 			}
-			c.release_stream(fh.stream_id)
+			c.release_stream(mut out, fh.stream_id)
 			return .no_error
 		}
 		.settings {
@@ -554,7 +578,9 @@ fn (mut c ServerConn) new_stream(stream_id u32) &StreamState {
 	mut s := if c.free_streams.len > 0 {
 		c.free_streams.pop()
 	} else {
-		&StreamState{}
+		mut fresh := &StreamState{}
+		clear_buffer(mut fresh.body) // from here on it frees what it outgrows
+		fresh
 	}
 	s.remote_done = false
 	s.rejected = false
@@ -565,7 +591,6 @@ fn (mut c ServerConn) new_stream(stream_id u32) &StreamState {
 	s.pending_end = false
 	s.trailers_pending = false
 	s.headers.clear()
-	s.body.clear()
 	clear_buffer(mut s.pending)
 	s.trailers.clear()
 	s.hdr_bytes.clear()
@@ -578,16 +603,122 @@ fn (mut c ServerConn) new_stream(stream_id u32) &StreamState {
 // entry removed. Any Http2Request still referencing the stream's headers/body
 // must already have been served (the handler writes the response, which
 // releases the stream — the request is done being read by then).
-fn (mut c ServerConn) release_stream(stream_id u32) {
+fn (mut c ServerConn) release_stream(mut out []u8, stream_id u32) {
 	if mut s := c.streams.get(stream_id) {
+		if s.body.len > 0 {
+			c.release_body(mut out, stream_id, mut s)
+		}
 		s.headers.clear()
-		s.body.clear()
 		clear_buffer(mut s.pending) // a large one is freed, not kept for the next stream
 		s.trailers.clear()
 		c.free_streams << s
 		c.retired = true
 	}
 	c.streams.remove(stream_id)
+}
+
+// release_body is release_stream's part for a request that had a body, out of
+// line: most have none. The stream leaves the table before the kept windows
+// go out, since nothing may follow a stream's end.
+@[noinline]
+fn (mut c ServerConn) release_body(mut out []u8, stream_id u32, mut s StreamState) {
+	c.drop_body(mut s)
+	c.streams.remove(stream_id)
+	if c.above_bound {
+		c.return_windows(mut out)
+	}
+}
+
+// drop_body gives a request's body back. Its buffer is kept for the next one,
+// unless the streams keep more than max_held_bytes in all: then a large one
+// is freed, or each stream would come to keep a buffer of the largest body.
+fn (mut c ServerConn) drop_body(mut s StreamState) {
+	c.body_held -= i64(s.body.len)
+	if s.body.cap > kept_buffer_bytes && c.body_memory > max_held_bytes {
+		c.body_memory -= i64(s.body.cap)
+		clear_buffer(mut s.body)
+	} else {
+		unsafe {
+			s.body.len = 0 // not clear(): it drops the block of a body the handler sliced
+		}
+	}
+}
+
+// answered drops the body of a request whose response is written, but still
+// waits for the client's window: the client may be slow to open it.
+fn (mut c ServerConn) answered(mut out []u8, mut s StreamState) {
+	if s.body.len > 0 {
+		c.drop_body(mut s)
+		if c.above_bound {
+			c.return_windows(mut out)
+		}
+	}
+}
+
+// return_windows follows every change of the bodies held. Above max_held_bytes
+// one stream goes on until its request ends, and then the next: its window
+// comes back, the others' stay kept. Back within the bound, all of them do.
+@[noinline]
+fn (mut c ServerConn) return_windows(mut out []u8) {
+	if c.body_held > max_held_bytes {
+		c.above_bound = true
+		if s := c.streams.get(c.goes_on) {
+			if !s.remote_done {
+				return
+			}
+		}
+		c.goes_on = c.may_go_on()
+		if mut s := c.streams.get(c.goes_on) {
+			s.return_window(mut out, c.goes_on)
+		}
+		return
+	}
+	c.above_bound = false
+	c.goes_on = 0
+	for i in 0 .. stream_slots {
+		if c.streams.ids[i] != 0 {
+			mut s := c.streams.vals[i]
+			if !s.remote_done {
+				s.return_window(mut out, c.streams.ids[i])
+			}
+		}
+	}
+}
+
+// may_go_on picks the stream that goes on above max_held_bytes: of the
+// requests still arriving, the one with the most of its body here, so the one
+// that can still add the least. A stream that is open but has sent
+// nothing is not it, and holds nobody up. One that pauses after it was picked
+// does hold the others up until it goes on or is reset: giving its turn away
+// would let a client bring every stream to max_body_bytes, one after another.
+// 0 = none: complete requests alone pass the bound, and answering them is what
+// makes room.
+fn (c &ServerConn) may_go_on() u32 {
+	mut complete := i64(0)
+	mut most := 0
+	mut id := u32(0)
+	for i in 0 .. stream_slots {
+		if c.streams.ids[i] == 0 {
+			continue
+		}
+		s := c.streams.vals[i]
+		if s.remote_done {
+			complete += i64(s.body.len)
+		} else if s.body.len > most {
+			most = s.body.len
+			id = c.streams.ids[i]
+		}
+	}
+	return if complete > max_held_bytes { u32(0) } else { id }
+}
+
+// return_window brings the client's window on a stream back to full.
+fn (mut s StreamState) return_window(mut out []u8, stream_id u32) {
+	kept := i64(default_window_size) - s.recv_window
+	if kept > 0 {
+		write_window_update(mut out, stream_id, u32(kept))
+		s.recv_window = i64(default_window_size)
+	}
 }
 
 fn (mut c ServerConn) finish_header_block(mut out []u8, mut reqs []Http2Request) ErrorCode {
@@ -601,12 +732,15 @@ fn (mut c ServerConn) finish_header_block(mut out []u8, mut reqs []Http2Request)
 			// Pseudo-headers or connection-specific fields in trailers make
 			// the request malformed (§8.1, §8.3) — stream error.
 			write_rst_stream(mut out, stream_id, .protocol_error)
-			c.release_stream(stream_id)
+			c.release_stream(mut out, stream_id)
 			return .no_error
 		}
 		// Trailers kept the HPACK state consistent; their fields are not
 		// surfaced (v1) — they complete the request as END_STREAM does.
 		c.complete_stream(stream_id, mut out, mut reqs)
+		if c.above_bound {
+			c.return_windows(mut out)
+		}
 		return .no_error
 	}
 	if c.hdr_refused {
@@ -680,13 +814,13 @@ fn (mut c ServerConn) complete_stream(stream_id u32, mut out []u8, mut reqs []Ht
 	mut s := c.streams.get(stream_id) or { return }
 	s.remote_done = true
 	if s.rejected {
-		c.release_stream(stream_id)
+		c.release_stream(mut out, stream_id)
 		return
 	}
 	if s.declared_len >= 0 && s.declared_len != i64(s.body.len) {
 		// content-length must equal the DATA total (§8.1.1) — malformed.
 		write_rst_stream(mut out, stream_id, .protocol_error)
-		c.release_stream(stream_id)
+		c.release_stream(mut out, stream_id)
 		return
 	}
 	mut headers := unsafe { s.headers }
@@ -857,21 +991,28 @@ fn (mut c ServerConn) on_data(fh FrameHeader, payload []u8, mut out []u8, mut re
 			return .enhance_your_calm // mirrors the h1 request-size ceiling
 		}
 		if end > off {
+			c.body_memory -= i64(s.body.cap)
 			unsafe { s.body.push_many(&payload[off], end - off) }
+			c.body_memory += i64(s.body.cap)
+			c.body_held += i64(end - off)
 		}
 	}
-	// Replenish eagerly: bodies are consumed on arrival (handlers see whole
-	// requests), so the peer's view of both windows snaps back to full.
+	// The connection's window always snaps back to full: it is every stream's,
+	// so keeping it would stop the one that must go on. The stream's does while
+	// the bodies held are within max_held_bytes.
 	if flow > 0 {
 		write_window_update(mut out, 0, u32(flow))
 		c.conn_recv_window += i64(flow)
-		if fh.flags & flag_end_stream == 0 {
-			write_window_update(mut out, fh.stream_id, u32(flow))
-			s.recv_window += i64(flow)
-		}
 	}
-	if fh.flags & flag_end_stream != 0 {
+	ends := fh.flags & flag_end_stream != 0
+	if ends {
 		c.complete_stream(fh.stream_id, mut out, mut reqs)
+	}
+	if c.body_held > max_held_bytes {
+		c.return_windows(mut out)
+	}
+	if !ends && (!c.above_bound || c.goes_on == fh.stream_id) {
+		s.return_window(mut out, fh.stream_id)
 	}
 	return .no_error
 }
@@ -957,7 +1098,7 @@ fn (mut c ServerConn) on_window_update(fh FrameHeader, payload []u8, mut out []u
 	if inc == 0 {
 		// Zero increment on a stream is a STREAM error (§6.9).
 		write_rst_stream(mut out, fh.stream_id, .protocol_error)
-		c.release_stream(fh.stream_id)
+		c.release_stream(mut out, fh.stream_id)
 		return .no_error
 	}
 	if !c.streams.has(fh.stream_id) {
@@ -967,7 +1108,7 @@ fn (mut c ServerConn) on_window_update(fh FrameHeader, payload []u8, mut out []u
 	s.send_window += i64(inc)
 	if s.send_window > i64(max_window) {
 		write_rst_stream(mut out, fh.stream_id, .flow_control_error)
-		c.release_stream(fh.stream_id)
+		c.release_stream(mut out, fh.stream_id)
 		return .no_error // stream-level error (§6.9.1), connection lives on
 	}
 	c.flush_pending(mut out, fh.stream_id)
@@ -980,7 +1121,7 @@ fn (mut c ServerConn) on_window_update(fh FrameHeader, payload []u8, mut out []u
 // violations are RSTed internally, this is the application-level escape.
 pub fn (mut c ServerConn) abort_stream(mut out []u8, stream_id u32, code ErrorCode) {
 	write_rst_stream(mut out, stream_id, code)
-	c.release_stream(stream_id)
+	c.release_stream(mut out, stream_id)
 }
 
 // write_response_headers appends the response HEADERS frame for `block` (an
@@ -1009,7 +1150,7 @@ pub fn (mut c ServerConn) write_response_headers(mut out []u8, stream_id u32, bl
 		}
 	}
 	if end_stream {
-		c.release_stream(stream_id)
+		c.release_stream(mut out, stream_id)
 	}
 }
 
@@ -1033,9 +1174,10 @@ pub fn (mut c ServerConn) write_response_body(mut out []u8, stream_id u32, body 
 	if body.len == 0 {
 		if end_stream && s.pending_off < s.pending.len {
 			s.pending_end = true // the end goes out with the last parked byte
+			c.answered(mut out, mut s)
 		} else if end_stream {
 			write_data_header(mut out, stream_id, 0, true)
-			c.release_stream(stream_id)
+			c.release_stream(mut out, stream_id)
 		}
 		return
 	}
@@ -1073,8 +1215,11 @@ pub fn (mut c ServerConn) write_response_body(mut out []u8, stream_id u32, body 
 		s.drop_sent()
 		unsafe { s.pending.push_many(&body[off], body.len - off) }
 		s.pending_end = end_stream
+		if end_stream {
+			c.answered(mut out, mut s)
+		}
 	} else if end_stream {
-		c.release_stream(stream_id)
+		c.release_stream(mut out, stream_id)
 	}
 }
 
@@ -1113,6 +1258,7 @@ pub fn (mut c ServerConn) write_response_trailers(mut out []u8, stream_id u32, b
 		s.trailers.clear()
 		s.trailers << block
 		s.trailers_pending = true
+		c.answered(mut out, mut s)
 		return
 	}
 	c.write_response_headers(mut out, stream_id, block, true)
@@ -1146,7 +1292,7 @@ fn (mut c ServerConn) flush_pending(mut out []u8, stream_id u32) {
 	}
 	if s.pending_off == s.pending.len {
 		if s.pending_end {
-			c.release_stream(stream_id)
+			c.release_stream(mut out, stream_id)
 		} else if s.trailers_pending {
 			// write_response_headers releases the stream (clearing s.trailers)
 			// only after the block has been copied into out

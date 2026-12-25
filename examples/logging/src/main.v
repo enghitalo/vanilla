@@ -192,11 +192,13 @@ fn main() {
 			return new_worker(sh)
 		}
 		on_worker_start: on_worker_start
+		on_worker_stop:  on_worker_stop
 	})!
 	install_reopen_on_hup(sh)!
 	// SIGTERM / SIGINT: the handler only writes a byte to a pipe; a normal
-	// thread drains the server, has every worker flush, and exits (see
-	// examples/graceful_shutdown for why the handler does no more).
+	// thread ends the server, every worker flushes last (on_worker_stop), and
+	// run() returns (see examples/graceful_shutdown for why the handler does no
+	// more).
 	wake := os.pipe()!
 	on_stop := fn [wake] (_ os.Signal) {
 		saved := C.errno
@@ -205,13 +207,12 @@ fn main() {
 	}
 	os.signal_opt(.term, on_stop)!
 	os.signal_opt(.int, on_stop)!
-	spawn fn [srv, sh, wake] () {
+	spawn fn [srv, wake] () {
 		os.fd_read(wake.read_fd, 1)
-		srv.shutdown(2000)
-		if !sh.final_flush(2 * sh.flush_ms + 1000) {
-			eprintln('logging: a worker did not flush in time; its last lines are lost')
+		if !srv.shutdown(2000) {
+			eprintln('logging: a worker did not end in time; its last lines are lost')
+			exit(0)
 		}
-		exit(0)
 	}()
 	mut dest := if sh.path != '' { sh.path } else { 'no file' }
 	if sh.collector.host != '' {

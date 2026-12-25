@@ -130,9 +130,9 @@ Each worker has its own `http1_1.upstream` pool to the collector (built in
 ## Shutdown
 
 On `SIGTERM`/`SIGINT`, as in `examples/graceful_shutdown`, the signal handler
-only writes to a pipe. A normal thread calls `srv.shutdown(2000)`, sets a
-shared stop flag, and waits until every worker has flushed at its next tick
-and acked. The wait is capped, so a worker stuck on a dead disk cannot hold
+only writes to a pipe. A normal thread calls `srv.shutdown(2000)`, which ends
+the workers: each one flushes in `on_worker_stop`, its last act, and `run()`
+returns. The wait is capped, so a worker stuck on a dead disk cannot hold
 the exit. Batches still queued for the collector are lost with the process,
 but they are already in the file.
 
