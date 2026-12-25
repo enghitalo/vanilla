@@ -243,6 +243,17 @@ fn ta_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		}
 		return .done
 	}
+	if ta_prefix(req, 'GET /bytes ') {
+		// The size of GET /part, from memory: it waits in the write buffer, and
+		// the request behind it is served meanwhile.
+		core.append_str(mut out, ta_part_head)
+		old := out.len
+		unsafe {
+			out.grow_len(ta_part_len)
+			vmemset(&out[old], `b`, ta_part_len)
+		}
+		return .done
+	}
 	if ta_prefix(req, 'GET /wait ') {
 		// Parks on a fresh pipe until the test writes it (or the client goes).
 		mut fds := [2]i32{}
@@ -808,6 +819,52 @@ fn check_tls_parked_client_close_is_noticed(backend server.IOBackend) ! {
 	}
 }
 
+// A client's end of stream that comes with the request that parks, in one
+// event (ta_with_end), or while a response is still going out to it: the
+// request is dropped at once, its fd closed, and what is owed goes out before
+// the close, as on plain HTTP (watch_park_test.v, #429).
+fn check_tls_half_close_while_parked(backend server.IOBackend) ! {
+	ta_file()!
+	for ktls in ta_ktls_runs() {
+		for bare in [false, true] {
+			what := 'ktls=${ktls}, bare FIN=${bare}'
+			mut h := ta_start(backend, ktls, 1, server.Limits{})!
+			alone := ta_with_end(h.port(), 'GET /wait HTTP/1.1\r\nHost: x\r\n\r\n', bare)!
+			left := ta_until_none(mut h)
+			ta_close_wait()
+			// A request behind the parked one, in a record of its own but in the
+			// same event as the end: both are answered, once the park ends.
+			ender := spawn ta_end_wait()
+			both := ta_records_with_end(h.port(), ['GET /wait HTTP/1.1\r\nHost: x\r\n\r\n',
+				'GET / HTTP/1.1\r\nHost: x\r\n\r\n'],
+				bare)!
+			ender.wait()
+			ta_close_wait()
+			mut owed := []int{}
+			for path in ['part', 'bytes'] {
+				mut c := ta_dial(h.port())!
+				c.write_string('GET /${path} HTTP/1.1\r\nHost: x\r\n\r\nGET /wait HTTP/1.1\r\nHost: x\r\n\r\n')!
+				time.sleep(100 * time.millisecond) // the response fills the sockets
+				if !bare {
+					C.SSL_shutdown(voidptr(c.ssl))
+				}
+				C.shutdown(c.handle, C.SHUT_WR)
+				time.sleep(50 * time.millisecond)
+				owed << ta_read_until_close(mut c).len
+				ta_close_wait()
+			}
+			gone := ta_until_none(mut h)
+			h.stop()
+			assert alone == '', '${what}: got ${alone}'
+			assert left == 0, '${what}: the parked connection outlived its client'
+			assert both == ta_waited + ta_ok, '${what}: got ${both}'
+			whole := ta_part_head.len + ta_part_len
+			assert owed == [whole, whole], '${what}: ${owed} bytes of ${whole} each'
+			assert gone == 0, '${what}: the connection is still open'
+		}
+	}
+}
+
 // A client that pipelines a request behind a parked one, in a later write,
 // then half-closes (a bare FIN) gets both answers, in order, then the close:
 // what it sent before its FIN is kept for when the park ends, as the plain
@@ -1102,11 +1159,18 @@ fn check_tls_taken_over_client_close_is_noticed(backend server.IOBackend) ! {
 // another client's request, so it reads both in one pass. Returns what came
 // back before the server closed.
 fn ta_with_end(port int, reqs string, bare bool) !string {
+	return ta_records_with_end(port, [reqs], bare)
+}
+
+// ta_records_with_end is ta_with_end for `reqs` sent in a TLS record each.
+fn ta_records_with_end(port int, reqs []string, bare bool) !string {
 	mut c := ta_dial(port)! // before the nap: its handshake needs the worker
 	mut busy := ta_dial(port)!
 	busy.write_string('GET /nap HTTP/1.1\r\nHost: x\r\n\r\n')!
 	time.sleep(ta_nap / 3) // the worker is inside /nap
-	c.write_string(reqs)!
+	for r in reqs {
+		c.write_string(r)!
+	}
 	if !bare {
 		C.SSL_shutdown(voidptr(c.ssl)) // sends the close_notify; the read half stays
 	}
@@ -1135,6 +1199,21 @@ fn check_tls_upgrade_with_end_of_stream(backend server.IOBackend) ! {
 		left := ta_until_none(mut h)
 		h.stop()
 		assert left == 0, 'ktls=${ktls}: ${left} connections left open'
+	}
+}
+
+// ta_end_wait ends the next GET /wait's park, 100 ms after it began.
+fn ta_end_wait() {
+	mut s := unsafe { ta }
+	for _ in 0 .. 5000 {
+		w := int(stdatomic.load_i64(&s.wait_w))
+		if w >= 0 {
+			time.sleep(100 * time.millisecond)
+			one := u8(1)
+			C.vanilla_write(w, &one, 1)
+			return
+		}
+		time.sleep(time.millisecond)
 	}
 }
 
@@ -1425,6 +1504,12 @@ fn test_epoll_tls_file_body_behind_a_resumed_request() ! {
 fn test_epoll_tls_parked_client_close_is_noticed() ! {
 	$if linux {
 		check_tls_parked_client_close_is_noticed(.epoll)!
+	}
+}
+
+fn test_epoll_tls_half_close_while_parked() ! {
+	$if linux {
+		check_tls_half_close_while_parked(.epoll)!
 	}
 }
 

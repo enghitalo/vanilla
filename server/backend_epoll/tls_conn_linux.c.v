@@ -178,14 +178,14 @@ fn tls_on_readable(epoll_fd int, fd int, ev u32, mut cs ConnState, active_conns 
 // client until its watch fired, holding its fds and its slot. So the bytes go
 // through the session into the spare room of read_buf (pipelined requests,
 // served when the park ends), and:
-//   • the end of the stream with nothing buffered: the client is gone, close
-//     it, tearing its watch down (close_client);
+//   • the end of the stream with nothing buffered: the client is gone, and
+//     its request with it (client_left);
 //   • the end of the stream behind buffered requests: keep them, as the plain
 //     path keeps bytes still in the socket; serving them later meets the same
 //     end (it is sticky, see tls_recv) and closes once they are answered;
 //   • a full read_buf: the rest waits in the socket until the park ends.
 @[noinline]
-fn tls_while_parked(mut reactor Reactor, epoll_fd int, fd int, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
+fn tls_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
 	for cs.read_buf.len < cs.read_buf.cap {
 		n := conn_recv(mut cs, fd, unsafe { &u8(cs.read_buf.data) + cs.read_buf.len }, cs.read_buf.cap - cs.read_buf.len)
 		if n > 0 {
@@ -197,7 +197,10 @@ fn tls_while_parked(mut reactor Reactor, epoll_fd int, fd int, active_conns &cor
 		if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
 			return
 		}
-		if n == 0 && cs.read_buf.len > 0 {
+		if n == 0 {
+			if cs.read_buf.len == 0 {
+				client_left(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			}
 			return
 		}
 		close_client(mut reactor, epoll_fd, fd, active_conns, mut st)
