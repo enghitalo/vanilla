@@ -142,6 +142,18 @@ fn (f &Fake) stat(key string) int {
 	return 0
 }
 
+// stat_reaching is stat once it has reached `want`, or after two seconds: the
+// fake counts a connection in that connection's own thread.
+fn (f &Fake) stat_reaching(key string, want int) int {
+	for _ in 0 .. 2000 {
+		if f.stat(key) >= want {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	return f.stat(key)
+}
+
 // Env is one test setup: a fake upstream and the edge server relaying to it.
 struct Env {
 mut:
@@ -694,8 +706,9 @@ fn test_response_deadline() {
 		r, ms := call(p, 'GET /up/slow HTTP/1.1\r\nHost: edge\r\n\r\n', 5000)
 		assert status_of(r) == 504 && failure_of(r) == 'timeout', r
 		assert ms >= 450 && ms < 1500 * slack(), '${ms} ms'
-		r2 := get(p, '/ok')
+		r2, tries := next_call(p)
 		assert status_of(r2) == 200, r2
+		assert e.fake.stat_reaching('accepted', 1 + tries) == 1 + tries
 	}
 }
 
@@ -1374,6 +1387,7 @@ mut:
 	resp          string
 	ms            i64
 	next          string // a call made after it (fake stages only)
+	nexts         int    // the tries it took (next_call)
 	accepted      int    // the fake's connections by then (-1: no fake)
 	timeout_runs  i64
 	orphaned_runs i64
@@ -1389,6 +1403,25 @@ const deadline_long_ms = 10_000
 // may take.
 fn deadline_bound() i64 {
 	return i64(deadline_short_ms) + 1200 * slack()
+}
+
+// next_call is a call after a timed-out one, under a short deadline too,
+// which a connect, a TLS handshake and the exchange can outlast on a busy
+// machine. So a 504 that comes no sooner than deadline_short_ms is tried
+// again, for about ten seconds. No other answer is: a slot that is not free
+// gives 503, and an earlier 504 is a deadline left over from the first call.
+// It returns the last answer and the number of tries, each of which dialed.
+fn next_call(port int) (string, int) {
+	sw := time.new_stopwatch()
+	mut tries := 0
+	for {
+		r, ms := call(port, 'GET /up/ok HTTP/1.1\r\nHost: edge\r\n\r\n', 5000)
+		tries++
+		if status_of(r) != 504 || ms < deadline_short_ms - 50 || sw.elapsed().seconds() > 10 {
+			return r, tries
+		}
+	}
+	return '', tries
 }
 
 fn (mut c TimeoutCase) run() {
@@ -1455,8 +1488,8 @@ fn (mut c TimeoutCase) run() {
 	c.resp = r
 	c.ms = ms
 	c.snapshot()
-	c.next = get(e.h.port(), '/ok')
-	c.accepted = e.fake.stat('accepted')
+	c.next, c.nexts = next_call(e.h.port())
+	c.accepted = e.fake.stat_reaching('accepted', 1 + c.nexts)
 }
 
 fn (mut c TimeoutCase) snapshot() {
@@ -1481,7 +1514,7 @@ fn (c &TimeoutCase) summary() string {
 	}
 	mut s := '[${c.name()}] ${brief(c.resp)} after ${c.ms} ms; timed-out runs: ${c.timeout_runs} (advance() answered ${after} in the last), .failed: ${c.failed} (${failure_names[int(c.failure)]}), orphaned runs: ${c.orphaned_runs}'
 	if c.accepted >= 0 {
-		s += '; next call: ${brief(c.next)}, upstream connections: ${c.accepted}'
+		s += '; next call: ${brief(c.next)} (try ${c.nexts}), upstream connections: ${c.accepted}'
 	}
 	return s
 }
@@ -1521,7 +1554,8 @@ fn (c &TimeoutCase) check() {
 	}
 	if c.accepted >= 0 {
 		assert status_of(c.next) == 200 && body_of(c.next) == '{"status":"paid"}', c.summary()
-		assert c.accepted == 2, c.summary() // the timed-out connection was not reused
+		// Each try dialed: a timed-out connection is not reused.
+		assert c.accepted == 1 + c.nexts, c.summary()
 	}
 }
 
@@ -1595,27 +1629,32 @@ fn test_client_leaving_after_a_park_deadline() {
 		p := e.h.port()
 		r1, ms := call(p, 'GET /up/slow HTTP/1.1\r\nHost: edge\r\n\r\n', int(deadline_bound()) + 500)
 		stdatomic.store_i64(&pr.drop_client, 0)
-		// The slot comes back within moments of the hangup, in either order.
-		mut r2 := ''
+		// The exchange ends within moments of the hangup, in either order, and
+		// the slot comes back with it.
 		sw := time.new_stopwatch()
-		for sw.elapsed().milliseconds() < 2000 * slack() {
-			r2 = get(p, '/ok')
-			if status_of(r2) != 503 {
-				break
-			}
-			time.sleep(10 * time.millisecond)
+		for sw.elapsed().milliseconds() < 2000 * slack() && stdatomic.load_i64(&pr.failed) == 0 {
+			time.sleep(time.millisecond)
 		}
+		timeouts := stdatomic.load_i64(&pr.timeout_runs)
+		after_timeout := stdatomic.load_i64(&pr.after_timeout)
 		failed := stdatomic.load_i64(&pr.failed)
 		failure := stdatomic.load_i64(&pr.failure)
 		orphaned := stdatomic.load_i64(&pr.orphaned_runs)
-		eprintln('[${mode} client leaves] its call: ${brief(r1)} after ${ms} ms; timed-out runs: ${stdatomic.load_i64(&pr.timeout_runs)}, .failed: ${failed} (${failure_names[int(failure)]}), orphaned runs: ${orphaned}; next call: ${brief(r2)}, upstream connections: ${e.fake.stat('accepted')}')
+		// Counted before the next calls, which may time out themselves.
+		mut r2, mut tries := next_call(p)
+		for status_of(r2) == 503 && sw.elapsed().milliseconds() < 4000 * slack() {
+			time.sleep(10 * time.millisecond)
+			r2, tries = next_call(p)
+		}
+		accepted := e.fake.stat_reaching('accepted', 1 + tries)
+		eprintln('[${mode} client leaves] its call: ${brief(r1)} after ${ms} ms; timed-out runs: ${timeouts}, .failed: ${failed} (${failure_names[int(failure)]}), orphaned runs: ${orphaned}; next call: ${brief(r2)} (try ${tries}), upstream connections: ${accepted}')
 		assert status_of(r1) != 200, '${mode}: ${r1}' // gone: nothing, or a 504 it never read
-		assert stdatomic.load_i64(&pr.timeout_runs) == 1, mode
-		assert stdatomic.load_i64(&pr.after_timeout) == i64(int(upstream.Poll.pending)), mode
+		assert timeouts == 1, mode
+		assert after_timeout == i64(int(upstream.Poll.pending)), mode
 		assert failed == 1 && failure == i64(int(upstream.Failure.timeout)), mode
 		assert orphaned <= 1, mode
 		assert status_of(r2) == 200 && body_of(r2) == '{"status":"paid"}', '${mode}: ${r2}'
-		assert e.fake.stat('accepted') == 2, mode
+		assert accepted == 1 + tries, mode
 	}
 }
 
