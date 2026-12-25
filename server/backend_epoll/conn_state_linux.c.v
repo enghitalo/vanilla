@@ -207,6 +207,7 @@ mut:
 	http_end int
 	// While bytes wait to go out: where the last response in write_buf ends,
 	// and how much of write_buf had been told apart by then (count_response).
+	// resp_seen goes back to 0 whenever write_buf is emptied.
 	resp_end  int
 	resp_seen int
 	// While parked with a deadline (park_conn): this connection's entry in
@@ -665,7 +666,6 @@ fn end_write_wait(mut st PlainState, mut cs ConnState) {
 		st.parked--
 	}
 	cs.write_deadline = 0
-	cs.resp_end = 0
 	cs.resp_seen = 0
 	if cs.write_counted {
 		cs.write_counted = false

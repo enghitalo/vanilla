@@ -334,6 +334,7 @@ fn tls_file_chunk(mut cs ConnState) int {
 		cs.write_buf.len = 0
 	}
 	cs.write_off = 0
+	cs.resp_seen = 0 // count_response's marks were places in what was there
 	want := if cs.file_remaining > tls_file_chunk_bytes {
 		i64(tls_file_chunk_bytes)
 	} else {

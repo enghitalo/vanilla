@@ -7,8 +7,9 @@ module backend_epoll
 // its wake_after timer (the park-deadline heap, timer_wake), the server's
 // shutdown, and, last, its close. The connection stays in takeover mode the
 // whole time: it keeps reading client frames, it is not parked (it holds no
-// in-flight count, so Server.shutdown(grace) does not wait for it), and the
-// wake fn runs on the same thread as its ConnHandler, never at the same time.
+// in-flight count, so Server.shutdown(grace) does not wait for it, except for
+// what its ConnHandler answered: count_response), and the wake fn runs on the
+// same thread as its ConnHandler, never at the same time.
 //
 // A ConnHandle carries the fd and the worker's close stamp for it
 // (PlainState.closed_at, the generation every close of the number moves), so

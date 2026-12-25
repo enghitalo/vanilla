@@ -3,6 +3,7 @@ module backend_epoll
 
 import core
 import epoll
+import os
 import rand
 
 #include <sys/socket.h>
@@ -13,10 +14,11 @@ fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 // worker's in-flight counter, which Server.shutdown() waits for
 // (count_response): one count exactly while a byte of a response waits, and
 // none for what a wake fn wrote, wherever that lies among the responses. A
-// random mix of responses, pushes and reads by the client, over a socketpair:
-// its buffer stays full until the client reads, while over TCP the first bytes
-// that wait can go out by themselves. The e2e behaviour is in
-// tests/shutdown_drain_test.v and tests/conn_push_test.v.
+// random mix of responses, some with a file region (sent with sendfile(2), and
+// in every other round as bytes, as over userspace TLS), pushes and reads by
+// the client, over a socketpair: its buffer stays full until the client reads,
+// while over TCP the first bytes that wait can go out by themselves. The e2e
+// behaviour is in tests/shutdown_drain_test.v and tests/conn_push_test.v.
 
 // WwPush is what the wake fn does at its next run.
 struct WwPush {
@@ -49,8 +51,9 @@ fn test_a_waiting_response_holds_one_count_until_its_last_byte() {
 	}
 	st.reactor = unsafe { &r }
 	mut buf := []u8{len: 12000}
+	mut file := os.open(os.executable())! // for the file regions
 	mut waited := [2]int{} // steps that left a response waiting, and only pushes
-	for round in 0 .. 200 {
+	for round in 0 .. 300 {
 		mut sv := [2]i32{}
 		assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM | C.SOCK_NONBLOCK | C.SOCK_CLOEXEC, 0, &sv[0]) == 0
 		fd, peer := int(sv[0]), int(sv[1])
@@ -62,29 +65,40 @@ fn test_a_waiting_response_holds_one_count_until_its_last_byte() {
 		cs.takeover = ww_taken_over
 		cs.wake_fn = ww_wake
 		cs.sub_state = &push
+		cs.no_sendfile = round % 2 == 1
 		mut total := 0 // bytes the connection was given to send
 		mut resp_end := 0 // where the last response ends in them
 		mut open := true
 		for i := 0; open; i++ {
 			n := 1 + rand.intn(6000)!
-			// After 100 steps a push that ends the connection, then only reads.
-			op := if i < 100 {
-				rand.intn(6)!
-			} else if i == 100 {
-				1
+			// Nothing is appended behind a file region (the runtime reads it into
+			// the buffer first). After 100 steps comes a push that ends the
+			// connection, and then only reads.
+			op := if cs.file_remaining > 0 {
+				9
+			} else if i < 100 {
+				rand.intn(10)!
+			} else if !cs.close_after_flush {
+				2
 			} else {
-				5
+				9
 			}
 			match op {
-				0 {
+				0, 1 {
 					cs.write_buf << []u8{len: n, init: `r`}
 					total += n
+					if op == 1 {
+						cs.file_fd = file.fd
+						cs.file_off = 0
+						cs.file_remaining = 1 + rand.intn(100_000)!
+						total += int(cs.file_remaining)
+					}
 					resp_end = total
 					open = flush_batch(ep, fd, limits, st.active_conns, mut st, mut cs)
 				}
-				1, 2 {
+				2, 3, 4 {
 					push.n = n
-					push.step = if i < 100 { .done } else { .close }
+					push.step = if i < 100 { core.Step.done } else { core.Step.close }
 					total += n
 					assert deliver_wake(mut r, ep, fd, .posted, 0, unsafe { nil }, 0, limits, st.inflight,
 						st.active_conns, mut st, mut cs, no_state)
@@ -98,7 +112,7 @@ fn test_a_waiting_response_holds_one_count_until_its_last_byte() {
 			if !open {
 				break
 			}
-			pending := cs.write_buf.len - cs.write_off
+			pending := cs.write_buf.len - cs.write_off + int(cs.file_remaining)
 			want := if total - pending < resp_end { i64(1) } else { i64(0) }
 			assert st.inflight.n == want, 'round ${round}, step ${i} (${op}): ${pending} bytes wait, the last response ends ${total - resp_end} before the end'
 			if pending > 0 {
@@ -109,5 +123,6 @@ fn test_a_waiting_response_holds_one_count_until_its_last_byte() {
 		C.close(peer)
 	}
 	assert waited[0] > 1000 && waited[1] > 1000, 'too few waits to mean anything: ${waited}'
+	file.close()
 	C.close(ep)
 }
