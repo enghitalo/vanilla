@@ -173,6 +173,7 @@ static inline int transport_socket_error(int fd) {
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <time.h>
 
 #if defined(__linux__)
 // A GNU extension (glibc and musl have it): declared here, as <unistd.h> may
@@ -247,17 +248,26 @@ static inline void transport_block_sigpipe(void) {
 }
 
 // transport_wait polls one fd for readability up to timeout_ms: > 0 when
-// readable, 0 on timeout, -1 on error.
+// readable, 0 on timeout, -1 on error. A signal does not start the wait over:
+// the GC stops every thread with two, and a thread that waits longer than the
+// time between two collections would never see its timeout.
 static inline int transport_wait(int fd, int timeout_ms) {
 	struct pollfd p;
 	p.fd = fd;
 	p.events = POLLIN;
 	p.revents = 0;
-	int r;
-	do {
-		r = poll(&p, 1, timeout_ms);
-	} while (r < 0 && errno == EINTR);
-	return r;
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	long long end = t.tv_sec * 1000LL + t.tv_nsec / 1000000 + timeout_ms;
+	int left = timeout_ms;
+	for (;;) {
+		int r = poll(&p, 1, left);
+		if (r >= 0 || errno != EINTR) return r;
+		if (timeout_ms < 0) continue; // no timeout
+		clock_gettime(CLOCK_MONOTONIC, &t);
+		long long rest = end - (t.tv_sec * 1000LL + t.tv_nsec / 1000000);
+		left = rest > 0 ? (int)rest : 0;
+	}
 }
 #endif
 
