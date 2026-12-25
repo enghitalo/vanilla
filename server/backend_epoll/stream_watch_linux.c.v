@@ -68,11 +68,13 @@ fn watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInterest, 
 	events := if interest == .writable { u32(C.EPOLLOUT) } else { u32(C.EPOLLIN) }
 	own := r.run != run_none && key == r.run_key
 	if r.run == run_orphan {
-		if !own || ext_fd != r.run_fd || !r.arm_wait_fd(el.loop_fd, ext_fd, events) {
+		if !own || ext_fd != r.run_fd || !r.arm_wait_fd(el.loop_fd, ext_fd, events, events) {
 			return false
 		}
 		if r.run_again {
 			r.watches[ext_fd].queue[0].cont = cont // twice in one run: still one wait
+			r.watches[ext_fd].queue[0].events = events
+			r.watches[ext_fd].events = events
 			return true
 		}
 		r.queue_wait(ext_fd, ParkSlot{
@@ -81,6 +83,7 @@ fn watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInterest, 
 			udata:     key
 			stream:    true
 			dead:      true
+			events:    events
 		}, true, true)
 		r.run_again = true
 		return true
@@ -101,9 +104,14 @@ fn watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInterest, 
 		// if the app closed the fd under it (the MOD fails).
 		at := if i >= 0 { cs.streams[i].fd } else { r.run_fd }
 		j := r.wait_slot(at, fd, key, i < 0)
-		if at != ext_fd || j < 0 || epoll.mod_fd_in_epoll(el.loop_fd, ext_fd, events) != 0 {
+		if at != ext_fd || j < 0
+			|| epoll.mod_fd_in_epoll(el.loop_fd, ext_fd, r.mask_for(ext_fd, j == 0, events)) != 0 {
 			return false
 		}
+		if j == 0 {
+			r.watches[ext_fd].events = events
+		}
+		r.watches[ext_fd].queue[j].events = events
 		r.watches[ext_fd].queue[j].cont = cont
 		r.watches[ext_fd].queue[j].dead = false
 		if opts.persistent {
@@ -117,11 +125,12 @@ fn watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInterest, 
 		return true
 	}
 	again := own && ext_fd == r.run_fd
+	mask := r.mask_for(ext_fd, again, events)
 	if !again && ext_fd < r.watches.len && r.watches[ext_fd].active
 		&& !r.watches[ext_fd].persistent && epoll.fd_in_epoll(el.loop_fd, ext_fd) {
 		return false // another wait's own fd: whose would it be to close?
 	}
-	if !r.arm_wait_fd(el.loop_fd, ext_fd, events) {
+	if !r.arm_wait_fd(el.loop_fd, ext_fd, mask, events) {
 		return false
 	}
 	if unsafe { voidptr(st.conns[fd]) != voidptr(cs) } {
@@ -135,6 +144,7 @@ fn watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInterest, 
 		cont:      cont
 		udata:     key
 		stream:    true
+		events:    events
 	}, opts.persistent, again)
 	if again {
 		r.run_again = true
@@ -143,14 +153,14 @@ fn watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInterest, 
 	return true
 }
 
-// arm_wait_fd puts ext_fd in the epoll set for `events`, or changes what it is
-// there for, as register_watch does. False when epoll does not take it. A slot
-// that was active for a number that was not in the set is a closed file's
-// (#342): it ends first (retire_stale).
+// arm_wait_fd puts ext_fd in the epoll set for `events`, or, when it is there
+// already, registers it for `mask` (mask_for), as register_watch does. False
+// when epoll does not take it. A slot that was active for a number that was not
+// in the set is a closed file's (#342): it ends first (retire_stale).
 @[direct_array_access]
-fn (mut r Reactor) arm_wait_fd(epoll_fd int, ext_fd int, events u32) bool {
+fn (mut r Reactor) arm_wait_fd(epoll_fd int, ext_fd int, mask u32, events u32) bool {
 	r.armed = true
-	if epoll.mod_fd_in_epoll(epoll_fd, ext_fd, events) == 0 {
+	if epoll.mod_fd_in_epoll(epoll_fd, ext_fd, mask) == 0 {
 		return true
 	}
 	if ext_fd < r.watches.len && r.watches[ext_fd].active {
@@ -177,6 +187,7 @@ fn (mut r Reactor) queue_wait(ext_fd int, slot ParkSlot, persistent bool, at_hea
 		r.watches[ext_fd].active = true
 		r.watches[ext_fd].client_fd = slot.client_fd
 		r.watches[ext_fd].persistent = false
+		r.watches[ext_fd].events = slot.events
 		unsafe {
 			r.watches[ext_fd].queue.len = 0
 		}
@@ -186,6 +197,7 @@ fn (mut r Reactor) queue_wait(ext_fd int, slot ParkSlot, persistent bool, at_hea
 			client_fd: r.watches[ext_fd].client_fd
 			cont:      r.watches[ext_fd].cont
 			udata:     r.watches[ext_fd].udata
+			events:    r.watches[ext_fd].events
 		}
 	}
 	if persistent {
@@ -194,6 +206,7 @@ fn (mut r Reactor) queue_wait(ext_fd int, slot ParkSlot, persistent bool, at_hea
 	r.watches[ext_fd].queue << slot
 	n := r.watches[ext_fd].queue.len
 	if at_head && n > 1 {
+		r.watches[ext_fd].events = slot.events
 		// Not array.insert: V copies its argument to the heap, at every call.
 		unsafe {
 			q := &r.watches[ext_fd].queue[0]
@@ -506,6 +519,7 @@ fn call_wait(mut r Reactor, epoll_fd int, ext_fd int, slot ParkSlot, ready_err b
 		if r.watches[ext_fd].active && r.watches[ext_fd].queue.len > 0 && !r.run_again {
 			next := &r.watches[ext_fd].queue[0]
 			if next.stream && !next.dead && next.client_fd == fd && reason == .ready
+				&& next.events == slot.events
 				&& r.watches[ext_fd].added != r.batch {
 				// The next reply on this fd is for this connection too, and its
 				// run comes now: one send for both.
