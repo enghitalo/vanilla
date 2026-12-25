@@ -113,6 +113,10 @@ pub fn (s &Session) read_into(ptr &u8, len int) int {
 // every readable edge, before handshake / read_into. The stub does nothing.
 pub fn (s &Session) mark_readable() {}
 
+// mark_fin tells the session, on such an edge, that the peer's FIN is in the
+// socket too (EPOLLRDHUP). The stub does nothing.
+pub fn (s &Session) mark_fin() {}
+
 // write_from encrypts and sends up to `len` bytes (one record at most) and
 // returns how many it took; on `want_write` / `want` call it again with the
 // SAME `ptr` and `len` once the socket is ready; `closed` on a fatal error.

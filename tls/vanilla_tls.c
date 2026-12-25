@@ -140,6 +140,7 @@ typedef struct {
     // The socket may hold unread bytes: set by vtls_mark_readable (every
     // readable edge), cleared by a recv that came back short or EAGAIN.
     int readable;
+    int fin;         // the peer's FIN is in the socket (vtls_mark_fin)
     int readahead;   // 1 once the handshake left the session on userspace mbedTLS
     int closed;      // a recv saw EOF (1) or failed (2): reported once the read-ahead is empty
     int defer_send;  // vtls_write is encrypting under the crypto lock: hold the send
@@ -528,7 +529,9 @@ int vtls_set_session_tickets(vtls_ctx *c, int n) {
 // proves the socket drained (TCP returns everything queued, up to the length
 // asked), so `readable` drops and later asks return WANT_READ without a
 // syscall; bytes arriving after that recv raise a new edge (EPOLLET), whose
-// vtls_mark_readable re-arms it. During the handshake the reads stay exact:
+// vtls_mark_readable re-arms it. What a short recv cannot show is a FIN queued
+// behind those bytes: once vtls_mark_fin says there is one, `readable` stays up
+// until a recv returns it. During the handshake the reads stay exact:
 // vtls_enable_ktls requires that mbedTLS consumed nothing past the client's
 // Finished, or the kernel would miss those records.
 // vtls_recv is one recv into `dst`, keeping the session's bookkeeping: a
@@ -552,7 +555,7 @@ static int vtls_recv(vtls_session *s, unsigned char *dst, size_t want) {
         s->closed = 1;
         return 0; // mbedTLS reports MBEDTLS_ERR_SSL_CONN_EOF
     }
-    if ((size_t)r < want) s->readable = 0;
+    if ((size_t)r < want && !s->fin) s->readable = 0;
     return (int)r;
 }
 
@@ -700,6 +703,12 @@ int vtls_handshake(void *sess) {
 }
 
 void vtls_mark_readable(void *sess) { ((vtls_session *)sess)->readable = 1; }
+
+void vtls_mark_fin(void *sess) {
+    vtls_session *s = (vtls_session *)sess;
+    s->readable = 1;
+    s->fin = 1;
+}
 
 int vtls_read(void *sess, unsigned char *buf, size_t len) {
     vtls_session *s = (vtls_session *)sess;

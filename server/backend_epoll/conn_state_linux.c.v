@@ -607,6 +607,14 @@ fn unpark_conn(mut st PlainState, mut cs ConnState) {
 	}
 }
 
+// client_in is the epoll mask of a client connection. EPOLLRDHUP brings no
+// event of its own: it makes the one that reports the client's FIN say so,
+// which a userspace TLS session has to be told (tls_on_readable).
+@[inline]
+fn client_in() u32 {
+	return u32(C.EPOLLIN) | u32(C.EPOLLRDHUP) | u32(C.EPOLLET)
+}
+
 // no_write_deadline is ConnState.write_deadline of a write wait
 // (begin_write_wait) with no time limit: a moment that never comes.
 const no_write_deadline = max_u64
@@ -660,7 +668,7 @@ fn park_write(epoll_fd int, fd int, limits core.Limits, mut st PlainState, mut c
 		cs.write_deadline = st.now + u64(limits.write_timeout_ms) * 1_000_000
 		st.parked++
 	}
-	epoll.mod_fd_in_epoll(epoll_fd, fd, (u32(C.EPOLLIN) | u32(C.EPOLLOUT) | u32(C.EPOLLET)))
+	epoll.mod_fd_in_epoll(epoll_fd, fd, client_in() | u32(C.EPOLLOUT))
 }
 
 // drain_file streams the connection's deferred file body to the socket with
@@ -969,7 +977,7 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 	}
 	if cs.write_off >= cs.write_buf.len && cs.file_remaining <= 0 {
 		// Spurious wake — nothing parked; stop watching writability.
-		epoll.mod_fd_in_epoll(epoll_fd, fd, (u32(C.EPOLLIN) | u32(C.EPOLLET)))
+		epoll.mod_fd_in_epoll(epoll_fd, fd, client_in())
 		return true
 	}
 	for {
@@ -1019,7 +1027,7 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 		close_drained(epoll_fd, fd, active_conns, mut st, mut cs)
 		return false
 	}
-	epoll.mod_fd_in_epoll(epoll_fd, fd, (u32(C.EPOLLIN) | u32(C.EPOLLET))) // stop watching writability
+	epoll.mod_fd_in_epoll(epoll_fd, fd, client_in()) // stop watching writability
 	// The parked reply is fully out: back at a request boundary.
 	arm_idle_deadline(mut st, mut cs)
 	return true

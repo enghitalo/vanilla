@@ -177,7 +177,7 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 				mut q := queues[worker]
 				queued := q != unsafe { nil } && q.has_room()
 				seq := if queued { stdatomic.load_u64(&q.close_seq) } else { u64(0) }
-				events := if queued { u32(C.EPOLLIN) | u32(C.EPOLLET) } else { conn_events }
+				events := if queued { client_in() } else { conn_events }
 				if epoll.add_fd_to_epoll_tagged(epoll_fd, client_conn_fd, events) < 0 {
 					stdatomic.add_i64(&active_conns.n, -1)
 					socket.close_socket(client_conn_fd)
@@ -525,7 +525,7 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 					// read drained the socket, never re-queues an edge, and a
 					// connection closed before its next event never pays a MOD.
 					ev = if ev & (u32(C.EPOLLIN) | u32(C.EPOLLHUP) | u32(C.EPOLLERR)) != 0 {
-						u32(C.EPOLLIN)
+						u32(C.EPOLLIN) | (ev & u32(C.EPOLLRDHUP))
 					} else {
 						0
 					}
@@ -541,7 +541,7 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 				continue
 			}
 			if ev & u32(C.EPOLLIN) != 0 {
-				handle_readable(handler, mut reactor, epoll_fd, fd, cs, limits, counter, active_conns, mut
+				handle_readable(handler, mut reactor, epoll_fd, fd, ev, cs, limits, counter, active_conns, mut
 					st, state)
 			}
 		}
@@ -591,7 +591,7 @@ fn on_writable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev u32
 		cs.held = false
 	}
 	if resumed || ev & u32(C.EPOLLIN) != 0 {
-		handle_readable(h, mut reactor, epoll_fd, fd, cs, limits, counter, active_conns, mut st,
+		handle_readable(h, mut reactor, epoll_fd, fd, ev, cs, limits, counter, active_conns, mut st,
 			state)
 	}
 }
@@ -708,7 +708,7 @@ pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () v
 // default path pays nothing.
 fn accept_events(limits core.Limits) u32 {
 	if limits.read_timeout_ms > 0 || limits.idle_ms() > 0 {
-		return u32(C.EPOLLIN) | u32(C.EPOLLOUT) | u32(C.EPOLLET)
+		return client_in() | u32(C.EPOLLOUT)
 	}
-	return u32(C.EPOLLIN) | u32(C.EPOLLET)
+	return client_in()
 }
