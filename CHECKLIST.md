@@ -200,7 +200,6 @@ concatenates, interpolates or allocates per request. The
   `server/server_test.v`, on Linux, Windows and in a macOS job.
 - **Remains:**
   - TLS on io_uring (refused for now), a CI job for it on Windows,
-    HTTP/2 over TLS + ALPN ([#142](https://github.com/enghitalo/vanilla/issues/142)),
     kTLS + `sendfile` for every static path ([#76](https://github.com/enghitalo/vanilla/issues/76)).
 
 ### 17. Self-Signed Certificate Generation — ✅ RESOLVED
@@ -628,7 +627,7 @@ Open and partial items only.
 
 ### Phase 2: TLS/HTTPS
 - [x] #15 - TLS bindings
-- [ ] #16 - TLS on io_uring, h2 over TLS (#156, async over TLS, kqueue and IOCP done)
+- [ ] #16 - TLS on io_uring (#156, async over TLS, kqueue, IOCP and h2 over TLS done)
 - [x] #17 - Self-signed certificates
 - [x] #34 - HTTPS example
 

@@ -39,12 +39,19 @@ module main
 //   curl --http2-prior-knowledge http://localhost:3000/
 //   curl --http2-prior-knowledge -d 'ping' http://localhost:3000/echo
 //   curl --http2-prior-knowledge http://localhost:3000/slow
+// and over TLS, negotiated with ALPN, in a -d vanilla_tls build:
+//   curl -k --http2 https://localhost:3443/
 import core
 import http1_1.request_parser
 import http1_1.response
 import http2
 import server
 import strconv
+import tls
+
+// https_port is the HTTPS listener's (serve_https): HTTP/2 over TLS, negotiated
+// with ALPN, beside the cleartext one on :3000.
+const https_port = 3443
 
 const home_response = 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 23\r\nConnection: keep-alive\r\n\r\nhello over one handler\n'
 const not_found_response = 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n'
@@ -181,15 +188,26 @@ fn slow_route(mut res []u8, mut event_loop core.EventLoop) core.Step {
 	return .done
 }
 
-fn main() {
-	// The epoll (Linux), kqueue (macOS) and IOCP (Windows) workers take
-	// connections over (issue #136): elsewhere queue_takeover reports false and
-	// the preface answers 501 instead of a dead SETTINGS.
-	mut backend := unsafe { server.IOBackend(0) }
-	$if linux {
-		backend = server.IOBackend.epoll
+// https_config is the TLS identity of the HTTPS listener: a self-signed
+// localhost certificate (clients pass -k), whose ALPN list offers h2 first
+// (RFC 7301, RFC 9113 §3.2). That is how browsers reach HTTP/2: they offer
+// both in the handshake, the server picks h2, and they open with the same
+// connection preface a prior-knowledge client sends, so `handle` flips the
+// connection as on the cleartext port. A TLS server advertises only http/1.1
+// unless told otherwise (tls.default_alpn): offer h2 only where the handler
+// can take the preface over, which a tcc build cannot. Fails in a build
+// without -d vanilla_tls.
+fn https_config() !&tls.Config {
+	cfg := tls.new_self_signed()!
+	$if !tinyc {
+		cfg.set_alpn('h2,http/1.1')!
 	}
-	mut srv := server.new_server(server.ServerConfig{
+	return cfg
+}
+
+// listener_config is what the example's two listeners share.
+fn listener_config(backend server.IOBackend) server.ServerConfig {
+	return server.ServerConfig{
 		port:                 3000
 		io_multiplexing:      backend
 		handler:              handle
@@ -198,7 +216,38 @@ fn main() {
 		// wake fn runs (bridge_event). An h2 connection's unsent bytes are
 		// responses, not pushes: the bound every connection has.
 		push_watermark_bytes: core.max_pending_write_bytes
+	}
+}
+
+// serve_https runs the same handler on a second listener, in a thread of its
+// own: a server serves either plain HTTP or HTTPS. Each has a worker per
+// core; with real traffic on both, split the cores (ServerConfig.workers).
+fn serve_https(backend server.IOBackend) ! {
+	mut srv := server.new_server(server.ServerConfig{
+		...listener_config(backend)
+		port:       https_port
+		tls_config: https_config()!
 	})!
+	spawn fn [mut srv] () {
+		srv.run()
+	}()
+	println('HTTP/2 over TLS (ALPN h2) + HTTP/1.1 on https://localhost:${https_port}')
+	println('  curl -k --http2 https://localhost:${https_port}/')
+}
+
+fn main() {
+	// The epoll (Linux), kqueue (macOS) and IOCP (Windows) workers take
+	// connections over (issue #136), HTTPS ones included: elsewhere
+	// queue_takeover reports false and the preface answers 501 instead of a
+	// dead SETTINGS. No HTTPS listener on Windows: CI does not build TLS there.
+	mut backend := unsafe { server.IOBackend(0) }
+	$if linux {
+		backend = server.IOBackend.epoll
+	}
+	$if linux || macos {
+		serve_https(backend) or { println('no HTTPS listener: ${err}') }
+	}
+	mut srv := server.new_server(listener_config(backend))!
 	println('HTTP/2 (cleartext, prior knowledge) + HTTP/1.1 on http://localhost:3000')
 	println('  curl --http2-prior-knowledge http://localhost:3000/')
 	srv.run()
