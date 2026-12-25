@@ -166,6 +166,10 @@ jobs:
         shell: bash
         run: |
           v -race -cc "$RACE_CC" -no-parallel -run-only 'test_epoll_*' test tests/listener_gone_test.v
+      - name: 'listener_owner_test.v (epoll: the acceptor, not shutdown(), closes the listener, #163)'
+        shell: bash
+        run: |
+          v -race -cc "$RACE_CC" -no-parallel test tests/listener_owner_test.v
       - name: uds_test.v (epoll) and vtest smoke
         shell: bash
         run: |
