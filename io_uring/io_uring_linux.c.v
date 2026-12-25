@@ -262,6 +262,7 @@ const ioring_op_accept = u8(13)
 const ioring_op_send = u8(26)
 const ioring_op_recv = u8(27)
 const ioring_accept_multishot = u16(1 << 0)
+const ioring_poll_add_multi = u32(1 << 0)
 const ioring_off_sq_ring = i64(0)
 const ioring_off_cq_ring = i64(0x8000000)
 const ioring_off_sqes = i64(0x10000000)
@@ -474,6 +475,25 @@ fn get_sqe(ring &Ring) &Sqe {
 	}
 	r.sqe_tail = tail + 1
 	return unsafe { &r.sqes[tail & r.sq_mask] }
+}
+
+// next_sqe is get_sqe for the requests that must not be lost to a momentarily
+// full SQ: it hands the queued ones to the kernel, once, which frees their
+// places. Nil only when the kernel takes none (it is short of memory, or the
+// CQ overflowed).
+@[inline]
+fn next_sqe(ring &Ring) &Sqe {
+	sqe := get_sqe(ring)
+	if unsafe { sqe == nil } {
+		return flushed_sqe(ring)
+	}
+	return unsafe { sqe }
+}
+
+@[noinline]
+fn flushed_sqe(ring &Ring) &Sqe {
+	submit(ring)
+	return get_sqe(ring)
 }
 
 // flush_sq publishes the SQEs filled since the last flush and returns how many
@@ -697,6 +717,8 @@ pub mut:
 	park_timer int = -1
 	// The poll for the client's hangup is armed (prepare_hangup_poll).
 	hangup_armed bool
+	// That poll has told of the client's FIN (handle_io_uring_hangup).
+	fin bool
 }
 
 // ParkTimer is one armed park deadline (the server's iou_arm_park_timer): when
@@ -792,6 +814,7 @@ pub fn pool_acquire(mut w Worker, fd int) &Connection {
 	c.send_buf = unsafe { nil }
 	c.send_total = 0
 	c.awaiting_fd = -1
+	c.fin = false
 	// Lock-free buffer REUSE: the per-worker pool is single-issuer (only this
 	// worker thread ever touches w.conns/free_stack), so a slot's buffers persist
 	// across connections with zero atomics. Reuse the pooled buffer (reset len,
@@ -870,6 +893,7 @@ pub fn pool_release(mut w Worker, mut c Connection) {
 	c.send_buf = unsafe { nil }
 	c.send_total = 0
 	c.awaiting_fd = -1
+	c.fin = false
 	c.conn_id = 0
 	c.owner = unsafe { nil }
 	unsafe {
@@ -897,7 +921,7 @@ pub fn pool_release_from_ptr(worker &Worker, mut c Connection) {
 // Prepare accept operation (multishot when supported)
 // Returns true if SQE was successfully obtained, false otherwise
 pub fn prepare_accept(ring &Ring, socket_fd int, multishot bool) bool {
-	sqe := get_sqe(ring)
+	sqe := next_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
 	}
@@ -916,9 +940,9 @@ pub fn prepare_accept(ring &Ring, socket_fd int, multishot bool) bool {
 // prepare_timeout queues a pure timer (IORING_OP_TIMEOUT, no completion
 // count): its CQE carries `user_data` and res -ETIME once `ts` has elapsed. The
 // kernel reads `ts` when the SQE is submitted, so it must stay valid until
-// then. Returns false if the SQ is full.
+// then. Returns false if the SQ stays full (next_sqe).
 pub fn prepare_timeout(ring &Ring, ts &KernelTimespec, user_data u64) bool {
-	sqe := get_sqe(ring)
+	sqe := next_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
 	}
@@ -938,10 +962,10 @@ pub fn prepare_timeout(ring &Ring, ts &KernelTimespec, user_data u64) bool {
 // request split across TCP segments, or pipelined behind another, accumulates
 // rather than overwriting). The buffer doubles when full. The data pointer is
 // captured now and the connection has exactly one op in flight at a time, so it
-// stays valid for the recv's whole duration. Returns false if the SQ is full.
+// stays valid for the recv's whole duration. Returns false if the SQ stays full (next_sqe).
 @[direct_array_access]
 pub fn prepare_recv(ring &Ring, mut c Connection) bool {
-	sqe := get_sqe(ring)
+	sqe := next_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
 	}
@@ -970,7 +994,7 @@ pub fn prepare_recv(ring &Ring, mut c Connection) bool {
 // if the SQ is full.
 @[direct_array_access]
 pub fn prepare_recv_n(ring &Ring, mut c Connection, n u64) bool {
-	sqe := get_sqe(ring)
+	sqe := next_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
 	}
@@ -993,7 +1017,7 @@ pub fn prepare_recv_n(ring &Ring, mut c Connection, n u64) bool {
 // prepare_send posts a send for [data, data+data_len). MSG_NOSIGNAL stops a
 // write to a dead peer from raising SIGPIPE (matches the epoll backend).
 pub fn prepare_send(ring &Ring, mut c Connection, data &u8, data_len u64) bool {
-	sqe := get_sqe(ring)
+	sqe := next_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
 	}
@@ -1017,7 +1041,7 @@ pub fn prepare_send(ring &Ring, mut c Connection, data &u8, data_len u64) bool {
 // at release time. POLL_ADD reports CURRENT readiness at submit, so an fd that is
 // already readable completes immediately (no lost wakeup). The CQE's res carries
 // the returned poll mask (or a negative errno). user_data packs the fd itself, not
-// a pointer (see op_poll). Returns false if the SQ is full.
+// a pointer (see op_poll). Returns false if the SQ stays full (next_sqe).
 pub fn prepare_poll(ring &Ring, fd int, poll_mask u32) bool {
 	return prepare_tagged_poll(ring, fd, poll_mask, 0)
 }
@@ -1027,11 +1051,20 @@ pub fn prepare_poll(ring &Ring, fd int, poll_mask u32) bool {
 // another, and the completion of a poll armed for an earlier one must not be
 // taken for the present one's.
 pub fn prepare_tagged_poll(ring &Ring, fd int, poll_mask u32, tag u16) bool {
-	return queue_poll(ring, fd, poll_mask, encode_poll(fd, tag))
+	return queue_poll(ring, fd, poll_mask, 0, encode_poll(fd, tag))
 }
 
-fn queue_poll(ring &Ring, fd int, poll_mask u32, user_data u64) bool {
-	sqe := get_sqe(ring)
+// prepare_lasting_poll is prepare_tagged_poll that does not end with its first
+// completion (kernel 5.13+): it completes once for what is ready now, then each
+// time something becomes ready, with F_MORE set while it stays armed. The
+// kernel adds the peer's hangup (POLLRDHUP) to every poll, whatever it asks
+// for, so a oneshot one completes at once for good after a FIN.
+pub fn prepare_lasting_poll(ring &Ring, fd int, poll_mask u32, tag u16) bool {
+	return queue_poll(ring, fd, poll_mask, ioring_poll_add_multi, encode_poll(fd, tag))
+}
+
+fn queue_poll(ring &Ring, fd int, poll_mask u32, flags u32, user_data u64) bool {
+	sqe := next_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
 	}
@@ -1044,6 +1077,7 @@ fn queue_poll(ring &Ring, fd int, poll_mask u32, user_data u64) bool {
 		*sqe = Sqe{
 			opcode:    ioring_op_poll_add
 			fd:        fd
+			len:       flags
 			op_flags:  mask
 			user_data: user_data
 		}
@@ -1056,13 +1090,13 @@ fn queue_poll(ring &Ring, fd int, poll_mask u32, user_data u64) bool {
 // itself, not its number: until it completes, close(fd) does not end the
 // file, so the other end of a socket or a pipe never hears of it. Both
 // completions (the poll's -ECANCELED, and this one's, op_ignored) say
-// nothing. Returns false if the SQ is full.
+// nothing. Returns false if the SQ stays full (next_sqe).
 pub fn prepare_poll_remove(ring &Ring, fd int, tag u16) bool {
 	return queue_poll_remove(ring, encode_poll(fd, tag))
 }
 
 fn queue_poll_remove(ring &Ring, user_data u64) bool {
-	sqe := get_sqe(ring)
+	sqe := next_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
 	}
@@ -1098,9 +1132,11 @@ pub fn hangup_connection(w &Worker, user_data u64) &Connection {
 
 // prepare_hangup_poll polls the socket of `c` for its client's hangup (a FIN,
 // or a failed connection), and for nothing else: bytes that arrive do not
-// complete it. Returns false if the SQ is full.
-pub fn prepare_hangup_poll(w &Worker, c &Connection) bool {
-	return queue_poll(&w.ring, c.fd, pollrdhup, encode_hangup(w, c))
+// complete it. A `lasting` one goes on after the FIN, to tell of a failure
+// (see prepare_lasting_poll). Returns false if the SQ stays full (next_sqe).
+pub fn prepare_hangup_poll(w &Worker, c &Connection, lasting bool) bool {
+	return queue_poll(&w.ring, c.fd, pollrdhup, if lasting { ioring_poll_add_multi } else { 0 },
+		encode_hangup(w, c))
 }
 
 // prepare_hangup_remove removes it (see prepare_poll_remove).

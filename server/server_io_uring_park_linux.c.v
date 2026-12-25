@@ -15,7 +15,8 @@ module server
 // A parked connection posts no recv (server_io_uring_async_linux.c.v), so no
 // completion would say that its client left. A poll of its socket does, for the
 // hangup alone (POLLRDHUP): one per connection, armed the first time it parks,
-// which stays until it completes or the connection is released.
+// which stays, past the client's FIN too, until the connection fails or is
+// released (iou_arm_hangup; before Linux 5.19 it ends with its first report).
 import io_uring
 import core
 import sync.stdatomic
@@ -187,6 +188,8 @@ fn iou_on_park_timeout(mut env IouEnv, mut conn io_uring.Connection, limits Limi
 		// it, or watch it again (a new watch, as for any fd).
 		env.iou_drop_watch(ext_fd)
 	}
+	pooled := !owned && ext_fd != conn.fd
+	file := if pooled { iou_file_id(ext_fd) } else { IouFileId{} }
 	env.cur_conn = unsafe { &conn }
 	mut event_loop := iou_event_loop(mut env, conn.fd, conn.conn_id)
 	event_loop.reason = .timeout
@@ -196,7 +199,13 @@ fn iou_on_park_timeout(mut env IouEnv, mut conn io_uring.Connection, limits Limi
 	// of the same fd updates it there. One it stops waiting on ends as any
 	// that its request leaves: a tombstone consumes the reply still due on a
 	// caller-owned fd, and the client's own socket is only not watched any more.
-	if !owned && (step != .suspend || event_loop.last_watched != ext_fd) {
+	if pooled && (step != .suspend || event_loop.last_watched != ext_fd)
+		&& env.watches[ext_fd].active && env.iou_waits(ext_fd, env.cur_conn)
+		&& iou_file_id(ext_fd) != file {
+		// The continuation closed it, maybe for a new connection that got the
+		// number: no reply is due there (#342).
+		env.iou_retire(ext_fd)
+	} else if !owned && (step != .suspend || event_loop.last_watched != ext_fd) {
 		env.iou_detach_rejected_watch(ext_fd, env.cur_conn)
 	}
 	if step != .suspend && event_loop.last_watched >= 0
@@ -207,16 +216,35 @@ fn iou_on_park_timeout(mut env IouEnv, mut conn io_uring.Connection, limits Limi
 		limits, active_conns)
 }
 
+// IouFileId tells whether a number still names the same file: a socket's inode
+// is its own. (Every eventfd or timerfd has the same one.)
+struct IouFileId {
+	dev u64
+	ino u64
+}
+
+// iou_file_id is the zero IouFileId for a number that is not open.
+fn iou_file_id(fd int) IouFileId {
+	mut st := C.stat{}
+	if unsafe { C.fstat(fd, &st) } != 0 {
+		return IouFileId{}
+	}
+	return IouFileId{
+		dev: u64(st.st_dev)
+		ino: u64(st.st_ino)
+	}
+}
+
 // iou_arm_hangup arms the poll that tells when the client of a parked
-// connection leaves. Out of line: once per connection that parks. If the SQ
+// connection leaves. Out of line: once per connection that parks, and again for
+// each park after the client's FIN, which a new poll reports at once. If the SQ
 // stays full there is none, and the next park tries again.
 @[noinline]
 fn iou_arm_hangup(worker &io_uring.Worker, mut conn io_uring.Connection) {
-	conn.hangup_armed = io_uring.prepare_hangup_poll(worker, &conn)
-	if !conn.hangup_armed {
-		io_uring.submit(&worker.ring)
-		conn.hangup_armed = io_uring.prepare_hangup_poll(worker, &conn)
+	if conn.hangup_armed {
+		iou_disarm_hangup(worker, mut conn)
 	}
+	conn.hangup_armed = io_uring.prepare_hangup_poll(worker, &conn, worker.use_multishot)
 }
 
 // iou_disarm_hangup removes that poll from a connection about to be released:
@@ -225,10 +253,7 @@ fn iou_arm_hangup(worker &io_uring.Worker, mut conn io_uring.Connection) {
 @[noinline]
 fn iou_disarm_hangup(worker &io_uring.Worker, mut conn io_uring.Connection) {
 	conn.hangup_armed = false
-	if !io_uring.prepare_hangup_remove(worker, &conn) {
-		io_uring.submit(&worker.ring)
-		io_uring.prepare_hangup_remove(worker, &conn)
-	}
+	io_uring.prepare_hangup_remove(worker, &conn)
 }
 
 // handle_io_uring_hangup runs when the poll of iou_arm_hangup completes: the
@@ -240,7 +265,8 @@ fn iou_disarm_hangup(worker &io_uring.Worker, mut conn io_uring.Connection) {
 //     then closed its half. The park goes on, what it sent is answered in
 //     order, and the recv behind it meets the FIN. The request that parks last
 //     then has nothing behind it: the next park arms the poll again, which
-//     completes at once.
+//     completes at once. The poll lasts meanwhile, for a connection that fails
+//     after all (on a kernel before 5.19 that goes unnoticed until the resume).
 //
 // A request parked on the client's own socket is not dropped: it waits for room
 // to go on answering, and the client may still be reading. If it is not, the
@@ -254,7 +280,11 @@ fn handle_io_uring_hangup(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, acti
 	if unsafe { conn == nil } {
 		return // released since
 	}
-	conn.hangup_armed = false
+	if cqe.res == -C.ECANCELED {
+		return // iou_arm_hangup replaced it
+	}
+	conn.hangup_armed = cqe.flags & io_uring.ioring_cqe_f_more != 0
+	conn.fin = true
 	if conn.awaiting_fd < 0 || cqe.res < 0 || conn.awaiting_fd == conn.fd {
 		return
 	}

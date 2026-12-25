@@ -63,14 +63,15 @@ const iou_watch_table_min = 1024
 // in-flight counter otherwise counts, so the park itself holds one count
 // until the connection resumes (or is released: iou_release). Then
 // Server.shutdown() waits for parked requests too. Only the transition
-// counts, so a continuation that re-parks is not counted twice.
-@[inline]
+// counts, so a continuation that re-parks is not counted twice. Out of line:
+// inlined, it costs the requests that do not park.
+@[noinline]
 fn iou_park(worker &io_uring.Worker, mut conn io_uring.Connection, ext_fd int, timeout_ms int) {
 	if conn.awaiting_fd < 0 && unsafe { worker.inflight != nil } {
 		stdatomic.add_i64(&worker.inflight.n, 1)
 	}
 	conn.awaiting_fd = ext_fd
-	if !conn.hangup_armed {
+	if !conn.hangup_armed || conn.fin {
 		iou_arm_hangup(worker, mut conn)
 	}
 	if timeout_ms != 0 || worker.park_ns != 0 {
@@ -686,6 +687,24 @@ fn (mut env IouEnv) iou_queue_poll(ext_fd int, mask u32) {
 	env.deferred = true
 }
 
+// iou_waits_past_fin handles a completion that says only that the peer closed
+// its half, which the kernel reports to every poll: a watch for room to write
+// is not ready by that, and a new oneshot poll would complete at once again. So
+// the watch gets a poll that lasts, which completes once more when there is
+// room. False where the kernel has none: the continuation runs then.
+@[direct_array_access; noinline]
+fn (mut env IouEnv) iou_waits_past_fin(ext_fd int, flags u32) bool {
+	if flags & io_uring.ioring_cqe_f_more != 0 {
+		return true // it is that poll's first completion
+	}
+	if !env.worker.use_multishot {
+		return false
+	}
+	env.watches[ext_fd].tag++
+	return io_uring.prepare_lasting_poll(&env.worker.ring, ext_fd, env.watches[ext_fd].mask,
+		env.watches[ext_fd].tag)
+}
+
 // iou_retry_pending_polls re-queues polls that hit a full SQ (with their original
 // interest mask), keeping the ones that still don't fit. Called by the worker
 // loop right after its submit (which frees SQ slots). Out of line: inlined, it
@@ -980,6 +999,13 @@ fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active
 		|| !env.watches[ext_fd].armed
 		|| env.watches[ext_fd].tag != io_uring.decode_poll_tag(cqe.user_data) {
 		return // no watch, or a later poll than this one (IouWatchEntry.tag)
+	}
+	if cqe.res >= 0 && u32(cqe.res) & env.watches[ext_fd].mask == 0 {
+		if env.iou_waits_past_fin(ext_fd, cqe.flags) {
+			return
+		}
+	} else if cqe.flags & io_uring.ioring_cqe_f_more != 0 {
+		env.iou_cancel_poll(ext_fd) // iou_waits_past_fin's, still armed
 	}
 	env.watches[ext_fd].armed = false
 	// Hold an in-flight count across the resume, as the epoll on_watch_ready
