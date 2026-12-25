@@ -22,7 +22,8 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 		.epoll {
 			backend_epoll.run_epoll_backend(srv.socket_fd, srv.handler, srv.make_state,
 				srv.on_worker_start, srv.after_server_start, srv.port, srv.limits, srv.inflight,
-				srv.active_conns, srv.tls_config, srv.mailboxes, srv.push_watermark, mut threads)
+				srv.active_conns, srv.listener_state, srv.tls_config, srv.mailboxes, srv.push_watermark, mut
+				threads)
 		}
 		.io_uring {
 			run_io_uring_backend(srv, mut threads)
@@ -41,7 +42,8 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 // (epoll) or sleeps (io_uring, poll). It does not return after shutdown():
 // once shutdown() has drained, end the process with exit() (see
 // examples/graceful_shutdown). A failed epoll/eventfd setup or io_uring ring
-// ends the process with exit(1); epoll returns only if epoll_wait fails.
+// ends the process with exit(1); epoll returns only if epoll_wait fails, or
+// at once when shutdown() came first.
 pub fn (mut srv Server) run() {
 	run_selected_backend(srv, mut srv.threads)
 }

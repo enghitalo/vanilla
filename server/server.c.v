@@ -69,12 +69,18 @@ pub mut:
 	// io_uring backend uses one SO_REUSEPORT listener per worker, all created up
 	// front in new_server so shutdown() can stop them ALL (not just worker 0's).
 	listener_fds []int
-	// Shared shutdown flag: shutdown() sets it so the io_uring accept handlers stop
-	// re-arming and the workers quit accepting. Unused by the epoll backend, whose
-	// acceptor stops once its listener reports the shutdown (EPOLLHUP) or accept()
-	// says the listener is gone (socket.listener_gone). On Windows shutdown() also
-	// says here when its drain is over (win_drained): run() then ends the workers.
+	// Shared shutdown flag: the first shutdown() sets it, so the io_uring accept
+	// handlers stop re-arming and the workers quit accepting. Unused by the epoll
+	// backend, whose acceptor stops once its listener reports the shutdown
+	// (EPOLLHUP) or accept() says the listener is gone (socket.listener_gone). On
+	// Windows that call also says here when its drain is over (win_drained):
+	// run() then ends the workers.
 	draining &core.Counter = &core.Counter{}
+	// listener_state says which thread may close socket_fd (socket.hold_listener):
+	// on epoll its acceptor, while run() accepts on it, so its number is never
+	// freed under an accept() (#163). No acceptor of the other backends holds it
+	// yet: there shutdown() closes it (io_uring: #433).
+	listener_state &core.Counter = &core.Counter{}
 	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
 	// (empty on the other backends), opaque here and never freed (ConnHandles
 	// may outlive the server). Its ring exists when
@@ -120,6 +126,16 @@ pub fn (s &Server) push_stats() PushStats {
 // listener_fds). We set the shared `draining` flag — so io_uring accept handlers
 // stop re-arming — and shutdown(SHUT_RDWR) every listener (close() alone would
 // not cancel an io_uring multishot accept, which holds its own file reference).
+// Then each listener is closed: by shutdown() itself, except an epoll listener
+// that run() accepts on, which its acceptor closes, woken by that (#163: closed
+// from here, its number could go to a new listener while that thread still
+// called accept() on it). shutdown() waits for that close too, whatever the
+// grace: microseconds, or up to a second when the acceptor is held (by
+// after_server_start, for one). So the listener's number, and its
+// unix_socket_path, are free when it returns.
+//
+// Only the first call stops anything. A later one, or one made meanwhile,
+// waits the same way, up to its own grace_ms.
 //
 // In flight includes a request PARKED on a watch (.suspend: an async DB query,
 // an upstream call, a timer) until its continuation answers it, so size
@@ -160,11 +176,55 @@ pub fn (s &Server) push_stats() PushStats {
 // `run()` is blocked: stopping the listeners halts new accepts; existing
 // workers finish their current request.
 pub fn (s Server) shutdown(grace_ms int) {
-	// Tell the io_uring accept handlers to stop re-arming BEFORE the listeners are
-	// shut, so the resulting accept-error completion already observes the flag.
-	stdatomic.store_i64(&s.draining.n, 1)
+	sw := time.new_stopwatch()
+	// Once only: by a second call the listeners' numbers may name other files
+	// (a new server's listener), which it would shut down and close.
+	first := stdatomic.compare_and_swap_u64(unsafe { &u64(&s.draining.n) }, 0, 1)
+	if first {
+		s.stop_listening()
+	}
+	// Precise drain: poll the per-worker in-flight counters and return as soon
+	// as they all reach zero (or the grace deadline elapses). An idle server
+	// shuts down in ~1 ms instead of waiting the full grace.
+	for {
+		ms := sw.elapsed().milliseconds()
+		if !socket.listener_released(&s.listener_state.n) {
+			if ms >= i64(grace_ms) + listener_wait_ms {
+				break
+			}
+		} else if ms >= grace_ms || s.in_flight() == 0 {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	// The drain is over: the workers, and with them run(), may end
+	// (run_iocp_backend).
+	$if windows {
+		if first {
+			stdatomic.store_i64(&s.draining.n, win_drained)
+		}
+	}
+}
+
+// listener_wait_ms is how long past its grace shutdown() waits for the
+// acceptor to close the listener.
+const listener_wait_ms = 1000
+
+// in_flight is the number of requests in flight, summed over the workers.
+fn (s Server) in_flight() i64 {
+	mut active := i64(0)
+	for c in s.inflight {
+		active += stdatomic.load_i64(&c.n)
+	}
+	return active
+}
+
+// stop_listening is the first shutdown()'s part: it says goodbye to the
+// subscribed connections and stops every listener. The `draining` flag is set
+// by now, so the accept-error completion of an io_uring listener observes it.
+fn (s Server) stop_listening() {
 	// Subscribed connections (vanilla#230) get .shutdown, to say goodbye; the
-	// drain below waits for those deliveries, not for the connections.
+	// drain waits for those deliveries, not for the connections.
 	$if linux || darwin || windows {
 		signal_push_shutdown(s.mailboxes, s.inflight)
 	}
@@ -182,41 +242,17 @@ pub fn (s Server) shutdown(grace_ms int) {
 			}
 		}
 	}
-	if s.listener_fds.len > 0 {
-		for fd in s.listener_fds {
-			if fd >= 0 {
-				socket.shutdown_socket(fd)
-			}
-		}
-	} else {
-		// Server built without new_server (defensive): fall back to the one fd.
-		socket.shutdown_socket(s.socket_fd)
-	}
-	// Precise drain: poll the per-worker in-flight counters and return as soon
-	// as they all reach zero (or the grace deadline elapses). An idle server
-	// shuts down in ~1 ms instead of waiting the full grace.
-	sw := time.new_stopwatch()
-	for sw.elapsed().milliseconds() < grace_ms {
-		mut active := i64(0)
-		for c in s.inflight {
-			active += stdatomic.load_i64(&c.n)
-		}
-		if active == 0 {
-			break
-		}
-		time.sleep(time.millisecond)
-	}
-	// The socket file outlives the process unless removed; clean it up so the
-	// path is free for the next run (create_unix_server_socket also unlinks a
-	// stale one defensively).
+	// The socket file outlives the process unless removed. Before the listener
+	// closes: from then on another server may own the path
+	// (create_unix_server_socket also unlinks a stale one defensively).
 	if s.unix_socket_path != '' {
 		socket.unlink_socket_path(s.unix_socket_path)
 	}
-	// The drain is over: the workers, and with them run(), may end
-	// (run_iocp_backend).
-	$if windows {
-		stdatomic.store_i64(&s.draining.n, win_drained)
+	// io_uring's other listeners, one per worker.
+	for i in 1 .. s.listener_fds.len {
+		socket.shutdown_socket(s.listener_fds[i])
 	}
+	socket.shut_listener(s.socket_fd, &s.listener_state.n)
 }
 
 // Certificates is unused: nothing reads ServerConfig.certificates (#287).

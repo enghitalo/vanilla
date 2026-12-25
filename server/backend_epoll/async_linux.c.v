@@ -801,8 +801,16 @@ fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev
 //     then closed its half. The park goes on, what it sent is answered in
 //     order, and serve_conn meets the FIN behind it. The request that parks
 //     last then has nothing behind it, and comes back here.
+//
+// A request parked on the client's own socket is not dropped: it waits for
+// room to go on answering, and the client may still be reading. If it is not,
+// the socket fails, and the watch reports it. Without that watch (vanilla#440)
+// nothing else would end the connection: the FIN does.
 @[noinline]
 fn fin_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
+	if cs.awaiting_fd == fd && reactor.watches[fd].active {
+		return
+	}
 	if cs.tls != tls_plain {
 		tls_while_parked(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
 		return
@@ -1341,11 +1349,14 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 					&& !flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) {
 					return false
 				}
-				if cs.fin {
+				if cs.fin && cs.awaiting_fd != fd {
 					// The FIN came on this very event, or on one before: the same
-					// end as one that comes during the park (read_while_parked).
-					client_left(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut
-						cs)
+					// end as one that comes during the park. The frames ahead of
+					// it are read first: closed with bytes unread, the socket
+					// would send a reset, which drops what the client has not
+					// taken yet of the answers.
+					read_while_parked(mut reactor, epoll_fd, fd, limits, active_conns, mut
+						st, mut cs)
 				}
 				return false // parked — not closed; on_watch_ready resumes it
 			}
