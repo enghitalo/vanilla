@@ -1719,7 +1719,7 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 				// one event, level-triggered. Give the connection its registration
 				// back first: with a body yet to come (start_body_drain) the worker
 				// would never read it, and spin on a socket that stays writable.
-				epoll.mod_fd_in_epoll(epoll_fd, client_fd, client_in())
+				restore_client(epoll_fd, client_fd)
 			}
 			if qt.cont != unsafe { nil } && cs.takeover == unsafe { nil } {
 				if !install_takeover(mut cs, qt) {
@@ -1774,7 +1774,7 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 				// file now (detach_watch_fd). The client's own socket keeps its
 				// registration: restore it at once.
 				if ext_fd == client_fd {
-					epoll.mod_fd_in_epoll(epoll_fd, client_fd, client_in())
+					restore_client(epoll_fd, client_fd)
 				} else {
 					reactor.detach_watch_fd(epoll_fd, ext_fd)
 				}
@@ -1811,6 +1811,13 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 			flush_then_close(epoll_fd, client_fd, limits, active_conns, mut st, mut cs)
 		}
 	}
+}
+
+// restore_client gives the client's own socket the registration of a
+// connection back, after a watch on it.
+@[noinline]
+fn restore_client(epoll_fd int, fd int) {
+	epoll.mod_fd_in_epoll(epoll_fd, fd, client_in())
 }
 
 // run_tombstone runs the continuation of the tombstone at the head of
