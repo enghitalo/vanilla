@@ -175,8 +175,9 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	addr := transport.ip_addr('127.0.0.1', h.port()) or { return error('no address') }
 	connected := C.connect(client, voidptr(&addr.data[0]), addr.len) == 0
 	cpu := cpu_us_while_idle(300)
-	// The server ended by itself (#470; on kqueue it ends here), and left alone what took the number:
-	// closing it works, and a connection still carries a byte each way.
+	// The server ended by itself (#470; on kqueue it ends here), and left alone
+	// what took the number: closing it works, and a connection still carries a
+	// byte each way.
 	assert h.server_ref().shutdown(2000), '${backend}, ${lost}: the server did not end'
 	if lost == .socket {
 		for fd in [lfd, int(other[1])] {

@@ -138,10 +138,11 @@ spawns the workers and blocks; `srv.drain(grace_ms int)` shuts the listeners
 and waits for in-flight requests up to the grace period, leaving the workers
 running; `srv.shutdown(grace_ms int) bool` drains, then ends the workers
 (`on_worker_stop` runs last on each) and `run()` returns. It gives `false` when
-something is left a second after the grace: a handler that has not returned. If the listener dies with
-neither call, the server ends too, with a line on stderr (on epoll, io_uring
-and kqueue, not when the program itself closes its number). On
-epoll and io_uring a response still going out to a slow client is in flight too.
+something is left a second after the grace: a handler that has not returned. If
+the listener dies with neither call, the server ends too, with a line on stderr
+(on epoll, io_uring and kqueue, not when the program itself closes its number).
+On epoll and io_uring a response still going out to a slow client is in flight
+too.
 
 On POSIX, if SIGPIPE still has its default action, `new_server` makes the
 whole process ignore it: a write to a peer that has closed or reset the

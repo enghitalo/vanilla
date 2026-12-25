@@ -73,11 +73,10 @@ pub mut:
 	// front in new_server so drain() can stop them ALL (not just worker 0's).
 	listener_fds []int
 	// Shared drain flag: the first drain() sets it, or listener_lost, so an
-	// io_uring worker does not arm its accept again, and a kqueue or IOCP
-	// acceptor stops;
-	// and run() on IOCP does not start after it. The epoll and poll backends
-	// stop accepting once the listener reports the shutdown (EPOLLHUP) or
-	// accept() says that it is gone (socket.listener_gone).
+	// io_uring worker does not arm its accept again, a kqueue or IOCP acceptor
+	// stops, and run() on IOCP does not start after it. The epoll and poll
+	// backends stop accepting once the listener reports the shutdown (EPOLLHUP)
+	// or accept() says that it is gone (socket.listener_gone).
 	draining &core.Counter = &core.Counter{}
 	// listeners are listener_fds, and which thread may close them
 	// (socket.Listeners): on epoll and kqueue the acceptor, and on io_uring and
@@ -255,12 +254,12 @@ fn (s Server) drain_for(grace_ms int, close_wait_ms int) {
 //	srv.run()
 //	close_app(mut once)
 //
-// The `if` is not optional: without it a process with a held worker never exits. And close_app ends the process
-// itself, once: it takes a lock that it never gives back, cleans up, and calls
-// exit(0). A held handler may return at any time, and run() with it, so both
-// threads may get there; two exit() at once can crash a process on a glibc
-// older than 2.41. See "Graceful Shutdown" in the README and
-// examples/graceful_shutdown.
+// The `if` is not optional: without it a process with a held worker never
+// exits. And close_app ends the process itself, once: it takes a lock that it
+// never gives back, cleans up, and calls exit(0). A held handler may return at
+// any time, and run() with it, so both threads may get there; two exit() at once
+// can crash a process on a glibc older than 2.41. See "Graceful Shutdown" in the
+// README and examples/graceful_shutdown.
 pub fn (s Server) shutdown(grace_ms int) bool {
 	sw := time.new_stopwatch()
 	// io_uring's and poll's workers accept themselves: one that a handler holds keeps the

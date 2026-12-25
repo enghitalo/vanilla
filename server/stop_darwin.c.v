@@ -5,8 +5,8 @@ module server
 // Server.life says it (life_ending), and each kqueue has a user event that
 // wakes the thread waiting on it, to look: that of the thread in run(), which
 // accepts, is triggered by drain() and by shutdown() (kq_signal_stop), a
-// worker's by that thread. A worker looks at
-// Server.life between two events, two timers and two posts too.
+// worker's by that thread. A worker looks at Server.life between two events, two
+// timers and two posts too.
 // Every fd is closed by the thread that uses it: a worker closes its
 // connections and its request-owned watches (KqWorker.stop); the acceptor, the
 // listener and, once it has joined the workers, the kqueues. A worker held by a
@@ -46,8 +46,8 @@ fn new_stoppable_kqueue() int {
 // kq_signal_stop wakes the thread in run() for its part of drain() (shutdown(2)
 // does nothing to a listener on macOS) and of shutdown(). If run() was not
 // called yet there is none to wake, and it will look at `draining`. After the
-// end of run() the number is closed, or another file's, which kevent(2) refuses, or
-// another server's kqueue, whose thread looks and goes on.
+// end of run() the number is closed, or another file's, which kevent(2) refuses,
+// or another server's kqueue, whose thread looks and goes on.
 fn kq_signal_stop(drain_fd &core.Counter) {
 	kq := int(stdatomic.load_i64(&drain_fd.n)) - 1
 	if kq >= 0 {

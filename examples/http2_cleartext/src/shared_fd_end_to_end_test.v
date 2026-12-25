@@ -1053,11 +1053,8 @@ fn test_open_and_reset_is_bounded() ! {
 }
 
 fn test_shutdown_leaves_the_application_alone() ! {
-	// A kqueue worker does not end at shutdown() yet: its waits stay.
-	$if linux {
-		if sf_runs() {
-			check_shutdown()!
-		}
+	if sf_runs() {
+		check_shutdown()!
 	}
 }
 

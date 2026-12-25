@@ -14,8 +14,9 @@ module main
 //
 // The end of the process is close_app(), after srv.run(). shutdown() gives false
 // when run() may never return: a handler that is stuck. Only then does the
-// thread call close_app() itself. The stuck handler may still return, and run() with it, so
-// close_app() is made for two callers: the first one ends the process.
+// thread call close_app() itself. The stuck handler may still return, and run()
+// with it, so close_app() is made for two callers: the first one ends the
+// process.
 //
 // The signal handler itself does NOT call shutdown() or exit(). It runs in
 // async-signal context, on whichever thread the kernel interrupts (possibly a

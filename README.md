@@ -139,15 +139,15 @@ is `main`'s; and keep the lock, because a slow handler may return just then, and
 two `exit()` at once can crash a process on a glibc older than 2.41.
 
 What each worker made in `make_state` is released in
-`ServerConfig.on_worker_stop`, the last thing a
-worker runs. If your workers have something left to do once the server has
-stopped accepting, call `srv.drain(grace_ms)` first: it stops accepting and waits
-for the requests in flight, and leaves the workers running until `shutdown()`.
+`ServerConfig.on_worker_stop`, the last thing a worker runs. If your workers have
+something left to do once the server has stopped accepting, call
+`srv.drain(grace_ms)` first: it stops accepting and waits for the requests in
+flight, and leaves the workers running until `shutdown()`.
 
-`run()` also returns when the listener dies and nobody called either:
-the server ends, with a line on stderr, instead of going on with its port
-closed. A program that a supervisor restarts should then exit, with a status that
-is not 0. (Not noticed on epoll, io_uring and kqueue: the program's own code closing the
+`run()` also returns when the listener dies and nobody called either: the server
+ends, with a line on stderr, instead of going on with its port closed. A program
+that a supervisor restarts should then exit, with a status that is not 0. (Not
+noticed on epoll, io_uring and kqueue: the program's own code closing the
 listener's number. The kernel says nothing of that.)
 
 Don't call `srv.shutdown()` or `exit()` inside the signal handler itself.
