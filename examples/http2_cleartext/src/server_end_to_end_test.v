@@ -9,6 +9,7 @@ module main
 // async route needs a timer fd, which Windows does not have.
 import http2
 import server
+import time
 import vtest
 
 const e2e_home_body = 'hello over one handler\n'.bytes()
@@ -249,5 +250,142 @@ fn test_http2_graceful_shutdown_end_to_end() ! {
 		mut goaway := []u8{}
 		http2.write_goaway(mut goaway, 3, .no_error)
 		assert e2e_index_bytes(c.raw, goaway) >= 0, 'no GOAWAY: ${c.raw.hex()}'
+	}
+}
+
+// e2e_slow_streams: preface + SETTINGS + GET /slow on each of `streams`, in
+// one write.
+fn e2e_slow_streams(streams []u32) []u8 {
+	mut b := []u8{}
+	b << http2.preface
+	http2.write_settings(mut b, [])
+	mut block := []u8{}
+	http2.encode_indexed(mut block, 2)
+	http2.encode_indexed(mut block, 6)
+	http2.encode_literal_name_idx(mut block, 4, '/slow')
+	http2.encode_literal_name_idx(mut block, 1, 'x.test')
+	for id in streams {
+		http2.write_frame_header(mut b, .headers, http2.flag_end_headers | http2.flag_end_stream,
+			id, block.len)
+		b << block
+	}
+	return b
+}
+
+// e2e_rst_streams lists the streams of the RST_STREAM frames in acc.
+fn e2e_rst_streams(acc []u8) []u32 {
+	mut out := []u32{}
+	mut pos := 0
+	for pos + 9 <= acc.len {
+		fh := http2.parse_frame_header(acc[pos..]) or { break }
+		if pos + 9 + int(fh.length) > acc.len {
+			break
+		}
+		if fh.type_ == .rst_stream {
+			out << fh.stream_id
+		}
+		pos += 9 + int(fh.length)
+	}
+	return out
+}
+
+// e2e_answered_or_refused: `n` answers of /slow, or a refusal, which the check
+// then fails on instead of waiting for an answer that never comes.
+fn e2e_answered_or_refused(n int) fn (acc []u8) bool {
+	return fn [n] (acc []u8) bool {
+		return vtest.count('slow done\n', n)(acc) || e2e_rst_streams(acc).len > 0
+	}
+}
+
+// Streams of one connection wait at once (#141, #143): 3, then as many as it
+// may open, park on a timer each, and none is refused.
+fn test_http2_streams_wait_in_parallel() ! {
+	$if tinyc {
+		eprintln('[test] takeover is inert under tcc; skipping')
+		return
+	}
+	$if linux || macos {
+		for n in [3, http2.max_concurrent_streams] {
+			out := vtest.drive(server.ServerConfig{
+				handler:    handle
+				make_state: make_worker
+			}, [
+				vtest.Script{
+					rounds: [
+						vtest.Round{
+							send:  e2e_slow_streams([]u32{len: n, init: u32(2 * index + 1)})
+							until: e2e_answered_or_refused(n)
+						},
+						vtest.Round{
+							send:  e2e_ping()
+							until: e2e_until_bytes(e2e_ping_ack())
+						},
+					]
+				},
+			])!
+			c := out.conns[0]
+			assert c.connect_err == '', c.connect_err
+			refused := e2e_rst_streams(c.raw).len
+			assert refused == 0, '${refused} of ${n} waiting streams were refused'
+			assert !c.unmet, 'the streams did not all complete: ${c.raw.bytestr()}'
+			assert out.inflight_after == 0 && out.active_after == 0
+		}
+	}
+}
+
+// A graceful shutdown while three streams wait, and a fourth's answer waits
+// for the client's window: shutdown() returns once all four are answered.
+fn test_http2_shutdown_waits_for_every_stream() ! {
+	$if tinyc {
+		eprintln('[test] takeover is inert under tcc; skipping')
+		return
+	}
+	$if linux || macos {
+		mut h := vtest.start(server.ServerConfig{
+			handler:    handle
+			make_state: make_worker
+		})!
+		defer {
+			h.stop()
+		}
+		mut opening := []u8{}
+		opening << http2.preface
+		http2.write_settings(mut opening, [http2.Setting{
+			id:  4 // INITIAL_WINDOW_SIZE: a /slow answer fits, the echo does not
+			val: 10
+		}])
+		opening << e2e_slow_streams([u32(1), 3, 5])[http2.preface.len..]
+		opening << e2e_post_echo(7, 'x'.repeat(99) + '!')
+		sent := h.fire([
+			vtest.Script{
+				rounds: [
+					vtest.Round{
+						send:  opening
+						until: e2e_answered_or_refused(3)
+					},
+				]
+			},
+		])!
+		assert e2e_rst_streams(sent.conns[0].raw).len == 0, 'a waiting stream was refused'
+		mut srv := h.server_ref()
+		stopped := chan bool{cap: 1}
+		spawn fn [mut srv, stopped] () {
+			srv.shutdown(10_000)
+			stopped <- true
+		}()
+		mut goaway := []u8{}
+		http2.write_goaway(mut goaway, 7, .no_error)
+		h.wait(sent.group, e2e_until_bytes(goaway))!
+		time.sleep(100 * time.millisecond)
+		assert stopped.len == 0, 'shutdown() did not wait for the answer the window holds back'
+		mut wu := []u8{}
+		http2.write_window_update(mut wu, 7, 1000)
+		out := h.send(sent.group, wu, fn (acc []u8) bool {
+			return false // until the server closes
+		})!
+		c := out.conns[0]
+		assert c.eof && !c.reset
+		assert e2e_index_bytes(c.raw, 'xxx!'.bytes()) >= 0, 'the held answer was cut'
+		_ := <-stopped
 	}
 }
