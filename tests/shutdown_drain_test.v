@@ -25,7 +25,7 @@
 //     the grace and no longer; the connection does not count once it is idle
 //     (epoll and io_uring; kqueue, IOCP and poll do not wait for it yet, #422);
 //   * so is the reply to a streamed upload, held until the whole body came
-//     (epoll);
+//     (epoll and io_uring);
 //   * clients queued on one shared persistent fd (pg_async pipelining), one of
 //     them gone (a tombstone), are all waited for and leave nothing counted.
 //
