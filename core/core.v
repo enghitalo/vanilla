@@ -241,15 +241,17 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // calling watch_fd, return .suspend. The park is bounded by
 // Limits.park_timeout_ms when that is set (see watch_fd_deadline).
 // Watch one fd per call of the handler or continuation: the request parks on
-// one. On the epoll, kqueue and IOCP workers a second watch, on another fd,
-// ends the first, as if the request had left it: a request-owned fd is closed,
-// a caller-owned one is drained by an orphaned run. So does one the kernel
-// refuses (a fd that is not open, or of a kind it does not watch): the request
-// then has no watch, and suspending closes its connection.
+// one. A second watch, on another fd, ends the first, as if the request had
+// left it: a request-owned fd is closed, a caller-owned one is drained by an
+// orphaned run. So does one the kernel refuses (a fd that is not open, or of a
+// kind it does not watch): the request then has no watch, and suspending closes
+// its connection. The io_uring worker hears of a fd that is not open only
+// after the call, so there the continuation runs once, with ready_fd_error,
+// and a watch it makes on that fd is the one refused.
 // A fd below 0 (a timer or a pipe that failed to open) is no watch: nothing is
-// armed, and on those three workers nothing ends (the call keeps the watch it
-// made before, if any). Check the fd before the call and answer without
-// suspending when there is none.
+// armed and nothing ends (the call keeps the watch it made before, if any).
+// Check the fd before the call and answer without suspending when there is
+// none.
 // On Windows only a socket can be watched: anything else (a pipe, a file, a C
 // runtime descriptor) arms nothing. A thread or a process is waited for
 // through a connected pair of sockets (examples/auth).
