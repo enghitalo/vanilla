@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // Connection-reaping edge cases on the plain epoll worker that
 // backend_behaviors_test.v does not cover: what the read/idle deadlines must
 // NOT reap (a taken-over connection, also once a frame split across bursts

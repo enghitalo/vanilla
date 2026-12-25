@@ -731,54 +731,16 @@ fn check_step_away_from_an_app_socket_on_the_listener_port(backend server.IOBack
 $if !windows {
 	const redialed_resp = 'HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: keep-alive\r\n\r\nredialed'
 
-	struct FakePg {
-	mut:
-		proc &os.Process = unsafe { nil }
-		port int
-	}
-
-	// start_fake_pg launches tests/testdata/fake_pg.py on an ephemeral port, or
-	// returns none (the test then skips) when python3 is not installed. With
-	// VANILLA_REQUIRE_FAKE_PG set (CI) a missing python3 is a failure instead.
-	fn start_fake_pg() ?FakePg {
-		python := os.find_abs_path_of_executable('python3') or {
-			if os.getenv('VANILLA_REQUIRE_FAKE_PG') != '' {
-				// CI: the case must run (as testkit.fake_pg_available has it).
-				panic('VANILLA_REQUIRE_FAKE_PG is set but python3 is not on PATH')
-			}
+	// start_fake_pg starts tests/testdata/fake_pg.py, or returns none (the
+	// test then skips) when python3 is not installed.
+	fn start_fake_pg() ?testkit.Fake {
+		if !testkit.fake_pg_available() {
 			eprintln('late_detach pg case: python3 not found, skipping')
 			return none
 		}
-		script := os.join_path(os.dir(@FILE), 'testdata', 'fake_pg.py')
-		port_file := os.join_path(os.vtmp_dir(), 'vanilla_fake_pg_${os.getpid()}_${time.sys_mono_now()}.port')
-		mut p := os.new_process(python)
-		p.set_args([script, port_file, '120'])
-		p.run()
-		for _ in 0 .. 1000 {
-			if os.exists(port_file) {
-				port := (os.read_file(port_file) or { '' }).trim_space().int()
-				os.rm(port_file) or {}
-				if port > 0 {
-					return FakePg{
-						proc: p
-						port: port
-					}
-				}
-			}
-			if !p.is_alive() {
-				break
-			}
-			time.sleep(10 * time.millisecond)
+		return testkit.start_fake_py(os.join_path(os.dir(@FILE), 'testdata', 'fake_pg.py'), []) or {
+			panic(err)
 		}
-		p.signal_kill()
-		p.wait()
-		panic('fake_pg.py did not start')
-	}
-
-	fn (mut f FakePg) stop() {
-		f.proc.signal_kill()
-		f.proc.wait()
-		f.proc.close()
 	}
 
 	// redial_password is the pool's password_fn. During the re-dial of the lost

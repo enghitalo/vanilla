@@ -1,4 +1,5 @@
 // vtest build: linux
+// suite: one-at-a-time io_uring
 // A listener is closed by the thread that uses it last (#163, #433): on epoll
 // the server's acceptor, on io_uring the last worker to end its accept.
 // Server.shutdown() used to shut the listener down and close it from the

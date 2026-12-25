@@ -1,4 +1,5 @@
 // vtest build: linux || windows
+// suite: one-at-a-time io_uring
 // Server.shutdown() ends the server: when it gives true nothing of it is left,
 // so a process can run one server after another, and a program can clean up
 // after run(). Server.drain() only stops serving.

@@ -55,7 +55,7 @@ fn lt_int(res Result) int {
 
 // await_stat waits for a fake-server counter: the fake counts on its own
 // threads, a moment after the client moved on.
-fn await_stat(fake &testkit.FakePg, key string, want int) int {
+fn await_stat(fake &testkit.Fake, key string, want int) int {
 	sw := time.new_stopwatch()
 	for sw.elapsed().milliseconds() < 2000 && fake.stat(key) < want {
 		time.sleep(5 * time.millisecond)

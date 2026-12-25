@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // How a watch holds its fd and is told of it, where one watch follows another
 // on the same number (vanilla#153): on io_uring every watch is a poll request
 // of its own, which holds the file until it completes, so one that is replaced

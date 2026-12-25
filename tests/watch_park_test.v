@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // A request parked on a watched fd (event_loop.watch_fd + .suspend), end to
 // end, on the backends that resume a client's request from a watch whatever
 // the platform offers: epoll on Linux, kqueue on macOS, IOCP on Windows. Only
@@ -572,12 +573,16 @@ fn wp_send(backend server.IOBackend, fd int, bytes []u8) ! {
 	}
 }
 
-// wp_read_to_eof reads until the server closes the connection.
+// wp_read_to_eof reads until the server closes the connection. A read with a
+// timeout is not restarted after a signal, and the collector sends signals.
 fn wp_read_to_eof(fd int) []u8 {
 	mut got := []u8{cap: 1024}
 	mut buf := []u8{len: 4096}
 	for {
 		n := C.vanilla_recv(fd, buf.data, u64(buf.len), 0)
+		if n < 0 && C.errno == C.EINTR {
+			continue
+		}
 		if n <= 0 {
 			break
 		}

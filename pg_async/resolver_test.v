@@ -110,7 +110,7 @@ fn rt_query(mut pool PgPool, i int, query string) !int {
 
 // rt_stat waits for a fake-server counter: the fake counts on its own
 // threads, a moment after the client moved on.
-fn rt_stat(fake &testkit.FakePg, key string, want int) int {
+fn rt_stat(fake &testkit.Fake, key string, want int) int {
 	sw := time.new_stopwatch()
 	for sw.elapsed().milliseconds() < 2000 && fake.stat(key) < want {
 		time.sleep(5 * time.millisecond)

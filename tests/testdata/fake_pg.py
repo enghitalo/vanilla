@@ -1,9 +1,9 @@
 """Minimal fake PostgreSQL server for pg_async's connection-loss tests
 (tests/pg_async_conn_loss_test.v, vanilla#191). Python 3, stdlib only.
 
-    python3 fake_pg.py <port-file> [lifetime_s]
+    python3 fake_pg.py --port-file PATH [--lifetime S]
 
-Listens on 127.0.0.1:<ephemeral>, writes the port to <port-file>, and serves
+Listens on 127.0.0.1:<ephemeral>, writes the port to PATH, and serves
 each connection on a thread: StartupMessage, real SCRAM-SHA-256 (RFC 5802 /
 7677 — the server signature is computed for real, so pg_async's check passes),
 AuthenticationOk, ReadyForQuery. Then it answers extended-protocol queries
@@ -28,11 +28,12 @@ A close is a half-close (SHUT_WR) followed by draining whatever the client
 still sends until it hangs up, so the client always sees a clean EOF rather
 than a reset racing the bytes already sent to it.
 
-It exits after lifetime_s, or within 0.5 s of its parent process exiting: a
+It exits after S seconds (120), or within 0.5 s of its parent process exiting: a
 test that panics never stops it, and a fake left behind would keep the test
 binary's stdout/stderr open, so `v test` would wait for their EOF instead of
 reporting the failure.
 """
+import argparse
 import base64
 import hashlib
 import hmac
@@ -159,17 +160,20 @@ def handle(conn, cid):
 
 def main():
     parent = os.getppid()
-    port_file = sys.argv[1]
-    lifetime = float(sys.argv[2]) if len(sys.argv) > 2 else 120
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--port-file', required=True)
+    ap.add_argument('--stats-file', help='ignored: testkit.start_fake gives it to every fake')
+    ap.add_argument('--lifetime', type=float, default=120)
+    args = ap.parse_args()
     srv = socket.socket()
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(('127.0.0.1', 0))
     srv.listen(64)
-    tmp = port_file + '.tmp'
+    tmp = args.port_file + '.tmp'
     with open(tmp, 'w') as f:
         f.write(str(srv.getsockname()[1]))
-    os.replace(tmp, port_file)  # the reader never sees a half-written port
-    deadline = time.time() + lifetime
+    os.replace(tmp, args.port_file)  # the reader never sees a half-written port
+    deadline = time.time() + args.lifetime
     srv.settimeout(0.5)
     cid = 0
     # getppid() changes once the parent is gone: this process is re-parented.
