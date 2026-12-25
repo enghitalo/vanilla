@@ -15,7 +15,7 @@ A minimalist, high-performance HTTP server written in [V](https://vlang.io).
 - **SSE Friendly**: Built-in Server-Sent Events support (sync and async).
 - **ETag Friendly**: Conditional GETs with `ETag` and `If-None-Match` headers.
 - **Database Friendly**: Example with PostgreSQL connection pool.
-- **Graceful Shutdown**: Drain in-flight requests on `SIGTERM`/`SIGINT` via `srv.shutdown(grace_ms)`.
+- **Graceful Shutdown**: Drain in-flight requests on `SIGTERM`/`SIGINT` and end the workers via `srv.shutdown(grace_ms)`; `srv.run()` returns.
 - **Multiple Backends**: epoll, io_uring (Linux), kqueue (macOS), IOCP (Windows).
 - **Local IPC**: listen on a unix domain socket (`ServerConfig.unix_socket_path`) instead of TCP — ≈2.5–3× lower RTT than TCP loopback ([docs/LOCAL_IPC.md](docs/LOCAL_IPC.md)), filesystem permissions as access control, kernel-verified peer identity (`socket.peer_cred`: pid/uid/gid via `SO_PEERCRED`/`getpeereid`); dial other local services with `transport.dial_unix`/`dial_tcp`.
 - **One Handler Contract**: a single `handler` signature covers every use case, with every input as an explicit, self-describing parameter — append the response and return `.done`, suspend/resume on any fd (DB sockets, timers, upstream proxies) with `event_loop.watch_fd(...)` + `.suspend`, and reach lock-free per-worker state (e.g. a per-thread DB connection — no shared pool, no mutex) via the `worker_state` parameter.
@@ -90,9 +90,21 @@ per-app end-to-end tests.
 ```v
 import server
 import os
+import sync
+
+// close_app ends the process: flush a log, close a pool, exit. Two threads may
+// get here, so the lock is never given back: the second waits while the first
+// exits.
+@[noreturn]
+fn close_app(mut once sync.Mutex) {
+	once.lock()
+	// ... yours
+	exit(0)
+}
 
 fn main() {
 	mut srv := server.new_server(server.ServerConfig{ ... })!
+	mut once := sync.new_mutex()
 
 	// A signal handler runs in async-signal context, on whichever thread the
 	// kernel interrupts (possibly a worker), so it only writes one byte to a
@@ -106,16 +118,33 @@ fn main() {
 	os.signal_opt(.term, on_signal)!
 	os.signal_opt(.int, on_signal)!
 
-	// An ordinary thread waits for that byte, then drains and exits.
-	spawn fn [srv, wake] () {
+	// An ordinary thread waits for that byte, then ends the server.
+	spawn fn [srv, wake, mut once] () {
 		os.fd_read(wake.read_fd, 1) // blocks until SIGTERM / SIGINT
-		srv.shutdown(2000) // stop accepting, drain up to 2 s
-		exit(0)
+		if !srv.shutdown(2000) { // stop accepting, drain up to 2 s, end the workers
+			close_app(mut once) // run() may never return
+		}
 	}()
 
-	srv.run()
+	srv.run() // returns once shutdown() has ended the workers
+	close_app(mut once)
 }
 ```
+
+`shutdown()` gives `true` when nothing of the server is left: its threads and
+connections are gone, and `run()` returns. It gives `false`, at most a second
+after the grace, when a handler is still running (`run()` returns once it has) or
+the backend cannot end its workers yet (io_uring, kqueue and poll, where `run()`
+never returns). Then the thread ends the process itself. Keep the `if`, so that
+otherwise the end is `main`'s; and keep the lock, because a slow handler may
+return just then, and two `exit()` at once can crash a process on a glibc older
+than 2.41.
+
+What each worker made in `make_state` is released in
+`ServerConfig.on_worker_stop` (epoll and IOCP), the last thing a worker runs. If
+your workers have something left to do once the server has stopped accepting,
+call `srv.drain(grace_ms)` first: it stops accepting and waits for the requests
+in flight, and leaves the workers running until `shutdown()`.
 
 Don't call `srv.shutdown()` or `exit()` inside the signal handler itself.
 Neither one is async-signal-safe. `exit()` runs `atexit` handlers and flushes

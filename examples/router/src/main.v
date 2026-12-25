@@ -45,8 +45,9 @@ fn main() {
 	})!
 
 	// Graceful shutdown: SIGTERM/SIGINT stop new accepts and drain in-flight
-	// requests. The signal handler only write(2)s a byte to a pipe (it runs in
-	// async-signal context); the spawned thread shuts down in normal context.
+	// requests; run() then returns, and main with it. The signal handler only
+	// write(2)s a byte to a pipe (it runs in async-signal context); the spawned
+	// thread shuts down in normal context.
 	wake := os.pipe()!
 	on_signal := fn [wake] (_ os.Signal) {
 		saved := C.errno
@@ -57,8 +58,9 @@ fn main() {
 	os.signal_opt(.int, on_signal)!
 	spawn fn [srv, wake] () {
 		os.fd_read(wake.read_fd, 1) // blocks until SIGTERM / SIGINT
-		srv.shutdown(2000)
-		exit(0)
+		if !srv.shutdown(2000) {
+			exit(0) // a held worker, or a backend that cannot end its own
+		}
 	}()
 
 	println('router example on http://localhost:3000/')

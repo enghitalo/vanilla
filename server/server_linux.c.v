@@ -2,6 +2,8 @@ module server
 
 import core
 import server.backend_epoll
+import socket
+import sync.stdatomic
 
 // IOBackend selects the event loop a Server runs on Linux
 // (ServerConfig.io_multiplexing).
@@ -20,10 +22,7 @@ pub enum IOBackend {
 fn run_selected_backend(srv Server, mut threads []thread) {
 	match srv.io_multiplexing {
 		.epoll {
-			backend_epoll.run_epoll_backend(srv.socket_fd, srv.handler, srv.make_state,
-				srv.on_worker_start, srv.after_server_start, srv.port, srv.limits, srv.inflight,
-				srv.active_conns, srv.listener_state, srv.tls_config, srv.mailboxes, srv.push_watermark, mut
-				threads)
+			run_epoll(srv, mut threads)
 		}
 		.io_uring {
 			run_io_uring_backend(srv, mut threads)
@@ -39,13 +38,47 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 
 // run starts the workers and serves on the calling thread, which it keeps:
 // it prints the listening line, calls after_server_start, then accepts
-// (epoll) or sleeps (io_uring, poll). It does not return after shutdown():
-// once shutdown() has drained, end the process with exit() (see
-// examples/graceful_shutdown). A failed epoll/eventfd setup or io_uring ring
-// ends the process with exit(1); epoll returns only if epoll_wait fails, or
-// at once when shutdown() came first.
+// (epoll) or sleeps (io_uring, poll). On epoll it returns once shutdown() has
+// ended the workers, or at once when drain() or shutdown() came first; on the
+// other two it never returns, and shutdown() gives false: end the process with
+// exit() then (see Server.shutdown). A failed epoll/eventfd setup or io_uring
+// ring ends the process with exit(1).
 pub fn (mut srv Server) run() {
 	run_selected_backend(srv, mut srv.threads)
+}
+
+// run_epoll runs the epoll backend, and keeps for shutdown() what ends it.
+fn run_epoll(srv Server, mut threads []thread) {
+	// From here on only this thread closes the listener. A drain() that came
+	// first closed it already: there is nothing to serve.
+	if !socket.hold_listener(&srv.listener_state.n) {
+		return
+	}
+	stop_fd := backend_epoll.new_stop_fd()
+	stdatomic.store_i64(&srv.stop_fd.n, stop_fd)
+	stdatomic.store_i64(&srv.life.n, life_serving)
+	backend_epoll.run_epoll_backend(srv.socket_fd, srv.handler, srv.make_state, srv.on_worker_start,
+		srv.after_server_start, srv.port, srv.limits, srv.inflight, srv.active_conns, srv.listener_state,
+		srv.tls_config, srv.mailboxes, srv.push_watermark, srv.stop_fd, srv.on_worker_stop, mut threads)
+	// signal_stop was called, once, and every worker saw it.
+	socket.close_socket(stop_fd)
+	stdatomic.store_i64(&srv.life.n, life_ended)
+}
+
+// ends_workers reports whether shutdown() can end the workers of `backend`.
+fn ends_workers(backend IOBackend) bool {
+	return backend == .epoll
+}
+
+// end_workers tells the workers to end (life has just left life_serving).
+fn (s Server) end_workers() {
+	backend_epoll.signal_stop(s.stop_fd)
+}
+
+// never_ran closes what new_server opened for the workers of a server that
+// will have none.
+fn (s Server) never_ran() {
+	backend_epoll.discard_mailboxes(s.mailboxes)
 }
 
 // new_push_mailboxes builds one push mailbox per epoll worker, with a ring of

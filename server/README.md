@@ -23,10 +23,10 @@ per-request allocation.
 
 | Platform | Backend | Accept model | Notes |
 |---|---|---|---|
-| Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, TLS |
-| Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state`, `on_worker_start` |
+| Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, `on_worker_stop`, TLS |
+| Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state`, `on_worker_start`, `on_worker_stop` |
 | macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, limits + timeouts, TLS, `core.queue_file` (`sendfile(2)`, plain HTTP) |
-| Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.suspend` watches (sockets only), park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, limits + timeouts, TLS, `core.queue_file` (read a piece at a time) |
+| Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.suspend` watches (sockets only), park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, `on_worker_stop`, limits + timeouts, TLS, `core.queue_file` (read a piece at a time) |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, never a default |
 
 ## The handler contract
@@ -134,8 +134,12 @@ fn main() {
 ```
 
 `new_server(ServerConfig) !Server` validates the config; `srv.run()`
-spawns the workers and blocks; `srv.shutdown(grace_ms int)` shuts the listeners
-and drains in-flight requests up to the grace period. On epoll and io_uring a
+spawns the workers and blocks; `srv.drain(grace_ms int)` shuts the listeners
+and waits for in-flight requests up to the grace period, leaving the workers
+running; `srv.shutdown(grace_ms int) bool` drains, then ends the workers
+(`on_worker_stop` runs last on each) and `run()` returns. It gives `false` when
+something is left a second after the grace: a handler that has not returned, or
+a backend whose workers cannot be ended yet (io_uring, kqueue, poll). On epoll and io_uring a
 response still going out to a slow client is in flight too.
 
 On POSIX, if SIGPIPE still has its default action, `new_server` makes the
