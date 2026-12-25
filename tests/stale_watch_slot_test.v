@@ -49,6 +49,7 @@
 module main
 
 import core
+import os
 import server
 import sync.stdatomic
 import testkit
@@ -104,6 +105,15 @@ mut:
 
 const ss = &Ss{}
 
+// holds reports whether a client can be given a number while the code that
+// closed it runs: not where the worker itself accepts.
+fn holds(backend server.IOBackend) bool {
+	$if linux {
+		return backend != .io_uring
+	}
+	return true
+}
+
 fn ss_reset(hold bool) {
 	mut p := unsafe { ss }
 	stdatomic.store_i64(&p.hold, if hold { 1 } else { 0 })
@@ -134,9 +144,17 @@ fn old_runs() int {
 
 // taken reports whether the accept thread gave number n to a client and
 // registered it in the worker's event loop ep. The fcntl comes first: reading
-// /proc opens a file, which would take n while it is free.
+// /proc opens a file, which would take n while it is free. An io_uring worker
+// has no such loop (ep is -1), and accepts itself: there n is a client's once it
+// is a socket.
 fn taken(n int, ep int) bool {
-	return C.fcntl(n, C.F_GETFD, 0) >= 0 && testkit.loop_has_fd(ep, n)
+	if C.fcntl(n, C.F_GETFD, 0) < 0 {
+		return false
+	}
+	if ep < 0 {
+		return (os.readlink('/proc/self/fd/${n}') or { '' }).starts_with('socket:')
+	}
+	return testkit.loop_has_fd(ep, n)
 }
 
 // closed_fd runs where the app closes fd n: it lets the test connect clients
@@ -599,7 +617,7 @@ fn start(backend server.IOBackend, cfg server.ServerConfig) &vtest.Harness {
 // and, before it returns, the accept thread registers a client under the
 // number. The tombstone then stays on the client's number.
 fn timed_out_close_case(backend server.IOBackend, name string, limits server.Limits) {
-	ss_reset(true)
+	ss_reset(holds(backend))
 	mut h := start(backend, server.ServerConfig{
 		limits: limits
 	})
@@ -677,10 +695,11 @@ fn check_queue_whose_head_closes_the_fd(backend server.IOBackend) {
 }
 
 // A request parked on a pooled fd that another request's handler closes
-// (and holds until a client gets the number): nothing can resume the parked
-// request any more, so its connection is closed, and the client is served.
+// (and, where another thread accepts, holds until a client gets the number):
+// nothing can resume the parked request any more, so its connection is closed,
+// and the client is served.
 fn check_request_parked_on_an_fd_closed_under_it(backend server.IOBackend) {
-	ss_reset(true)
+	ss_reset(holds(backend))
 	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
@@ -1236,10 +1255,40 @@ fn test_iocp_two_watches_the_second_refused() {
 }
 
 // --- io_uring (Linux) --------------------------------------------------------
-// Not the cases where an accept takes the number while a continuation runs:
-// this worker accepts on its own thread. And it is not told that a number names
-// a new file, so only a watch that cannot share the slot (a request-owned or a
-// clientless one) retires what waits there.
+// This worker accepts on its own thread, so no client gets a number while a
+// continuation runs (holds). And it is not told that a number names a new file:
+// it finds out when it accepts a client under it, or from a watch that cannot
+// share the slot (a request-owned or a clientless one), and retires what waits
+// there. Nor does a watch on a number that is closed fail at once: a queue
+// whose head closes the fd is left out, as the tombstone behind it, which
+// watches it again, is told of the error by one more run.
+
+fn test_iouring_timed_out_continuation_closing_its_persistent_fd() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_timed_out_continuation_closing_its_persistent_fd(.io_uring)
+	}
+}
+
+fn test_iouring_timed_out_continuation_closing_its_persistent_fd_births_on() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_timed_out_continuation_closing_its_persistent_fd_births_on(.io_uring)
+	}
+}
+
+fn test_iouring_request_parked_on_an_fd_closed_under_it() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_request_parked_on_an_fd_closed_under_it(.io_uring)
+	}
+}
 
 fn test_iouring_head_reopening_its_fd_under_the_same_number() ! {
 	$if linux {

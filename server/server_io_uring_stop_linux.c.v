@@ -184,6 +184,7 @@ fn iou_end_worker(mut env IouEnv, limits Limits, active_conns &core.Counter, on_
 	stdatomic.store_i64(&w.inflight.n, 0)
 
 	io_uring.queue_exit(&w.ring)
+	iou_note_ring_closed()
 	unsafe {
 		is_conn.free()
 		for i in 0 .. env.watches.len {

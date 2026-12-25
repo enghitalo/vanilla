@@ -51,7 +51,11 @@ fn iou_probe_linux() IouProbe {
 	// concurrently: hosts that allow io_uring but cap it pass a single-ring
 	// probe and then kill worker N mid-startup — probing the real fan-out
 	// skips instead of aborting.
-	rings, errno := io_uring.probe_rings(max_thread_pool_size)
+	mut rings, mut errno := io_uring.probe_rings(max_thread_pool_size)
+	for errno == C.ENOMEM && iou_ring_memory_due() {
+		rings, errno = io_uring.probe_rings(max_thread_pool_size)
+	}
+	iou_note_ring_closed()
 	status := iou_status_of(errno)
 	return IouProbe{
 		status: status
@@ -292,6 +296,12 @@ fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Io
 	}
 	if res >= 0 {
 		fd := res
+		if fd < env.watches.len && env.watches[fd].active {
+			// The number was free, so the app closed the file it is watched for:
+			// nothing would tell the watch, and it would run on this client's
+			// socket (#342).
+			env.iou_retire(fd)
+		}
 		track := limits.max_connections > 0
 		// Enforce max_connections at accept (mirrors the epoll backend): refuse
 		// once the global count is at the cap. The counter is touched only when a
@@ -790,6 +800,9 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 	// on_worker_start may have filled the SQ: both flush it then.
 	env.iou_arm_wakes()
 	iou_resume_accept(mut env)
+	if env.deferred {
+		iou_run_deferred(mut env, limits, active_conns) // it may have left watches for later too
+	}
 
 	// The deadline sweep runs only when a timeout (read, write or idle) is
 	// configured; otherwise the loop blocks indefinitely — no clock read, no wake
@@ -1013,43 +1026,60 @@ fn iou_rings_charged() bool {
 // a ring still comes up when the user's other rings hold part of
 // RLIMIT_MEMLOCK. At each size it tries SINGLE_ISSUER|DEFER_TASKRUN (kernel
 // 6.0+, the recommended setup), then SINGLE_ISSUER|COOP_TASKRUN (5.19+), then
-// plain flags. SQPOLL is intentionally never used. Where rings are `charged`
-// to RLIMIT_MEMLOCK and even the smallest size fails with ENOMEM, the whole
-// walk is retried a few times, 20 ms apart: the kernel returns a closed ring's
-// charge some milliseconds after the close, so iou_backend_available's probe
-// rings, or a previous instance's, may still be counted. Returns the
-// negotiated SQ entry count; errors only if every entry/flag combination fails.
+// plain flags. SQPOLL is intentionally never used. A size that fails with
+// ENOMEM shortly after this process closed a ring is tried again
+// (iou_ring_memory_due). Returns the negotiated SQ entry count; errors only if
+// every entry/flag combination fails.
 fn iou_init_ring(ring &io_uring.Ring, cap u32, charged bool) !u32 {
 	mut last := 0
-	for attempt in 0 .. (if charged { 5 } else { 1 }) {
-		if attempt > 0 {
-			time.sleep(20 * time.millisecond)
+	for entries in iou_ring_ladder {
+		if entries > cap && entries != iou_ring_ladder.last() {
+			continue
 		}
-		for entries in iou_ring_ladder {
-			if entries > cap && entries != iou_ring_ladder.last() {
-				continue
+		for {
+			for flags in [
+				io_uring.setup_single_issuer | io_uring.setup_defer_taskrun,
+				io_uring.setup_single_issuer | io_uring.setup_coop_taskrun,
+				0,
+			]! {
+				last = io_uring.queue_init(entries, ring, u32(flags))
+				if last == 0 {
+					return entries
+				}
 			}
-			last = io_uring.queue_init(entries, ring, io_uring.setup_single_issuer | io_uring.setup_defer_taskrun)
-			if last == 0 {
-				return entries
+			if last != -C.ENOMEM || !iou_ring_memory_due() {
+				break
 			}
-			last = io_uring.queue_init(entries, ring, io_uring.setup_single_issuer | io_uring.setup_coop_taskrun)
-			if last == 0 {
-				return entries
-			}
-			last = io_uring.queue_init(entries, ring, 0)
-			if last == 0 {
-				return entries
-			}
-		}
-		if last != -C.ENOMEM {
-			break
 		}
 	}
 	if last == -C.ENOMEM && charged {
 		return error('io_uring_setup failed for all ring entry/flag combinations (ENOMEM: ring memory counts against RLIMIT_MEMLOCK, raise `ulimit -l`)')
 	}
 	return error('io_uring_setup failed for all ring entry/flag combinations (${os.posix_get_error_msg(-last)})')
+}
+
+// iou_ring_closed_at is when this process last closed a ring (monotonic ns).
+const iou_ring_closed_at = &core.Counter{}
+
+// iou_ring_memory_wait_ns bounds the wait for a closed ring's memory: the
+// kernel gives it back about 20 ms after the close.
+const iou_ring_memory_wait_ns = 250_000_000
+
+fn iou_note_ring_closed() {
+	stdatomic.store_i64(&iou_ring_closed_at.n, i64(time.sys_mono_now()))
+}
+
+// iou_ring_memory_due reports, 2 ms later, whether a set-up that failed with
+// ENOMEM may do better now: the memory of a ring this process closed a moment
+// ago, an earlier server's or the availability probe's, still counts against
+// RLIMIT_MEMLOCK.
+fn iou_ring_memory_due() bool {
+	closed := stdatomic.load_i64(&iou_ring_closed_at.n)
+	if closed == 0 || i64(time.sys_mono_now()) - closed > iou_ring_memory_wait_ns {
+		return false
+	}
+	time.sleep(2 * time.millisecond)
+	return true
 }
 
 // iou_multishot_accept_supported reports whether the running kernel supports
