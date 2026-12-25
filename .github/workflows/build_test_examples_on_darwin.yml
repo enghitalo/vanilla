@@ -8,9 +8,8 @@ on:
 
 # `brew update` re-syncs every tap on each job (~20s) and is a network flake
 # waiting to happen — a run died here on `curl: (28) Operation too slow`
-# fetching the formula index, in the `etag` job that needs no brew deps at all.
-# So: never `brew update`, disable brew's implicit auto-update/cleanup, and
-# install a formula only in the one job that actually needs it (below).
+# fetching the formula index. So: never `brew update`, disable brew's implicit
+# auto-update/cleanup, and install formulas only in the job that needs them.
 env:
   HOMEBREW_NO_AUTO_UPDATE: 1
   HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -27,69 +26,13 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Every example in one job, then server/server_test.v: a job per example
+  # spent more time on setting itself up than on the example, and 43 places in
+  # the queue of the few macOS runners.
   examples-building-and-testing:
     runs-on: macos-latest
-    name: ${{ matrix.folder }}
-    timeout-minutes: 20 # backstop for a hung vtest e2e test (no client timeouts)
-    strategy:
-      fail-fast: false # Continue other jobs if one fails
-      matrix:
-        folder:
-          # Every example of the Linux lane that builds and passes on kqueue.
-          # The ones that stay Linux-only:
-          #   - async_date_timerfd, async_fan_out, async_multi_watch,
-          #     async_time_limit, async_timer, efficient_date: their timers are
-          #     timerfds, and main() hard-codes `io_multiplexing: .epoll`;
-          #   - async_incremental_read: a hard-coded `.epoll` (a pipe, no timer);
-          #   - logging: on_worker_start, timerfds, a hard-coded `.epoll`;
-          #   - https_upstream: on_worker_start (the pool's maintenance timer)
-          #     and park deadlines; its e2e test is `vtest build: linux`;
-          #   - mesh: its three e2e tests are `$if linux` (the proxy parks
-          #     several requests on one upstream fd, and names `.epoll`);
-          #   - pg_transactions: its backoff waits are timerfds, which its e2e
-          #     test counts in /proc/self/fd.
-          - examples/async_db_pg/src # the handler tests; its e2e test (fake PostgreSQL) needs on_worker_start: Linux-only
-          - examples/async_pipe/src
-          - examples/async_sse # tcc here: the handler tests and the 501; the push job runs the stream
-          - examples/async_watch_hangup # a clientless watch armed in on_worker_start
-          - examples/auth/src # its argon2-offload e2e test runs on kqueue too
-          - examples/chunked_streaming/src
-          - examples/compression/src
-          - examples/conformance/src
-          - examples/cookies_sessions/src
-          - examples/cors/src
-          - examples/csrf/src
-          - examples/database/src
-          - examples/date_header/src
-          - examples/etag/src
-          - examples/graceful_shutdown/src
-          - examples/hexagonal/src
-          - examples/http2_cleartext/src # tcc here: the 501 fallback and the pure-bytes tests; the takeover job runs the rest
-          - examples/https/src # the handler, built on the TLS stub; over TLS in the `tls` job below
-          - examples/io_uring_demo/src
-          - examples/ip_block/src
-          - examples/json_api/src
-          - examples/middleware/src
-          - examples/observability/src
-          - examples/per_server_workers/src # the handlers; the pool-size tests name `.epoll` and `.io_uring`
-          - examples/proxy_aware/src
-          - examples/rate_limit/src
-          - examples/redirects/src
-          - examples/request_limits/src # max_connections and the timeouts, which kqueue enforces since #154
-          - examples/router/src
-          - examples/security_headers/src
-          - examples/simple/src
-          - examples/simple2/src
-          - examples/simple3/src
-          - examples/spa_static_assets/src
-          - examples/sse/src # tcc here: the handler tests and the 501; the push job runs the streams
-          - examples/static_files/src
-          - examples/tiny/src
-          - examples/url_form/src
-          - examples/veb_like/src
-          - examples/video_stream/src # no V4L2 on macOS: /webcam reports unavailable, and the tests never touch the camera
-          - examples/websocket_chat/src # tcc here: the room and the 501; the push job runs the chat
-          - examples/websocket_echo/src # tcc here: the 501 fallback and the codec tests; the takeover job runs the rest
+    name: examples/, server/server_test.v
+    timeout-minutes: 45 # backstop for a hung vtest e2e test (no client timeouts)
     steps:
       - uses: actions/checkout@v4
       - name: Set up V
@@ -101,48 +44,92 @@ jobs:
         shell: bash
         run: |
           rm -rf -v ./vlang || true
-
       # brotli: compress.brotli dlopens /opt/homebrew/lib/libbrotli{enc,dec}.dylib,
-      # so the compression example exercises the `br` path for real. Only this job
-      # needs it — the others skip brew entirely.
-      - name: Install brotli (compression only)
-        if: matrix.folder == 'examples/compression/src'
-        shell: bash
-        run: brew install brotli
+      # so the compression example exercises the `br` path for real.
       # sqlite3: hexagonal links against it for its user repository, simple3
       # for its connection pool.
-      - name: Install sqlite3 (hexagonal and simple3 only)
-        if: matrix.folder == 'examples/hexagonal/src' || matrix.folder == 'examples/simple3/src'
+      - name: Install brotli and sqlite3
         shell: bash
-        run: brew install sqlite3
-      - name: Build ${{ matrix.folder }}
+        run: brew install brotli sqlite3
+      # One that does not build does not hide the others. The log names every
+      # test file that ran, or that `vtest build:` skips here.
+      # Every example of the Linux lane that builds and passes on kqueue.
+      # The ones that stay Linux-only:
+      #   - async_date_timerfd, async_fan_out, async_multi_watch,
+      #     async_time_limit, async_timer, efficient_date: their timers are
+      #     timerfds, and main() hard-codes `io_multiplexing: .epoll`;
+      #   - async_incremental_read: a hard-coded `.epoll` (a pipe, no timer);
+      #   - logging: on_worker_start, timerfds, a hard-coded `.epoll`;
+      #   - https_upstream: on_worker_start (the pool's maintenance timer)
+      #     and park deadlines; its e2e test is `vtest build: linux`;
+      #   - mesh: its three e2e tests are `$if linux` (the proxy parks
+      #     several requests on one upstream fd, and names `.epoll`);
+      #   - pg_transactions: its backoff waits are timerfds, which its e2e
+      #     test counts in /proc/self/fd.
+      - name: Build and test examples/
+        if: ${{ !cancelled() }}
         shell: bash
+        env:
+          # One at a time: some tests assert how long a timeout took.
+          VJOBS: '1'
+          VTEST_HIDE_OK: '0'
+          VTEST_HIDE_SKIP: '0'
         run: |
-          v $(pwd)/${{ matrix.folder }}
-      - name: Test ${{ matrix.folder }}
-        shell: bash
-        run: |
-          v test $(pwd)/${{ matrix.folder }}
-
-  # new_server's config checks on kqueue (no example lane runs server/ here):
-  # tls_config is accepted (the kqueue worker serves HTTPS: the `tls` job
-  # below), and the after_server_start hook fires once the server is accepting.
-  server-tests:
-    runs-on: macos-latest
-    name: server/server_test.v
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set up V
-        uses: vlang/setup-v@v1.7
-        with:
-          version-file: .v-version
-          clean: false
-      - name: Remove Vlang folder to avoid conflicts
-        shell: bash
-        run: |
-          rm -rf -v ./vlang || true
+          examples=(
+            examples/async_db_pg/src # the handler tests; its e2e test (fake PostgreSQL) needs on_worker_start: Linux-only
+            examples/async_pipe/src
+            examples/async_sse # tcc here: the handler tests and the 501; the push job runs the stream
+            examples/async_watch_hangup # a clientless watch armed in on_worker_start
+            examples/auth/src # its argon2-offload e2e test runs on kqueue too
+            examples/chunked_streaming/src
+            examples/compression/src
+            examples/conformance/src
+            examples/cookies_sessions/src
+            examples/cors/src
+            examples/csrf/src
+            examples/database/src
+            examples/date_header/src
+            examples/etag/src
+            examples/graceful_shutdown/src
+            examples/hexagonal/src
+            examples/http2_cleartext/src # tcc here: the 501 fallback and the pure-bytes tests; the takeover job runs the rest
+            examples/https/src # the handler, built on the TLS stub; over TLS in the `tls` job below
+            examples/io_uring_demo/src
+            examples/ip_block/src
+            examples/json_api/src
+            examples/middleware/src
+            examples/observability/src
+            examples/per_server_workers/src # the handlers; the pool-size tests name `.epoll` and `.io_uring`
+            examples/proxy_aware/src
+            examples/rate_limit/src
+            examples/redirects/src
+            examples/request_limits/src # max_connections and the timeouts, which kqueue enforces since #154
+            examples/router/src
+            examples/security_headers/src
+            examples/simple/src
+            examples/simple2/src
+            examples/simple3/src
+            examples/spa_static_assets/src
+            examples/sse/src # tcc here: the handler tests and the 501; the push job runs the streams
+            examples/static_files/src
+            examples/tiny/src
+            examples/url_form/src
+            examples/veb_like/src
+            examples/video_stream/src # no V4L2 on macOS: /webcam reports unavailable, and the tests never touch the camera
+            examples/websocket_chat/src # tcc here: the room and the 501; the push job runs the chat
+            examples/websocket_echo/src # tcc here: the 501 fallback and the codec tests; the takeover job runs the rest
+          )
+          failed=0
+          for e in "${examples[@]}"; do
+            v "$e" || { echo "FAIL $e does not build"; failed=1; }
+          done
+          v test "${examples[@]}" || failed=1
+          exit $failed
+      # new_server's config checks on kqueue: tls_config is accepted (the
+      # kqueue worker serves HTTPS: the `tls` job below), and the
+      # after_server_start hook fires once the server is accepting.
       - name: Test server/server_test.v
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           v test server/server_test.v
