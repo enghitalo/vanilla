@@ -62,10 +62,7 @@ jobs:
       # read timeout, connection reaping, large-body drain, half-close,
       # 100-continue, graceful shutdown) runs against .poll via the $if vanilla_poll ? test fns, with
       # the epoll checks as the in-binary control group. VANILLA_NO_IOURING:
-      # test binaries that run at the same time compete for the memory that the
-      # kernel lets one user lock, which rings may be charged to. io_uring is not
-      # this job's subject: io_uring_backend.yml runs its tests, one binary at a
-      # time.
+      # io_uring is not this job's subject, io_uring_backend.yml runs its tests.
       - name: Behaviour suite with the poll reactor
         shell: bash
         env:

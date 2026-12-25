@@ -14,8 +14,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The only lane that runs the io_uring tests (#153): the others set
-  # VANILLA_NO_IOURING. A kernel that charges rings to RLIMIT_MEMLOCK counts
+  # The only lane where the io_uring tests must run (#153): most others set
+  # VANILLA_NO_IOURING, and none fails when io_uring is unavailable. A kernel that charges rings to RLIMIT_MEMLOCK counts
   # them per user, not per process, so here the test files run one at a time,
   # with one worker per server.
   io-uring-tests:
@@ -72,6 +72,7 @@ jobs:
           VJOBS: '1'
         run: |
           rm -rf ./vlang
-          v -cc gcc -no-parallel test io_uring/ server/iou_empty_ring_linux_test.v
+          v -cc gcc -no-parallel test io_uring/ server/iou_empty_ring_linux_test.v \
+            examples/async_fan_out/src/main_test.v examples/sse/src/fallback_test.v
           # Each of them has the `one-at-a-time io_uring` mark (docs/VTEST.md).
           v -cc gcc -no-parallel run suite $(grep -l 'vtest\.iouring_ready()' tests/*_test.v) -- -cc gcc -no-parallel

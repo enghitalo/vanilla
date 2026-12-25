@@ -77,9 +77,7 @@ env:
   MBEDTLS_TAG: v4.2.0
   # A missing python3 must fail the fake-server tests here, not skip them.
   VANILLA_REQUIRE_FAKE_PG: '1'
-  # The repo's kill-switch for hosted runners whose per-worker io_uring ring
-  # init fails after a passing probe (see poll_backend.yml); the suites here
-  # run on epoll.
+  # The suites here run on epoll; io_uring_backend.yml runs io_uring's.
   VANILLA_NO_IOURING: '1'
 
 # A new push to a pull request cancels that PR's run still in progress, so
