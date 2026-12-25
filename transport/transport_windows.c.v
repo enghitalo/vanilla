@@ -3,7 +3,7 @@ module transport
 // Client-side dialing — Windows side. The consumer that made it land (per the
 // "dial_windows lands with a consumer" note in transport_nix.c.v) is vtest:
 // every end-to-end suite now dials through transport on all three OSes, and
-// the Windows CI matrix runs the vtest-driven tests against the IOCP backend.
+// the Windows CI jobs run the vtest-driven tests against the IOCP backend.
 // Same contract as the unix side: hand back a NON-BLOCKING int fd (the
 // program-wide int-fd convention socket/ documents); SCOPE GUARD unchanged —
 // bytes + non-blocking fds ONLY.
