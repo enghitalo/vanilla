@@ -164,9 +164,16 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	addr := transport.ip_addr('127.0.0.1', h.port()) or { return error('no address') }
 	connected := C.connect(client, voidptr(&addr.data[0]), addr.len) == 0
 	cpu := cpu_us_while_idle(300)
-	// Put the listener back on its number for h.stop() (dup2 closes what took
-	// it), then drop the rest.
-	assert C.dup2(keep, lfd) == lfd
+	$if macos {
+		// Put the listener back on its number for h.stop() (dup2 closes what took
+		// it): kqueue noticed nothing.
+		assert C.dup2(keep, lfd) == lfd
+	} $else {
+		// The server ended by itself (#470), and left open what took the number:
+		// closing it works.
+		assert h.server_ref().shutdown(2000), '${backend}, ${lost}: the server did not end'
+		assert (C.close(lfd) == 0) == (lost != .closed), '${backend}, ${lost}: the server closed what took the number'
+	}
 	C.close(keep)
 	C.close(client)
 	for fd in other {

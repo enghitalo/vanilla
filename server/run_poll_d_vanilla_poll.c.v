@@ -25,7 +25,7 @@ fn run_poll_backend_impl(srv Server, mut threads []thread) {
 	stdatomic.store_i64(&srv.life.n, life_serving)
 	backend_poll.run_poll_backend(srv.socket_fd, srv.listener_state, srv.handler, srv.make_state,
 		srv.on_worker_stop, srv.after_server_start, srv.limits, srv.inflight, srv.active_conns,
-		stop_fd, srv.stop_fd, mut threads)
+		stop_fd, srv.stop_fd, listener_lost, unsafe { &srv }, mut threads)
 	poll.take_wake(stop_fd)
 	// shutdown() drains first, but maybe on another thread than the one that
 	// ended the workers: that one closes the listener they gave back.

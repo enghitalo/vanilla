@@ -145,6 +145,10 @@ worker runs. If your workers have something left to do once the server has
 stopped accepting, call `srv.drain(grace_ms)` first: it stops accepting and waits
 for the requests in flight, and leaves the workers running until `shutdown()`.
 
+`run()` also returns when the listener dies and nobody called either (not yet on
+kqueue): the server ends, with a line on stderr, instead of going on with its port
+closed. A program that a supervisor restarts should then exit.
+
 Don't call `srv.shutdown()` or `exit()` inside the signal handler itself.
 Neither one is async-signal-safe. `exit()` runs `atexit` handlers and flushes
 stdio, so it can deadlock on a lock that the interrupted thread holds. And if the

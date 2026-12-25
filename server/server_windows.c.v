@@ -140,18 +140,15 @@ pub fn run_iocp_backend(srv Server, mut threads []thread) {
 	win_accept_loop(srv.socket_fd, ports, srv.limits, srv.active_conns, srv.draining)
 	// The accept loop only returns when the listener is gone. After
 	// Server.drain, the workers go on until Server.shutdown ends them
-	// (life_ending): requests that are parked still get their answer. After a
-	// test teardown (the listener closed with no drain) there is nothing to
-	// wait for.
-	for stdatomic.load_i64(&srv.draining.n) != 0
-		&& stdatomic.load_i64(&srv.life.n) == life_serving {
+	// (life_ending): requests that are parked still get their answer.
+	listener_lost(unsafe { &srv })
+	for stdatomic.load_i64(&srv.life.n) == life_serving {
 		time.sleep(time.millisecond)
 	}
 	// End every worker (win_key_exit), join them, and release the ports — so a
 	// process that starts and stops servers in-process (the test binaries do)
 	// leaks neither threads nor port handles. The message is the last on its
-	// port. After Server.shutdown a worker serves nothing more of what is before
-	// it; after a teardown it still does (the port is FIFO).
+	// port, and a worker serves nothing more of what is before it.
 	for i in 0 .. n_workers {
 		iocp.post(ports[i], win_key_exit)
 	}
@@ -189,7 +186,9 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 // run starts the IOCP workers and accepts on the calling thread: it prints
 // the listening line, calls after_server_start, then blocks until shutdown()
 // has ended the workers, or returns at once when drain() or shutdown() came
-// first. exit(1) when a completion port cannot be created.
+// first. It also returns, the workers ended as by shutdown(0) and a line on
+// stderr, when the listener dies with neither. exit(1) when a completion port
+// cannot be created.
 pub fn (mut srv Server) run() {
 	mut life := srv.life // srv may be gone at the end (see run_iocp_backend)
 	stdatomic.store_i64(&life.n, life_serving)

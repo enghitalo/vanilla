@@ -67,8 +67,10 @@ mut:
 // still call accept() on it.
 @[heap]
 struct SharedListener {
-	fd    int
-	state &core.Counter // Server.listener_state
+	fd     int
+	state  &core.Counter // Server.listener_state
+	lost   fn (voidptr) = unsafe { nil } // called with server by a worker that can accept no more
+	server voidptr
 mut:
 	accepting core.Counter // the workers that may still accept
 }
@@ -112,6 +114,7 @@ fn (mut w WorkerState) stop_accepting(mut l SharedListener) {
 	if stdatomic.add_i64(&l.accepting.n, -1) == 0 {
 		socket.release_listener(l.fd, &l.state.n)
 	}
+	l.lost(l.server)
 }
 
 // accept_pause_wait runs before each poll while accepting is paused because
@@ -857,8 +860,9 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 // fires after_server_start, mirroring the other backends' facades. It returns
 // once the workers have ended (stop_fd and stop: see poll_worker). The caller
 // holds the listener (socket.hold_listener on listener_state); they release it.
+// listener_lost(server) ends the server if nobody else did.
 @[manualfree]
-pub fn run_poll_backend(socket_fd int, listener_state &core.Counter, handler core.Handler, make_state fn () voidptr, on_worker_stop core.WorkerStopFn, after_server_start core.AfterStartFn, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, stop_fd int, stop &core.Counter, mut threads []thread) {
+pub fn run_poll_backend(socket_fd int, listener_state &core.Counter, handler core.Handler, make_state fn () voidptr, on_worker_stop core.WorkerStopFn, after_server_start core.AfterStartFn, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, stop_fd int, stop &core.Counter, listener_lost fn (voidptr), server voidptr, mut threads []thread) {
 	if socket_fd < 0 {
 		eprintln('[poll] invalid listener fd')
 		return
@@ -866,6 +870,8 @@ pub fn run_poll_backend(socket_fd int, listener_state &core.Counter, handler cor
 	mut listener := &SharedListener{
 		fd:        socket_fd
 		state:     unsafe { listener_state }
+		lost:      listener_lost
+		server:    server
 		accepting: core.Counter{
 			n: threads.len
 		}

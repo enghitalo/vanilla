@@ -31,6 +31,7 @@ fn C.getsockname(fd int, addr voidptr, addrlen &u32) int
 // stop and to end.
 @[heap]
 struct IouLife {
+	server         &Server = unsafe { nil }
 	drain_fd       int           // the eventfd that Server.drain() writes
 	stop_fd        int           // the eventfd that Server.shutdown() writes
 	stop           &core.Counter // Server.stop_fd: < 0 once the workers have to end
@@ -73,7 +74,7 @@ fn (l &IouLife) accepted(fd int) bool {
 
 // iou_begin takes the listeners for the workers, and makes the eventfds that
 // stop them. None when drain() or shutdown() came first: nothing to serve.
-fn iou_begin(srv Server, workers int) ?&IouLife {
+fn iou_begin(srv &Server, workers int) ?&IouLife {
 	// Known to drain() before the listeners are held: from then on it relies on
 	// the workers.
 	drain_fd := backend_epoll.new_stop_fd()
@@ -90,6 +91,7 @@ fn iou_begin(srv Server, workers int) ?&IouLife {
 		len = 4 // the family and the port: a client's address is not 0.0.0.0
 	}
 	life := &IouLife{
+		server:         unsafe { srv }
 		listen_name:    name
 		listen_len:     len
 		drain_fd:       drain_fd

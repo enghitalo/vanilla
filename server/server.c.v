@@ -298,6 +298,23 @@ pub fn (s Server) shutdown(grace_ms int) bool {
 	return false
 }
 
+// listener_lost is what a backend calls, on any of its threads, when it can
+// accept no more: the listener is gone, or the wait on it failed. After a
+// drain() that is as it should be. Before one the server would go on, with its
+// port closed, for the clients it has: it ends instead, as with shutdown(0), and
+// run() returns, so that whoever runs the process can start it again.
+fn listener_lost(srv voidptr) {
+	s := unsafe { &Server(srv) }
+	if !stdatomic.compare_and_swap_u64(unsafe { &u64(&s.draining.n) }, 0, 1) {
+		return
+	}
+	eprintln('[server] the listener was lost, with no drain() or shutdown(): the server ends')
+	s.stop_listening()
+	if stdatomic.compare_and_swap_u64(unsafe { &u64(&s.life.n) }, u64(life_serving), u64(life_ending)) {
+		s.end_workers()
+	}
+}
+
 // end_wait_ms is how long past its grace drain() waits for the acceptor to
 // close the listener, and shutdown() for the workers to end.
 const end_wait_ms = 1000

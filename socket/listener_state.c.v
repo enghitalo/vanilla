@@ -33,7 +33,7 @@ pub fn release_listener(fd int, state &i64) {
 	if move_listener(state, listener_held, listener_idle) {
 		return
 	}
-	close_socket(fd)
+	close_listener(fd)
 	stdatomic.store_i64(state, listener_closed)
 }
 
@@ -45,7 +45,7 @@ pub fn release_listeners(fds []int, state &i64) {
 		return
 	}
 	for fd in fds {
-		close_socket(fd)
+		close_listener(fd)
 	}
 	stdatomic.store_i64(state, listener_closed)
 }
@@ -68,11 +68,32 @@ pub fn shut_listeners(fds []int, state &i64) {
 		}
 		if move_listener(state, listener_idle, listener_shut) {
 			for fd in fds {
-				shutdown_socket(fd)
+				close_listener(fd)
 			}
 			stdatomic.store_i64(state, listener_closed)
 		}
 	}
+}
+
+// close_listener shuts a listener down and closes it, unless its number is no
+// longer its own: closed behind the server's back, or a file's or a
+// connection's by now, which stays open.
+fn close_listener(fd int) {
+	mut peer := [128]u8{} // sizeof(struct sockaddr_storage)
+	mut len := u32(128)
+	if C.getpeername(fd, voidptr(&peer[0]), &len) == 0 {
+		return // a connection
+	}
+	$if windows {
+		if C.WSAGetLastError() == C.WSAENOTSOCK {
+			return
+		}
+	} $else {
+		if C.errno in [C.EBADF, C.ENOTSOCK] {
+			return
+		}
+	}
+	shutdown_socket(fd)
 }
 
 // listener_released reports whether the listener is closed, so its number is
