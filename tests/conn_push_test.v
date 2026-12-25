@@ -1,4 +1,3 @@
-// vtest build: !windows
 // Server push (vanilla#230) on the epoll worker (Linux) and the kqueue worker
 // (macOS), the same checks on both: a taken-over
 // connection subscribes (event_loop.subscribe) and is woken by posts from any
@@ -29,10 +28,12 @@ import core
 import socket
 import sync
 import sync.stdatomic
+import testkit
 import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 
 $if linux {
@@ -273,6 +274,16 @@ fn cp_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		core.append_str(mut out, '4\r\n\r\nbusy')
 		return .done
 	}
+	if cp_prefix(req, 'GET /hold ') {
+		// Parked until the check writes to park_w. A parked request is in
+		// flight, so a shutdown's drain waits for it.
+		mut fds := [2]i32{}
+		C.pipe(&fds[0])
+		mut c := unsafe { cp }
+		event_loop.watch_fd(int(fds[0]), .readable, cp_hold_cont, unsafe { nil })
+		stdatomic.store_i64(&c.park_w, i64(fds[1]))
+		return .suspend
+	}
 	if cp_prefix(req, 'GET /h1sub ') {
 		// No takeover: an HTTP/1.1 connection cannot subscribe.
 		h := event_loop.subscribe(cp_wake, unsafe { nil })
@@ -336,6 +347,14 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 		}
 	}
 	return consumed, core.Step.done
+}
+
+// cp_hold_cont ends a GET /hold.
+fn cp_hold_cont(mut out []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
+	C.close(ready_fd) // the request owns the read end
+	core.append_str(mut out, cp_ok_head)
+	core.append_str(mut out, '4\r\n\r\nheld')
+	return .done
 }
 
 // cp_file sends file_len bytes of the check's file after what was appended:
@@ -691,6 +710,10 @@ fn check_push_fd_reuse_is_safe(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
+	testkit.one_cpu()
+	defer {
+		testkit.all_cpus()
+	}
 	cp_reset()
 	mut h := vtest.start(cp_config(backend, 1, 64, 0))!
 	defer {
@@ -705,6 +728,7 @@ fn check_push_fd_reuse_is_safe(backend server.IOBackend) ! {
 	mut subs := []CpClient{}
 	mut reused := -1
 	for _ in 0 .. 4 {
+		testkit.next_accept_gets(handle.fd)
 		mut s, sidx, _ := cp_sub(h.port(), '/sub')!
 		subs << s
 		if cp_reg_get(sidx).fd == handle.fd {
@@ -886,7 +910,17 @@ fn check_push_watermark_closes_a_slow_subscriber(backend server.IOBackend) ! {
 	}
 	assert cp_until(&c.closed, 1, 5000) == 1, 'the slow subscriber was not closed after ${posts} posts'
 	fast_h := cp_reg_get(fast_idx)
-	assert fast_h.post_bytes(1, 'still here'.bytes()) == .ok
+	// The last posts to the closed one may still fill the mailbox: the worker
+	// drops each as it gets to it.
+	mut r := fast_h.post_bytes(1, 'still here'.bytes())
+	for _ in 0 .. 3000 {
+		if r != .full {
+			break
+		}
+		time.sleep(time.millisecond)
+		r = fast_h.post_bytes(1, 'still here'.bytes())
+	}
+	assert r == .ok
 	assert fast.until('push:still here\n', 3000), 'the healthy subscriber stopped receiving'
 }
 
@@ -1013,6 +1047,40 @@ fn check_push_shutdown_says_goodbye_without_mailbox(backend server.IOBackend) ! 
 	assert cp_until(&c.closed, 2, 2000) == 2
 }
 
+// cp_shutdown_then_sub calls shutdown(grace_ms), then has x ask to subscribe.
+// On Windows the workers end with the drain, so there it all happens during
+// one: a parked request holds it open until x has its answers.
+fn cp_shutdown_then_sub(mut h vtest.Harness, mut x CpClient, grace_ms int) ! {
+	sub := 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n'
+	$if windows {
+		mut hold := cp_dial(h.port(), 'GET /hold HTTP/1.1\r\nHost: x\r\n\r\n')!
+		defer {
+			hold.close()
+		}
+		c := unsafe { cp }
+		for _ in 0 .. 2000 {
+			if stdatomic.load_i64(&c.park_w) >= 0 {
+				break
+			}
+			time.sleep(time.millisecond)
+		}
+		srv := h.server_ref()
+		drain := spawn srv.shutdown(5000)
+		time.sleep(100 * time.millisecond) // the worker has delivered .shutdown
+		x.send(sub)!
+		answered := x.until('shutdown\n', 2000)
+		one := u8(1)
+		C.vanilla_write(int(stdatomic.load_i64(&c.park_w)), &one, 1)
+		assert hold.until('held', 2000), 'the request that held the drain got no answer'
+		drain.wait()
+		cp_close_park()
+		assert answered, x.acc.bytestr()
+		return
+	}
+	h.server_ref().shutdown(grace_ms)
+	x.send(sub)!
+}
+
 // A connection that subscribes after shutdown() was called, on a worker where
 // nothing had subscribed (so shutdown found nothing to signal there), still
 // gets .shutdown: the worker's late arm wakes itself.
@@ -1032,8 +1100,7 @@ fn check_push_subscribe_after_shutdown_gets_shutdown(backend server.IOBackend) !
 	}
 	assert x.until('\r\n\r\nok', 2000)
 	x.acc.clear()
-	h.server_ref().shutdown(0)
-	x.send('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+	cp_shutdown_then_sub(mut h, mut x, 0)!
 	assert x.until('\r\n\r\nsub ', 2000), x.acc.bytestr()
 	assert x.until('shutdown\n', 2000) && x.eof(2000), 'a late subscription missed .shutdown: ${x.acc.bytestr()}'
 	c := unsafe { cp }
@@ -1065,9 +1132,9 @@ fn check_push_subscribe_after_delivery_gets_shutdown(backend server.IOBackend) !
 		}
 		assert x.until('\r\n\r\nok', 2000)
 		x.acc.clear()
-		h.server_ref().shutdown(2000) // returns once the worker delivered .shutdown to A
+		// shutdown(2000) returns once the worker delivered .shutdown to A.
+		cp_shutdown_then_sub(mut h, mut x, 2000)!
 		assert a.until('shutdown\n', 2000) && a.eof(2000)
-		x.send('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
 		assert x.until('\r\n\r\nsub ', 2000), x.acc.bytestr()
 		assert x.until('shutdown\n', 2000) && x.eof(2000), 'a subscription after the delivery missed .shutdown (slots ${slots}): ${x.acc.bytestr()}'
 		c := unsafe { cp }
@@ -1221,10 +1288,11 @@ fn check_push_rearm_beats_an_expiry_in_the_same_batch(backend server.IOBackend) 
 	defer {
 		b.close()
 	}
-	a.send('wait 80\n')!
+	// Long enough for a slow machine to send the next two lines before it expires.
+	a.send('wait 400\n')!
 	assert a.until('armed\n', 2000)
 	a.acc.clear()
-	b.send('stall 250\n')! // the worker is held past the timer's deadline
+	b.send('stall 800\n')! // the worker is held past the timer's deadline
 	time.sleep(20 * time.millisecond)
 	a.send('wait 3000\n')! // arrives before the timer expires; served after
 	assert b.until('stalled\n', 2000)
@@ -1241,6 +1309,10 @@ fn check_push_timer_dies_with_its_connection(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
+	testkit.one_cpu()
+	defer {
+		testkit.all_cpus()
+	}
 	cp_reset()
 	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
 	defer {
@@ -1255,6 +1327,7 @@ fn check_push_timer_dies_with_its_connection(backend server.IOBackend) ! {
 		assert a.until('armed\n', 2000)
 		a.close()
 		assert cp_until(&c.closed, 2 * round + 1, 3000) == 2 * round + 1
+		testkit.next_accept_gets(a_fd)
 		mut b, b_idx, _ := cp_sub(h.port(), '/sub')!
 		reused = reused || cp_reg_get(b_idx).fd == a_fd
 		sw := time.new_stopwatch()
@@ -1898,5 +1971,151 @@ fn test_kqueue_push_while_a_file_is_going_out() ! {
 fn test_kqueue_push_close_while_parked() ! {
 	$if macos {
 		check_push_close_while_parked(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_push_reads_while_subscribed() ! {
+	$if windows {
+		check_push_reads_while_subscribed(.iocp)!
+	}
+}
+
+fn test_iocp_push_cross_worker() ! {
+	$if windows {
+		check_push_cross_worker(.iocp)!
+	}
+}
+
+fn test_iocp_push_closed_once_then_stale() ! {
+	$if windows {
+		check_push_closed_once_then_stale(.iocp)!
+	}
+}
+
+fn test_iocp_push_fd_reuse_is_safe() ! {
+	$if windows {
+		check_push_fd_reuse_is_safe(.iocp)!
+	}
+}
+
+fn test_iocp_push_two_producers_keep_order() ! {
+	$if windows {
+		check_push_two_producers_keep_order(.iocp)!
+	}
+}
+
+fn test_iocp_push_full_mailbox_reports_full() ! {
+	$if windows {
+		check_push_full_mailbox_reports_full(.iocp)!
+	}
+}
+
+fn test_iocp_push_watermark_closes_a_slow_subscriber() ! {
+	$if windows {
+		check_push_watermark_closes_a_slow_subscriber(.iocp)!
+	}
+}
+
+fn test_iocp_push_close_with_a_parked_flush() ! {
+	$if windows {
+		check_push_close_with_a_parked_flush(.iocp)!
+	}
+}
+
+fn test_iocp_push_wake_after_liveness() ! {
+	$if windows {
+		check_push_wake_after_liveness(.iocp)!
+	}
+}
+
+fn test_iocp_push_shutdown_says_goodbye() ! {
+	$if windows {
+		check_push_shutdown_says_goodbye(.iocp)!
+	}
+}
+
+fn test_iocp_push_shutdown_says_goodbye_without_mailbox() ! {
+	$if windows {
+		check_push_shutdown_says_goodbye_without_mailbox(.iocp)!
+	}
+}
+
+fn test_iocp_push_subscribe_after_shutdown_gets_shutdown() ! {
+	$if windows {
+		check_push_subscribe_after_shutdown_gets_shutdown(.iocp)!
+	}
+}
+
+fn test_iocp_push_subscribe_after_delivery_gets_shutdown() ! {
+	$if windows {
+		check_push_subscribe_after_delivery_gets_shutdown(.iocp)!
+	}
+}
+
+fn test_iocp_shutdown_of_a_server_that_never_ran() ! {
+	$if windows {
+		check_shutdown_of_a_server_that_never_ran(.iocp)!
+	}
+}
+
+fn test_iocp_parked_takeover_sees_fin_behind_a_frame() ! {
+	$if windows {
+		check_parked_takeover_sees_fin_behind_a_frame(.iocp)!
+	}
+}
+
+fn test_iocp_parked_takeover_buffers_frames_for_the_resume() ! {
+	$if windows {
+		check_parked_takeover_buffers_frames_for_the_resume(.iocp)!
+	}
+}
+
+fn test_iocp_push_unsupported_paths() ! {
+	$if windows {
+		check_push_unsupported_paths(.iocp)!
+	}
+}
+
+fn test_iocp_push_posts_allocate_nothing() ! {
+	$if windows {
+		check_push_posts_allocate_nothing(.iocp)!
+	}
+}
+
+fn test_iocp_push_wake_after_rearm_and_cancel() ! {
+	$if windows {
+		check_push_wake_after_rearm_and_cancel(.iocp)!
+	}
+}
+
+fn test_iocp_push_rearm_beats_an_expiry_in_the_same_batch() ! {
+	$if windows {
+		check_push_rearm_beats_an_expiry_in_the_same_batch(.iocp)!
+	}
+}
+
+fn test_iocp_push_timer_dies_with_its_connection() ! {
+	$if windows {
+		check_push_timer_dies_with_its_connection(.iocp)!
+	}
+}
+
+fn test_iocp_push_wake_fn_cannot_queue_a_file() ! {
+	$if windows {
+		check_push_wake_fn_cannot_queue_a_file(.iocp)!
+	}
+}
+
+fn test_iocp_push_while_a_file_is_going_out() ! {
+	$if windows {
+		check_push_while_a_file_is_going_out(.iocp)!
+	}
+}
+
+fn test_iocp_push_close_while_parked() ! {
+	$if windows {
+		check_push_close_while_parked(.iocp)!
 	}
 }

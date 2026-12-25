@@ -182,9 +182,9 @@ fn slow_route(mut res []u8, mut event_loop core.EventLoop) core.Step {
 }
 
 fn main() {
-	// The epoll (Linux) and kqueue (macOS) workers take connections over
-	// (issue #136): elsewhere queue_takeover reports false and the preface
-	// answers 501 instead of a dead SETTINGS.
+	// The epoll (Linux), kqueue (macOS) and IOCP (Windows) workers take
+	// connections over (issue #136): elsewhere queue_takeover reports false and
+	// the preface answers 501 instead of a dead SETTINGS.
 	mut backend := unsafe { server.IOBackend(0) }
 	$if linux {
 		backend = server.IOBackend.epoll

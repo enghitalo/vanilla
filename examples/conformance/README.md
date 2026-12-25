@@ -98,7 +98,7 @@ them are fixed:
 - **Half-closed client**
   ([#103](https://github.com/enghitalo/vanilla/issues/103)): a client that
   `shutdown(SHUT_WR)`s after a complete request now receives its full reply on
-  both epoll and kqueue.
+  epoll, kqueue and IOCP.
 
 The handler is still covered by `src/main_test.v` (the same decisions asserted
 without a socket), so the deterministic gate stays independent of backend I/O.

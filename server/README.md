@@ -26,7 +26,7 @@ per-request allocation.
 | Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, TLS |
 | Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state` |
 | macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, limits + timeouts, TLS, `core.queue_file` (`sendfile(2)`, plain HTTP) |
-| Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.done`/`.close` only (`.suspend` closes), `make_state`, limits + timeouts |
+| Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.suspend` watches (sockets only), park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, limits + timeouts, TLS, `core.queue_file` (read a piece at a time) |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, never a default |
 
 ## The handler contract
@@ -47,14 +47,14 @@ per-request allocation.
   all in the worker's own event loop. An fd the app owns and reuses across
   requests (a pooled DB or upstream connection) parks with
   `event_loop.watch_fd_persistent(...)` instead, so a client that disconnects
-  mid-wait does not close it. On epoll and kqueue the continuation still runs
-  when that fd is ready, with `event_loop.orphaned()` true, to drain the reply
-  (its answer is discarded). Linux epoll (plain HTTP and HTTPS) + io_uring and
-  macOS/kqueue; on Windows/IOCP a `.suspend` closes the connection (no watch
-  reactor there yet). Several requests may park on one fd (a pooled
-  connection carrying pipelined queries): on epoll and kqueue they are
-  resumed in the order they parked, one readiness serving as many as have
-  their reply.
+  mid-wait does not close it. On epoll, kqueue and IOCP the continuation still
+  runs when that fd is ready, with `event_loop.orphaned()` true, to drain the
+  reply (its answer is discarded). Linux epoll (plain HTTP and HTTPS) +
+  io_uring, macOS/kqueue and Windows/IOCP, where the fd must be a socket: a
+  thread or a process is waited for through a connected pair of sockets
+  (`examples/auth`). Several requests may park on one fd (a pooled connection
+  carrying pipelined queries): on epoll, kqueue and IOCP they are resumed in
+  the order they parked, one readiness serving as many as have their reply.
 - **Bounding a wait** — a park lasts as long as its fd takes, unless it has a
   deadline: `Limits.park_timeout_ms` for every park, or one per watch with
   `event_loop.watch_fd_deadline(..., timeout_ms)` /
@@ -65,11 +65,11 @@ per-request allocation.
   event loop; a persistent fd keeps a tombstone that consumes the reply still
   due, in order, in a run that sees `event_loop.orphaned()` (see
   `core.EventLoop.timed_out`, `core.EventLoop.orphaned`). The epoll worker
-  enforces it, with or without TLS, and so does kqueue; on io_uring a deadline
-  watch is a plain watch.
+  enforces it, with or without TLS, and so do kqueue and IOCP; on io_uring a
+  deadline watch is a plain watch.
   `event_loop.watch_fd_background(...)` arms a clientless watch from a handler
   or continuation (fire-and-forget I/O on the worker, e.g. pg_async's
-  CancelRequest; the epoll and kqueue workers only, false elsewhere).
+  CancelRequest; the epoll, kqueue and IOCP workers only, false elsewhere).
 - **Server push** — a taken-over connection (WebSocket, SSE, h2c) can
   `event_loop.subscribe(wake_fn, sub_state)`: it keeps reading its client,
   and its wake fn (a `core.WakeFn`, called on its own worker between client
@@ -85,7 +85,7 @@ per-request allocation.
   slot; a post never blocks and reports `.full` / `.too_big` / `.ok`); past
   `push_watermark_bytes` (default 1 MiB) pending, a subscriber is closed. A
   subscription does not park the connection and does not hold
-  `shutdown(grace)`. The epoll and kqueue workers (plain HTTP and HTTPS):
+  `shutdown(grace)`. The epoll, kqueue and IOCP workers (plain HTTP and HTTPS):
   elsewhere `subscribe` returns a nil handle and posts report
   `.unsupported`. See
   `examples/websocket_chat`, `examples/sse` (a stream with no frames to read:
@@ -106,12 +106,12 @@ per-request allocation.
   headers establish (`Authorization`, cookies): a proxy's pooled connection
   carries many users' requests. It is a field load; each worker takes ids
   from one process-wide counter 65,536 at a time, when a connection's state
-  is made. The epoll and kqueue workers (plain HTTP and HTTPS);
+  is made. The epoll, kqueue and IOCP workers (plain HTTP and HTTPS);
   elsewhere, and where there is no client, it is 0: unknown, don't cache.
 
 `on_worker_start` arms clientless background watches (e.g. a periodic timerfd that
 refreshes per-worker state with no extra thread). Linux/epoll, plain HTTP or
-HTTPS, and macOS/kqueue.
+HTTPS, macOS/kqueue and Windows/IOCP.
 
 ## Minimal server
 
@@ -161,15 +161,16 @@ alone also reaps idle keep-alive connections. With both at 0 nothing is armed.
 | `read_timeout_ms` | a request (head + body) must arrive complete within this long, else close. The **first** request's clock starts at **accept**, so it also bounds a connection that never sends a byte and the TLS handshake; a later request's clock starts at its first byte. Not refreshed on progress (the slowloris bound) — size it for your largest upload. **408** only if part of the request arrived and no earlier response is still being sent (plaintext epoll / poll / iocp / kqueue); otherwise — and always on TLS / io_uring — the connection is closed silently |
 | `write_timeout_ms` | close a connection whose parked response can't drain in time |
 | `idle_timeout_ms` | keep-alive: once a response is fully sent, how long to wait for the first byte of the next request before closing **silently** (no 408). `0` ⇒ `read_timeout_ms`; `-1` (any negative) ⇒ never. With no read timeout it also bounds a new connection's wait for its first byte (over TLS, its first decrypted byte, so the handshake too). Never applies to a request parked on a watch, a parked write, or a taken-over connection (WebSocket, h2c) |
-| `park_timeout_ms` | the default deadline of a request parked on a watch (`.suspend`): past it, the continuation runs once with `event_loop.timed_out()` true and answers (504). Per park — a re-arm gets a fresh one — and overridden per watch by `watch_fd_deadline` (< 0 exempts a watch). The only bound on a parked request: none of the above applies to one. Epoll worker only |
+| `park_timeout_ms` | the default deadline of a request parked on a watch (`.suspend`): past it, the continuation runs once with `event_loop.timed_out()` true and answers (504). Per park — a re-arm gets a fresh one — and overridden per watch by `watch_fd_deadline` (< 0 exempts a watch). The only bound on a parked request: none of the above applies to one. The epoll, kqueue and IOCP workers |
 
 Deadlines are enforced by each worker's sweep, which runs every
 `Limits.sweep_interval_ms()` (a quarter of the shortest timeout, clamped to
 25–250 ms): a connection is closed at most one interval after its deadline.
 Park deadlines are not swept: each worker keeps them in a min-heap and wakes
-for the earliest, so one fires within about a millisecond of its time, with
-or without any other timeout set. A request parked with a deadline holds
-`shutdown(grace)` only until that deadline answers it.
+for the earliest, so one fires within about a millisecond of its time (IOCP:
+within a tick of the system clock, about 16 ms), with or without any other
+timeout set. A request parked with a deadline holds `shutdown(grace)` only
+until that deadline answers it.
 
 Use `idle_timeout_ms: -1` when a handler hands its fd to another thread to
 stream (the fd-handoff pattern in `examples/video_stream`): the core has seen
@@ -180,8 +181,8 @@ Behind a load balancer that pools upstream connections, keep `idle_timeout_ms`
 longer than the balancer's own idle timeout, or it will reuse a connection the
 server is closing and answer 502.
 
-kqueue (macOS) enforces every limit and timeout; io_uring every one but the
-park deadlines.
+kqueue (macOS) and IOCP (Windows) enforce every limit and timeout; io_uring
+every one but the park deadlines.
 
 ### Running out of file descriptors
 
@@ -208,8 +209,9 @@ per-connection memory that `max_connections` bounds.
 
 Set `ServerConfig.tls_config` (`tls.new_self_signed()`, or
 `tls.new_from_pem(cert, key)` for a CA-issued certificate) for HTTPS on the
-**epoll** backend (Linux) or the **kqueue** backend (macOS); `new_server`
-refuses it on the other backends rather than serve plaintext. (`ServerConfig.certificates`
+**epoll** backend (Linux), the **kqueue** backend (macOS) or the **IOCP**
+backend (Windows); `new_server` refuses it on the other backends rather than
+serve plaintext. (`ServerConfig.certificates`
 is not read: [#287](https://github.com/enghitalo/vanilla/issues/287).) The handshake
 is bounded from accept, before any TLS record arrives: by `read_timeout_ms`,
 or, when that is 0, by `idle_timeout_ms` (a new connection's idle deadline runs
@@ -246,7 +248,8 @@ chunk at a time (64 KiB), the first one behind the headers. A request
 pipelined behind a file is answered once the file is out: until then the
 connection reads and answers nothing more (the plain path instead reads the
 rest of the file into its write buffer, which past the 8 MiB cap closes the
-connection).
+connection; not on IOCP, where a file past that cap holds a plain connection
+the same way).
 `tls_config.set_ktls(false)` keeps every new connection on Mbed TLS (tests of
 that path, or an operator kill switch).
 
@@ -262,6 +265,10 @@ from epoll is the platform: macOS has no kernel TLS, so every connection
 stays on Mbed TLS (`set_ktls` changes nothing there), and `core.queue_file`
 is refused on an HTTPS connection, so a handler appends a file body itself
 (static_assets does) and the 8 MiB pending-write cap applies to it.
+
+On Windows the IOCP worker does too (`tls_windows.c.v`), with the features of
+its plain connections, and always on Mbed TLS as well: Windows has no kernel
+TLS. `core.queue_file` works on its HTTPS connections, a chunk at a time.
 
 Every worker can serve TLS. How much of the crypto runs in parallel depends on
 how Mbed TLS was built. Its PSA Crypto state (the key store, the RNG) is
@@ -290,6 +297,8 @@ shared by the whole process:
 - `server_io_uring_linux.c.v` + `../io_uring/` — the io_uring backend.
 - `../http1_1/request_parser/` — request framing (`frame_request_length_lim`/`_idx`
   with the non-marking `buf_view` window; chunked via `frame_chunked_total`).
+- `async_windows.c.v` — the IOCP worker; the `*_windows.c.v` files beside it hold
+  one feature each.
 - `../kqueue/`, `../iocp/` — macOS / Windows backend syscall wrappers.
 
 ## Performance

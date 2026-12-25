@@ -1,5 +1,5 @@
-// vtest build: !windows && vanilla_tls?
-// Static files over HTTPS, on the epoll worker and on the kqueue worker.
+// vtest build: vanilla_tls?
+// Static files over HTTPS, on the epoll, the kqueue and the IOCP worker.
 // The kqueue worker (macOS: userspace TLS only, no kernel TLS) sends a
 // core.queue_file region with sendfile(2) on a plain connection and refuses
 // the hand-off on an HTTPS one (kq_may_sendfile: sendfile would write
@@ -7,8 +7,11 @@
 // there: its cases expect no hand-off, as under tcc below, and what they
 // check is that those bodies still arrive whole, in order and unmixed
 // through Mbed TLS, parked writes included. They run once, with the default
-// config: with no kernel TLS there is no second path. The rest of this header
-// is the epoll worker. A static_assets body of at
+// config: with no kernel TLS there is no second path. The IOCP worker (Windows:
+// userspace TLS only too) takes a region on either kind of connection, reads the
+// file a piece at a time and sends it through Mbed TLS, like the epoll worker's
+// userspace path: its cases expect the hand-off, and run once. The rest of this
+// header is the epoll worker. A static_assets body of at
 // least sendfile_min_bytes is handed to the worker with core.queue_file on
 // either kind of TLS connection. A kernel-TLS one sends it with sendfile(2),
 // which the kernel encrypts with no userspace copy. A userspace-TLS one
@@ -26,8 +29,8 @@
 //
 // Only runs with `-d vanilla_tls` (see tls_timeouts_test.v; the client and
 // backstops follow tls_pipelining_test.v): test_epoll_* on Linux,
-// test_kqueue_* on macOS. The leak case only measures under -gc none, where
-// nothing is freed:
+// test_kqueue_* on macOS, test_iocp_* on Windows. The leak case only measures
+// under -gc none, where nothing is freed:
 //
 //   sudo modprobe tls   # exercise kTLS; the suite also runs without it
 //   v -cc gcc -no-parallel -d vanilla_tls test tests/tls_static_test.v
@@ -47,15 +50,17 @@ import core
 import tls
 import static_assets
 import sync.stdatomic
+import testkit
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <netinet/tcp.h>
 #include <signal.h>
 #include "@VMODROOT/core/libc_shim.h"
 
 $if linux {
 	#include <malloc.h>
-} $else {
+} $else $if !windows {
 	#include <malloc/malloc.h>
 	#include <sys/sysctl.h>
 }
@@ -82,6 +87,7 @@ fn C.signal(sig int, handler voidptr) voidptr
 fn C.mallinfo2() C.mallinfo2
 fn C.malloc_zone_statistics(zone voidptr, stats &C.malloc_statistics_t)
 fn C.sysctlbyname(name &char, oldp voidptr, oldlenp &u64, newp voidptr, newlen u64) int
+fn C.vt_heap_bytes() i64 // Windows: testkit/windows/sys/socket.h
 
 // static_assets serves bodies of at least one TLS record (16 KiB) with
 // sendfile(2) where it can: the size HttpArena configures.
@@ -177,6 +183,8 @@ fn ts_unbufferable_len() int {
 	$if linux {
 		mem := (os.read_file('/proc/sys/net/ipv4/tcp_wmem') or { '' }).fields() // min default max
 		return (1 << 20) + if mem.len == 3 { mem[2].int() } else { 32 << 20 }
+	} $else $if windows {
+		return 5 << 20 // far more than Windows takes for a client that does not read
 	} $else {
 		// macOS: the send buffer autotunes up to net.inet.tcp.autosndbufmax.
 		mut max := int(0)
@@ -615,11 +623,14 @@ fn ts_slow_reader(c &openssl.SSLConn) {
 // every thread's arena. Under -gc none every V allocation is a malloc that is
 // never freed. It counts bytes, not pages, so memory that was not allocated
 // (a huge page, an arena trimmed and touched again) does not move it. glibc's
-// mallinfo2 on Linux, the malloc zones' statistics on macOS.
+// mallinfo2 on Linux, the malloc zones' statistics on macOS, a walk over the
+// process's heap on Windows.
 fn ts_heap_bytes() i64 {
 	$if linux {
 		mi := C.mallinfo2()
 		return i64(mi.uordblks) + i64(mi.hblkhd)
+	} $else $if windows {
+		return C.vt_heap_bytes()
 	} $else {
 		mut st := C.malloc_statistics_t{}
 		C.malloc_zone_statistics(unsafe { nil }, &st)
@@ -872,7 +883,7 @@ fn check_follows_the_disk(backend server.IOBackend, ktls bool) ! {
 	assert ts_body_is(got_a, body_a), 'ktls=${ktls}: the first answer must carry the original file'
 
 	os.write_file_array(tmp, body_b)!
-	os.rename(tmp, path)!
+	testkit.replace_file(tmp, path)!
 	// Same length, so the same answer length; read it before asking the
 	// asset server what it now serves, so the worker is the one to rebuild.
 	got_b := ts_exchange(mut c, smem, got_a.len)
@@ -890,7 +901,7 @@ fn check_follows_the_disk(backend server.IOBackend, ktls bool) ! {
 	assert ts_same(got_fresh, got_b), 'ktls=${ktls}: a fresh connection must get the replaced file'
 
 	os.write_file_array(tmp, body_a)!
-	os.rename(tmp, path)!
+	testkit.replace_file(tmp, path)!
 	got_back := ts_exchange(mut c2, smem, got_a.len)
 	assert got_back.len == got_a.len && ts_body_is(got_back, body_a), 'ktls=${ktls}: the restored file must be served'
 	got_dback := ts_exchange(mut c, sdisk, got_db.len)
@@ -1348,6 +1359,99 @@ fn test_epoll_tls_static_no_leak_under_gc_none() ! {
 		$if vanilla_tls ? {
 			check_no_leak(.epoll, true)!
 			check_no_leak(.epoll, false)!
+		}
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_tls_static_large_files() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_large_files(.iocp, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_pipelined_big_small_big() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_pipelined_big_small_big(.iocp, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_slow_reader_parks_mid_file() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_slow_reader_parks_mid_file(.iocp, true, true)!
+			check_slow_reader_parks_mid_file(.iocp, true, false)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_follows_the_disk() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_follows_the_disk(.iocp, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_shrunk_file_closes() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_shrunk_file_closes(.iocp, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_failed_file_keeps_earlier_answers() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_failed_file_keeps_earlier_answers(.iocp, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_slot_cleared_on_close() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_slot_cleared_on_close(.iocp, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_peer_reset_mid_file() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_peer_reset_mid_file(.iocp, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_mixed_routes() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_mixed_routes(.iocp, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_no_leak_under_gc_none() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_no_leak(.iocp, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_static_past_cap_file() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			for pipelined in 0 .. 3 {
+				check_past_cap_file(.iocp, true, pipelined)!
+			}
 		}
 	}
 }

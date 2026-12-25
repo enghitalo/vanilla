@@ -767,15 +767,11 @@ fn bb_file_head(mut res []u8, length i64, sep []u8) {
 // bb_queue_region hands [off, off+length) of file_fd off with core.queue_file
 // and counts the accepted hand-off in `accepted`. Where queue_file refuses
 // (tcc builds compile the slot inert) it appends the bytes itself.
-// append_file_region is POSIX only; on Windows nothing runs these routes (the
-// checks that use them are epoll's), they only have to compile.
 fn bb_queue_region(mut res []u8, file_fd int, off i64, length i64, accepted &core.Counter) {
 	if core.queue_file(file_fd, off, length) {
 		stdatomic.add_i64(&accepted.n, 1)
 	} else {
-		$if !windows {
-			core.append_file_region(mut res, file_fd, off, length)
-		}
+		core.append_file_region(mut res, file_fd, off, length)
 	}
 }
 
@@ -1320,12 +1316,10 @@ fn bb_huge_handler(file_fd int, length i64, accepted &core.Counter) core.Handler
 fn bb_reset_mid_body(port int) ! {
 	fd := transport.dial_tcp('127.0.0.1', port)!
 	// The connect may still be in flight, and macOS refuses a send until it
-	// completes (ENOTCONN). testkit's poll is POSIX only, as this check is.
-	$if !windows {
-		if !testkit.fd_wait_writable(fd, 5000) {
-			transport.close_fd(fd)
-			return error('connect to ${port} did not complete')
-		}
+	// completes (ENOTCONN).
+	if !testkit.fd_wait_writable(fd, 5000) {
+		transport.close_fd(fd)
+		return error('connect to ${port} did not complete')
 	}
 	socket.set_blocking(fd, true)
 	socket.set_nosigpipe(fd) // no-op outside darwin, which has no MSG_NOSIGNAL
@@ -1596,8 +1590,7 @@ fn test_iouring_half_close_after_request() ! {
 // --- iocp (Windows) ---------------------------------------------------------
 // The same backend-agnostic checks, against the Windows IOCP backend. On
 // Windows `IOBackend` has the single member `iocp` (= 0), so the casts keep
-// this file compiling on every OS. (check_expect_100_continue is NOT invoked
-// here: the interim-100 prompt is implemented on epoll only so far.)
+// this file compiling on every OS.
 
 fn test_iocp_large_upload_drain() ! {
 	$if windows {
@@ -1684,6 +1677,69 @@ fn test_iocp_graceful_shutdown() ! {
 fn test_iocp_half_close_after_request() ! {
 	$if windows {
 		check_half_close_after_request(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_expect_100_continue() ! {
+	$if windows {
+		check_expect_100_continue(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_idle_after_parked_write() ! {
+	$if windows {
+		check_idle_after_parked_write(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// The IOCP worker consumes core.queue_file too
+// (server/sendfile_windows.c.v).
+fn test_iocp_queue_file_cleared_after_close() ! {
+	$if windows {
+		check_queue_file_cleared_after_close(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_queue_file_streamed_head() ! {
+	$if windows {
+		check_queue_file_streamed_head(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_queue_file_before_streamed_head() ! {
+	$if windows {
+		check_queue_file_before_streamed_head(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_queue_file_refused_in_continuation() ! {
+	$if windows {
+		check_queue_file_refused_in_continuation(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_queue_file_refused_in_conn_handler() ! {
+	$if windows {
+		$if tinyc {
+			eprintln('[test] takeover is inert under tcc; skipping')
+			return
+		}
+		check_queue_file_refused_in_conn_handler(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// Under tcc queue_file is refused and nothing on the worker side is
+// exercised (see test_epoll_queue_file_short_read): only real compilers run
+// these two.
+fn test_iocp_queue_file_short_read() ! {
+	$if windows && !tinyc {
+		check_queue_file_short_read(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_queue_file_peer_reset() ! {
+	$if windows && !tinyc {
+		check_queue_file_peer_reset(unsafe { server.IOBackend(0) })!
 	}
 }
 

@@ -21,6 +21,7 @@ import transport
 import vtest
 import sync.stdatomic
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -41,7 +42,7 @@ mut:
 const reuse_backend = &ReuseBackend{}
 
 fn test_mesh_reuse_follows_the_framer() {
-	$if linux {
+	$if linux || windows {
 		mut f := unsafe { reuse_backend }
 		path := os.join_path(os.temp_dir(), 'vanilla_mesh_reuse_${os.getpid()}.sock')
 		lfd := socket.create_unix_server_socket(path) or {

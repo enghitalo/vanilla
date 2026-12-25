@@ -1,7 +1,8 @@
-// vtest build: !windows && vanilla_tls?
-// HTTPS connections on the worker's own state machine and reactor, on the two
-// backends that serve TLS: epoll on Linux (backend_epoll/tls_conn_linux.c.v)
-// and kqueue on macOS (server/tls_darwin.c.v). What the old TLS worker could
+// vtest build: vanilla_tls?
+// HTTPS connections on the worker's own state machine and reactor, on the three
+// backends that serve TLS: epoll on Linux (backend_epoll/tls_conn_linux.c.v),
+// kqueue on macOS (server/tls_darwin.c.v) and IOCP on Windows
+// (server/tls_windows.c.v). What the old TLS worker could
 // not do, over TLS:
 //   * .suspend: a request parked on a watch is answered by its continuation,
 //     and the requests pipelined behind it after it, in order;
@@ -26,7 +27,7 @@
 //     an Expect: 100-continue head held so, or read while parked, gets its
 //     100 once it is its turn;
 //   * an upgrade request that arrives with the end of the client's stream
-//     (a close_notify; on kqueue a bare FIN too) still gets its switching
+//     (a close_notify; on kqueue and IOCP a bare FIN too) still gets its switching
 //     response, and the response pipelined before it;
 //   * event_loop.conn_id (vanilla#350): one id per connection, in its
 //     requests and their continuations, and another for the next one.
@@ -37,8 +38,8 @@
 // .suspend, park deadlines, several requests on one fd, a parked request's
 // client, on_worker_start, takeover and push, conn_id, a .close, streamed
 // uploads and Expect: 100-continue. File regions (core.queue_file) are the
-// epoll worker's only (the kqueue worker refuses one on HTTPS), so their
-// cases are test_epoll_* alone.
+// epoll and IOCP workers' (the kqueue worker refuses one on HTTPS), so their
+// cases are test_epoll_* and test_iocp_* alone.
 //
 //   v -cc gcc -d vanilla_tls test tests/tls_async_test.v
 //
@@ -53,6 +54,7 @@ import core
 import tls
 import sync
 import sync.stdatomic
+import testkit
 import vtest
 
 $if linux {
@@ -60,6 +62,7 @@ $if linux {
 	#include <sys/timerfd.h>
 }
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/tcp.h>
@@ -345,9 +348,12 @@ fn ta_file() ! {
 	path := os.join_path(os.temp_dir(), 'vanilla_tls_async_${os.getpid()}.bin')
 	os.write_file(path, '')!
 	os.truncate(path, u64(ta_file_len))!
-	f := os.open(path)!
-	os.rm(path) or {}
-	stdatomic.store_i64(&s.file_fd, i64(f.fd))
+	fd := C.open(&char(path.str), C.O_RDONLY)
+	testkit.remove_open(path, fd)!
+	if fd < 0 {
+		return error('cannot open ${path}')
+	}
+	stdatomic.store_i64(&s.file_fd, i64(fd))
 }
 
 // ta_slow_dial is ta_dial with the client's receive buffer pinned small, so a
@@ -363,8 +369,19 @@ fn ta_slow_dial(port int) !&openssl.SSLConn {
 // they reach the server in the same segment. On Linux they are corked. On
 // macOS the cork is TCP_NOPUSH, and clearing it sends nothing (what it holds
 // would wait for a timer): `last`, written after it is cleared, carries
-// `first` along.
-fn ta_write_together(mut c openssl.SSLConn, first []u8, last []u8) ! {
+// `first` along. Windows has no cork: the one worker is in another
+// connection's GET /nap meanwhile, and finds both when it next looks.
+fn ta_write_together(port int, mut c openssl.SSLConn, first []u8, last []u8) ! {
+	$if windows {
+		mut busy := ta_dial(port)!
+		busy.write_string('GET /nap HTTP/1.1\r\nHost: x\r\n\r\n')!
+		time.sleep(ta_nap / 3) // the worker is in the nap
+		c.write(first)!
+		c.write(last)!
+		ta_read_n(mut busy, ta_ok.len)
+		busy.shutdown() or {}
+		return
+	}
 	mut v := 1
 	$if macos {
 		C.setsockopt(c.handle, C.IPPROTO_TCP, C.TCP_NOPUSH, &v, sizeof(v))
@@ -372,7 +389,7 @@ fn ta_write_together(mut c openssl.SSLConn, first []u8, last []u8) ! {
 		v = 0
 		C.setsockopt(c.handle, C.IPPROTO_TCP, C.TCP_NOPUSH, &v, sizeof(v))
 		c.write(last)!
-	} $else {
+	} $else $if !windows {
 		C.setsockopt(c.handle, C.IPPROTO_TCP, C.TCP_CORK, &v, sizeof(v))
 		c.write(first)!
 		c.write(last)!
@@ -844,6 +861,39 @@ fn check_tls_parked_then_two_records_then_fin(backend server.IOBackend) ! {
 	}
 }
 
+// A request in a TLS record of its own right behind one that parks, both there
+// when the worker looks (it was busy in another connection's handler): the
+// session takes both from the socket at once, and the second stays inside it
+// while the first is parked. Nothing more arrives, so nothing tells the worker
+// of it: once the park ends it must ask the session, or the request waits for
+// ever.
+fn check_tls_record_behind_a_parked_request(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_dial(h.port())!
+		mut busy := ta_dial(h.port())!
+		busy.write_string('GET /nap HTTP/1.1\r\nHost: x\r\n\r\n')!
+		time.sleep(ta_nap / 3) // the worker is in the nap
+		c.write_string('GET /wait HTTP/1.1\r\nHost: x\r\n\r\n')!
+		c.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		napped := ta_read_n(mut busy, ta_ok.len) // the nap is over
+		time.sleep(50 * time.millisecond) // parked
+		mut s := unsafe { ta }
+		one := u8(1)
+		C.vanilla_write(int(stdatomic.load_i64(&s.wait_w)), &one, 1) // the park ends
+		sw := time.new_stopwatch()
+		got := ta_read_n(mut c, ta_waited.len + ta_ok.len)
+		elapsed := sw.elapsed().milliseconds()
+		c.shutdown() or {}
+		busy.shutdown() or {}
+		h.stop()
+		ta_close_wait()
+		assert napped == ta_ok, 'ktls=${ktls}: got ${napped}'
+		assert got == ta_waited + ta_ok, 'ktls=${ktls}: got ${got}'
+		assert elapsed < 3000, 'ktls=${ktls}: took ${elapsed}ms'
+	}
+}
+
 // The last bytes of a streamed upload in a TLS record of their own, sent
 // with the short record before it: the session takes both from the socket in
 // one read, hands out the first, and the read of it comes back short. That
@@ -864,7 +914,7 @@ fn check_tls_upload_tail_in_its_own_record(backend server.IOBackend) ! {
 		}
 		time.sleep(100 * time.millisecond) // the worker has drained it all
 		sw := time.new_stopwatch()
-		ta_write_together(mut c, chunk[..ta_tail_first], chunk[..ta_tail_last])!
+		ta_write_together(h.port(), mut c, chunk[..ta_tail_first], chunk[..ta_tail_last])!
 		got := ta_read_n(mut c, ta_up.len)
 		elapsed := sw.elapsed().milliseconds()
 		c.shutdown() or {}
@@ -1411,5 +1461,133 @@ fn test_kqueue_tls_upload_tail_in_its_own_record() ! {
 fn test_epoll_tls_upload_tail_in_its_own_record() ! {
 	$if linux {
 		check_tls_upload_tail_in_its_own_record(.epoll)!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_tls_suspend_answers_and_pipelined_requests_follow() ! {
+	$if windows {
+		check_tls_suspend_answers_and_pipelined_requests_follow(.iocp)!
+	}
+}
+
+fn test_iocp_tls_park_deadline_answers_504() ! {
+	$if windows {
+		check_tls_park_deadline_answers_504(.iocp)!
+	}
+}
+
+fn test_iocp_tls_requests_parked_on_one_fd() ! {
+	$if windows {
+		check_tls_requests_parked_on_one_fd(.iocp)!
+	}
+}
+
+fn test_iocp_tls_file_body_behind_a_resumed_request() ! {
+	$if windows {
+		check_tls_file_body_behind_a_resumed_request(.iocp)!
+	}
+}
+
+fn test_iocp_tls_parked_client_close_is_noticed() ! {
+	$if windows {
+		check_tls_parked_client_close_is_noticed(.iocp)!
+	}
+}
+
+fn test_iocp_tls_on_worker_start_timer_ticks() ! {
+	$if windows {
+		check_tls_on_worker_start_timer_ticks(.iocp)!
+	}
+}
+
+fn test_iocp_tls_parked_then_pipelined_then_fin() ! {
+	$if windows {
+		check_tls_parked_then_pipelined_then_fin(.iocp)!
+	}
+}
+
+fn test_iocp_tls_expect_100_after_park() ! {
+	$if windows {
+		check_tls_expect_100_after_park(.iocp)!
+	}
+}
+
+fn test_iocp_tls_takeover_and_push() ! {
+	$if windows {
+		check_tls_takeover_and_push(.iocp)!
+	}
+}
+
+fn test_iocp_tls_taken_over_client_close_is_noticed() ! {
+	$if windows {
+		check_tls_taken_over_client_close_is_noticed(.iocp)!
+	}
+}
+
+fn test_iocp_tls_upgrade_with_end_of_stream() ! {
+	$if windows {
+		check_tls_upgrade_with_end_of_stream(.iocp, true)!
+	}
+}
+
+fn test_iocp_tls_conn_id_names_the_connection() ! {
+	$if windows {
+		check_tls_conn_id_names_the_connection(.iocp)!
+	}
+}
+
+fn test_iocp_tls_close_sends_everything() ! {
+	$if windows {
+		check_tls_close_sends_everything(.iocp)!
+	}
+}
+
+fn test_iocp_tls_large_upload_and_expect_100() ! {
+	$if windows {
+		check_tls_large_upload_and_expect_100(.iocp)!
+	}
+}
+
+fn test_iocp_tls_parked_then_two_records_then_fin() ! {
+	$if windows {
+		check_tls_parked_then_two_records_then_fin(.iocp)!
+	}
+}
+
+fn test_iocp_tls_upload_tail_in_its_own_record() ! {
+	$if windows {
+		check_tls_upload_tail_in_its_own_record(.iocp)!
+	}
+}
+
+fn test_iocp_tls_expect_100_behind_held_file() ! {
+	$if windows {
+		check_tls_expect_100_behind_held_file(.iocp)!
+	}
+}
+
+fn test_iocp_tls_held_request_has_no_read_deadline() ! {
+	$if windows {
+		check_tls_held_request_has_no_read_deadline(.iocp)!
+	}
+}
+
+fn test_kqueue_tls_record_behind_a_parked_request() ! {
+	$if macos {
+		check_tls_record_behind_a_parked_request(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_epoll_tls_record_behind_a_parked_request() ! {
+	$if linux {
+		check_tls_record_behind_a_parked_request(.epoll)!
+	}
+}
+
+fn test_iocp_tls_record_behind_a_parked_request() ! {
+	$if windows {
+		check_tls_record_behind_a_parked_request(.iocp)!
 	}
 }

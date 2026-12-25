@@ -495,7 +495,7 @@ fn (mut x Exchange) retry(mut el core.EventLoop, cont core.WakeFn, payload voidp
 fn (mut x Exchange) park(write bool, mut el core.EventLoop, cont core.WakeFn, payload voidptr) Poll {
 	el.watch_fd_persistent(x.fd, if write { .writable } else { .readable }, cont, payload)
 	if el.last_watched != x.fd {
-		return x.fail(.invalid) // this worker cannot park a request (the poll and IOCP workers)
+		return x.fail(.invalid) // this worker cannot park a request (the poll worker)
 	}
 	x.pool.due(x.deadline)
 	return .pending

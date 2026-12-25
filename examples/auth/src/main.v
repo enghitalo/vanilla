@@ -41,7 +41,7 @@ module main
 //     epoll/kqueue it is OFFLOADED to a bounded per-worker pool and the
 //     connection is PARKED (.suspend), so the worker is never blocked by a
 //     login — a burst of logins cannot head-of-line-block other connections
-//     (see offload_nix.c.v). Still rate-limit logins to bound CPU/memory.
+//     (see offload.v). Still rate-limit logins to bound CPU/memory.
 //     argon2's 64 MiB and the password copy that crosses .suspend are its only
 //     allocations: minting and framing the token allocate nothing.
 //   - `/protected` and `/service` run PER REQUEST and allocate NOTHING
@@ -113,7 +113,7 @@ mut:
 	// jwt_payload_b64_max chars: that decodes to at most 3/4 as many bytes, and
 	// the decoder writes up to 3 bytes beyond what it returns (4 for every 3).
 	payload [jwt_payload_b64_max]u8
-	pool    &HashPool // the argon2 offload pool (offload_nix.c.v); nil where logins verify inline
+	pool    &HashPool // the argon2 offload pool (offload.v); nil in the unit tests, where logins verify inline
 }
 
 // new_auth_state keys the HMAC (two SHA-256 blocks) and allocates the digests;
@@ -425,10 +425,10 @@ fn handle(req_buffer []u8, mut out []u8, _client_fd int, worker_state voidptr, m
 		// for the whole span, head-of-line-blocking every other connection the
 		// worker is holding. Instead we OFFLOAD the verify to a bounded per-worker
 		// pool and PARK the connection (.suspend): the worker keeps serving others
-		// and resumes this one (token_done) once the verdict is ready. Offload is
-		// epoll/kqueue only, and only when a pool exists — the unit test calls
-		// handle() with worker_state == nil and reads the response on return, so
-		// that path stays synchronous. See offload_nix.c.v.
+		// and resumes this one (token_done) once the verdict is ready. Only when a
+		// pool exists: the unit test calls handle() with worker_state == nil and
+		// reads the response on return, so that path stays synchronous. See
+		// offload.v.
 		if !slice_eq(req_buffer, req.method, 'POST') {
 			core.append_str(mut out, resp_405)
 			return .done
@@ -439,20 +439,18 @@ fn handle(req_buffer []u8, mut out []u8, _client_fd int, worker_state voidptr, m
 		}
 		password := unsafe { (&req_buffer[req.body.start]).vbytes(req.body.len) } // view
 		mut st := auth_state(worker_state)
-		$if !windows {
-			if st.pool != unsafe { nil } {
-				// try_offload copies the password OUT of the request buffer (the
-				// view dies at .suspend), queues the verify on the pool, and arms
-				// the resume on the pipe the pool signals.
-				if try_offload(st.pool, password, mut event_loop) {
-					return .suspend
-				}
-				core.append_str(mut out, resp_503) // pool saturated: shed load rather than block the worker
-				return .done
+		if st.pool != unsafe { nil } {
+			// try_offload copies the password OUT of the request buffer (the
+			// view dies at .suspend), queues the verify on the pool, and arms
+			// the resume on the pipe the pool signals.
+			if try_offload(st.pool, password, mut event_loop) {
+				return .suspend
 			}
+			core.append_str(mut out, resp_503) // pool saturated: shed load rather than block the worker
+			return .done
 		}
-		// Fallback — synchronous verify on this worker. Taken by the unit test
-		// (nil worker_state) and by any backend with no watch reactor (IOCP).
+		// Fallback — synchronous verify on this worker, in the unit test (nil
+		// worker_state).
 		if !verify_password(password, demo_password_phc) {
 			core.append_str(mut out, resp_401)
 			return .done
@@ -510,8 +508,7 @@ fn main() {
 		io_multiplexing: backend
 		handler:         handle
 		// Per-worker AuthState: the keyed HMAC and API-key digest every request
-		// reuses, plus the argon2 offload pool (real on epoll/kqueue; none on
-		// Windows, where handle falls back to a synchronous verify).
+		// reuses, plus the argon2 offload pool.
 		make_state:      make_auth_state
 	})!
 	println('Auth demo on http://localhost:3000/')

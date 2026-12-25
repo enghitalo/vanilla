@@ -16,7 +16,7 @@
 // message, bounded by a deadline". Connecting is just `net.dial_tcp` and counting
 // occurrences is `string.count`, so those are used inline at the call sites rather
 // than wrapped here. Tests that dial raw fds through `transport` instead of
-// TcpConn use the fd_* family in fd_nix.c.v (same deadline discipline, raw
+// TcpConn use the fd_* family in fd.c.v (same deadline discipline, raw
 // poll(2) — still no vanilla imports).
 module testkit
 
