@@ -433,20 +433,16 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 					// — by the runtime or the app — and its number reused).
 					// Routed on, it would run the new owner's continuation with
 					// the old mask: "your fd hung up", or a read of an fd that is
-					// not ready.
+					// not ready. Or fd is a connection whose request parked on its
+					// own socket earlier in this batch (#440, #449): the watch's
+					// MOD looked at the socket again, so what is ready for it comes
+					// with the next wait, and what is not is served when the watch
+					// ends.
 					continue
 				}
 				if !epoll.event_tagged(events[i]) {
 					on_watch_ready(handler, mut reactor, epoll_fd, fd, ev, limits, counter,
 						active_conns, mut st, state)
-					continue
-				}
-				if reactor.watches[fd].client_fd == fd && reactor.watches[fd].queue.len == 0 {
-					// The connection's own event, collected before a request of it
-					// parked on its own socket, earlier in this batch (#440). The
-					// watch's MOD looked at the socket again: what is ready for it
-					// comes with the next wait, and what is not is served when the
-					// watch ends.
 					continue
 				}
 				// A registration of the accept thread's: a watch's never carries
