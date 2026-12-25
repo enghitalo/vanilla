@@ -754,13 +754,12 @@ fn test_epoll_shutdown_waits_for_pipelined_parks() ! {
 }
 
 // --- io_uring -----------------------------------------------------------------
-// Self-skipping where io_uring_setup is blocked (sandboxed CI runners) or
-// VANILLA_NO_IOURING is set, like every io_uring e2e test.
+// Skipped where the backend cannot run (vtest.iouring_ready), like every
+// io_uring e2e test.
 
 fn test_iouring_shutdown_waits_for_running() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_shutdown_waits_for_running(.io_uring)!
@@ -769,8 +768,7 @@ fn test_iouring_shutdown_waits_for_running() ! {
 
 fn test_iouring_shutdown_waits_for_slow_reader() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_shutdown_waits_for_slow_reader(.io_uring, sd_big_req)!
@@ -779,8 +777,7 @@ fn test_iouring_shutdown_waits_for_slow_reader() ! {
 
 fn test_iouring_shutdown_grace_bounds_unread() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_shutdown_grace_bounds_unread(.io_uring, sd_big_req)!
@@ -789,8 +786,7 @@ fn test_iouring_shutdown_grace_bounds_unread() ! {
 
 fn test_iouring_shutdown_waits_for_parked() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_shutdown_waits_for_parked(.io_uring)!
@@ -799,8 +795,7 @@ fn test_iouring_shutdown_waits_for_parked() ! {
 
 fn test_iouring_shutdown_grace_bounds_parked() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_shutdown_grace_bounds_parked(.io_uring)!
@@ -809,8 +804,7 @@ fn test_iouring_shutdown_grace_bounds_parked() ! {
 
 fn test_iouring_shutdown_after_parked_client_left() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_shutdown_after_parked_client_left(.io_uring, sd_delay_req, 4000)!
@@ -819,8 +813,7 @@ fn test_iouring_shutdown_after_parked_client_left() ! {
 
 fn test_iouring_shutdown_waits_for_reparked_chain() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_shutdown_waits_for_reparked_chain(.io_uring)!
@@ -829,8 +822,7 @@ fn test_iouring_shutdown_waits_for_reparked_chain() ! {
 
 fn test_iouring_shutdown_waits_for_pipelined_parks() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_shutdown_waits_for_pipelined_parks(.io_uring)!

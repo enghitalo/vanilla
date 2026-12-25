@@ -14,7 +14,7 @@
 // every backend), so each behaviour is written ONCE as a check_*(backend)
 // helper and invoked per backend: epoll and io_uring under $if linux (those
 // enum values exist only there; io_uring additionally self-skips at runtime
-// where io_uring_setup is sandboxed, e.g. GitHub's hosted runners), iocp under
+// where io_uring_setup is sandboxed, e.g. Docker's default), iocp under
 // $if windows, kqueue under $if macos. On other platforms every test is a
 // no-op.
 //
@@ -1444,9 +1444,9 @@ fn check_graceful_shutdown(backend server.IOBackend) ! {
 //
 // Each io_uring test compiles only on Linux ($if linux — the .io_uring enum
 // value is Linux-only) AND self-skips at runtime when io_uring_setup is
-// blocked (true of GitHub's hosted runners under seccomp). io_uring allows one
-// live ring per process: tests run sequentially and every check fully stops
-// its server before returning (drive() does; the start() checks defer stop()).
+// blocked. Tests run one after another, and every check stops its server before
+// it returns (drive() does; the start() checks defer stop()), which gives the
+// rings back.
 
 fn test_iouring_large_upload_drain() ! {
 	$if linux {

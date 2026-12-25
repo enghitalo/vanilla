@@ -17,9 +17,9 @@ fn handle_request(req_buffer []u8, mut out []u8, client_fd int, worker_state voi
 // epoll otherwise; elsewhere the platform's only backend (kqueue on macOS, IOCP
 // on Windows). iou_unavailable_reason sets up one small ring per worker the
 // server will spawn, so a kernel without io_uring, kernel.io_uring_disabled,
-// a seccomp policy that denies io_uring_setup (Docker's default, GitHub's
-// hosted runners), VANILLA_NO_IOURING or a memlock limit too small for even the
-// smallest rings all fall back here instead of failing at startup.
+// a seccomp policy that denies io_uring_setup (Docker's default),
+// VANILLA_NO_IOURING or a memlock limit too small for even the smallest rings
+// all fall back here instead of failing at startup.
 fn pick_backend() server.IOBackend {
 	$if linux {
 		why := server.iou_unavailable_reason()

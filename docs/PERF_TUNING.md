@@ -374,11 +374,11 @@ huge pages are `always`, RSS moves in 2 MiB steps with no allocation at all
   `EPERM`.
 - **Containers and sandboxes.** The default seccomp profiles of Docker (since
   25.0, [moby#46762](https://github.com/moby/moby/pull/46762)), containerd and
-  Podman block the `io_uring_*` syscalls, and so do GitHub's hosted runners.
-  Run epoll there, or allow the three syscalls in a custom profile.
+  Podman block the `io_uring_*` syscalls. Run epoll there, or allow the three
+  syscalls in a custom profile.
 - **`VANILLA_NO_IOURING`** (any value) makes `server.iou_backend_available()`
-  return false. The test suites skip their io_uring cases on it, and CI sets
-  it on hosted runners. It does nothing unless your `main` chooses the
+  return false. The test suites skip their io_uring cases on it, and most CI
+  jobs set it. It does nothing unless your `main` chooses the
   backend through that call.
 - **`VANILLA_REQUIRE_IOURING`** (any value) is the opposite switch, for the
   test suites only: an io_uring case that cannot run fails, with the reason,

@@ -173,20 +173,27 @@ fn test_abi_constants_match_the_kernel_header() {
 const setup_flag_sets = [setup_single_issuer | setup_defer_taskrun,
 	setup_single_issuer | setup_coop_taskrun, u32(0)]
 
+// skip says why a check does not run, and fails it where VANILLA_REQUIRE_IOURING
+// is set: there, none may pass without having run.
+fn skip(why string) {
+	eprintln('skip: ${why}')
+	assert os.getenv('VANILLA_REQUIRE_IOURING') == '', why
+}
+
 // new_test_ring sets a small ring up, or returns none (saying why) where
 // io_uring is unavailable: a sandboxed runner, a kernel without that flag
-// combination, or the VANILLA_NO_IOURING kill-switch CI sets on hosted runners.
+// combination, or the VANILLA_NO_IOURING kill-switch that most CI jobs set.
 // with_sq_array skips queue_init's IORING_SETUP_NO_SQARRAY attempt, so the
 // SQ index array path runs on kernels that support both.
 fn new_test_ring(flags u32, with_sq_array bool) ?Ring {
 	if os.getenv('VANILLA_NO_IOURING') != '' {
-		eprintln('skip: VANILLA_NO_IOURING is set')
+		skip('VANILLA_NO_IOURING is set')
 		return none
 	}
 	mut r := Ring{}
 	ret := if with_sq_array { setup_ring(8, &r, flags) } else { queue_init(8, &r, flags) }
 	if ret != 0 {
-		eprintln('skip: io_uring_setup(flags=0x${flags:x}) failed: ${ret}')
+		skip('io_uring_setup(flags=0x${flags:x}) failed: ${ret}')
 		return none
 	}
 	return r
@@ -408,7 +415,7 @@ fn test_registered_ring_fd_is_used_for_enter() {
 	}
 	ret := register_ring_fd(&r)
 	if ret < 0 {
-		eprintln('skip: register_ring_fd failed: ${ret} (kernel < 5.18)')
+		skip('register_ring_fd failed: ${ret} (kernel < 5.18)')
 		return
 	}
 	assert ret == 1
@@ -439,9 +446,6 @@ fn test_queue_exit_closes_the_ring() {
 }
 
 fn test_io_uring_available_for_holds_all_probe_rings() {
-	if os.getenv('VANILLA_NO_IOURING') != '' {
-		return
-	}
 	mut r := new_test_ring(0, false) or { return }
 	queue_exit(&r)
 	assert io_uring_available_for(4)

@@ -71,9 +71,7 @@ jobs:
     # fail) and TSan slows every memory access down: this is the backstop.
     timeout-minutes: 30
     env:
-      # The repo's kill-switch for hosted runners whose per-worker io_uring
-      # ring init fails after a passing probe (see poll_backend.yml). io_uring
-      # is not this job's subject: only the epoll checks run.
+      # io_uring is not this job's subject: only the epoll checks run.
       VANILLA_NO_IOURING: '1'
       # Keep going after the first report, so the log shows every race.
       VRACE: 'halt_on_error=0'

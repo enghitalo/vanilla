@@ -61,14 +61,8 @@ jobs:
       # The whole behaviour suite (pipelining, split framing, max_connections,
       # read timeout, connection reaping, large-body drain, half-close,
       # 100-continue, graceful shutdown) runs against .poll via the $if vanilla_poll ? test fns, with
-      # the epoll checks as the in-binary control group. VANILLA_NO_IOURING is
-      # the repo's own kill-switch for exactly this host class (see
-      # iou_backend_available): hosted runners cap io_uring so a probe that
-      # passes at time T still sees worker N's ring init fail a moment later
-      # ("io_uring_queue_init_params failed for all ring entry/flag
-      # combinations" — runs 1 and 2 of this job, in both the parallel-binary
-      # and single-binary shapes). io_uring is not this job's subject; its
-      # coverage gates in conformance_h1spec.yml.
+      # the epoll checks as the in-binary control group. VANILLA_NO_IOURING:
+      # io_uring is not this job's subject, io_uring_backend.yml runs its tests.
       - name: Behaviour suite with the poll reactor
         shell: bash
         env:

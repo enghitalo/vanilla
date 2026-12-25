@@ -8,9 +8,9 @@
 // on a worker thread, which made every io_uring_submit_and_wait fail.
 //
 // io_uring is Linux-only AND requires the io_uring_setup syscall to be
-// permitted by the sandbox. GitHub's hosted runners deny it under seccomp, so
-// both tests SELF-SKIP via vtest.iouring_ready() instead of
-// aborting (and fail there under VANILLA_REQUIRE_IOURING=1). The backend runs one live ring per process: drive() fully stops
+// permitted by the sandbox. Where it is denied both tests SELF-SKIP via
+// vtest.iouring_ready() instead of aborting (and fail under
+// VANILLA_REQUIRE_IOURING=1). The backend runs one live ring per process: drive() fully stops
 // each server (shutdown drain included) before returning, so the sequential
 // tests in this binary never overlap rings. The pure multishot-accept
 // kernel-gate test (release-string parsing, no sockets) stays in
