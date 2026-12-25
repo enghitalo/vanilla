@@ -75,7 +75,7 @@ fn stale_slot(mut r Reactor, mut st PlainState, ep int, p int, c int, d int) &Co
 	assert w.last_watched == p
 	mut cs := state_create(mut st, c)
 	park_conn(mut st, mut cs, c, p, -1)
-	r.reactor_watch(p, d, old_cont, voidptr(u64(2)))
+	r.reactor_watch(p, d, old_cont, voidptr(u64(2)), u32(C.EPOLLIN))
 	r.reactor_mark_dead(p, d)
 	assert r.watches[p].queue.len == 2 && r.watches[p].queue[1].dead
 	other, other_peer := socket_pair() // before the close, so that it does not take p
@@ -250,4 +250,9 @@ fn test_mailbox_eventfd_on_the_number_of_a_closed_watch_fd_retires_its_slot() {
 		return
 	}
 	assert !r.watches[l].active, "the closed watch fd's slot would get the mailbox's wakes"
+	// Nor does a queue that was on the number register it for its next head.
+	r.reactor_watch(l, t, old_cont, unsafe { nil }, u32(C.EPOLLOUT))
+	before := registered_events(ep, l)
+	assert !r.register_head(ep, l, u32(C.EPOLLOUT))
+	assert registered_events(ep, l) == before
 }
