@@ -87,15 +87,21 @@ fn (l &Listeners) close() {
 	stdatomic.store_i64(&l.state, listener_closed)
 }
 
+// is_shut reports whether shut was called: nothing more is to be accepted.
+pub fn (l &Listeners) is_shut() bool {
+	return stdatomic.load_i64(&l.state) >= listener_shut
+}
+
 // released reports whether the listeners are closed, so their numbers are free.
 pub fn (l &Listeners) released() bool {
 	return stdatomic.load_i64(&l.state) == listener_closed
 }
 
-// listener_id tells a listener from what may have its number later: 0 for
-// anything but a socket that could be one. On Linux it is the kernel's cookie, which no other
-// socket ever has. Elsewhere, a hash of the address it listens on: an accepted
-// connection, which may have the same one (AF_UNIX), has a peer.
+// listener_id tells a listener from what may have its number later; 0 is no
+// socket. On Linux it is the kernel's cookie, which no other socket ever has.
+// Elsewhere it is a hash of the address it listens on, so another listener on
+// that very address is not told apart. An accepted connection, which may have
+// the same one (AF_UNIX), has a peer: 0.
 fn listener_id(fd int) u64 {
 	$if linux {
 		mut cookie := u64(0)

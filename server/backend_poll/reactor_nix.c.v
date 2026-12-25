@@ -738,11 +738,13 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 		mut idx := 1
 		if w.accepting {
 			rl := w.pfds[1].revents
-			if rl & (poll.pollnval | poll.pollhup | poll.pollerr) != 0 {
+			if rl & (poll.pollnval | poll.pollhup | poll.pollerr) != 0
+				|| (rl != 0 && listener.owner.is_shut()) {
 				// Server.drain() shut the listener down, and Linux flags that on
 				// EVERY worker. Not every OS does (macOS: ENOTCONN, and it goes on
-				// accepting): a port to one needs its own wake here. Stop
-				// accepting; drain what's live.
+				// accepting): a port to one needs its own wake here. Shut with no
+				// flag: another server's listener has the number. Stop accepting;
+				// drain what's live.
 				w.stop_accepting(mut listener)
 			} else if rl & poll.pollin != 0 {
 				// EAGAIN-tolerant accept burst: every worker may wake for the
