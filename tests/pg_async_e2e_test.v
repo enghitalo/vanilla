@@ -289,9 +289,10 @@ fn check_redial_does_not_wait_for_the_resolver(backend server.IOBackend) ! {
 		database: 'vanilla'
 		resolve:  fn [l] (host string, port int) []transport.Addr {
 			stdatomic.add_i64(&l.calls, 1)
-			slow := stdatomic.load_i64(&l.slow_ms)
-			if slow > 0 {
-				time.sleep(time.Duration(slow) * time.millisecond)
+			// Slow: it ends when the test is done with it, or after slow_ms.
+			sw := time.new_stopwatch()
+			for sw.elapsed().milliseconds() < stdatomic.load_i64(&l.slow_ms) {
+				time.sleep(time.millisecond)
 			}
 			a := transport.ip_addr('127.0.0.1', int(stdatomic.load_i64(&l.port))) or { return [] }
 			return [a]
@@ -330,20 +331,23 @@ fn check_redial_does_not_wait_for_the_resolver(backend server.IOBackend) ! {
 	}])!
 	assert first.conns[0].frames[0].bytestr().starts_with('HTTP/1.1 200')
 	booted := stdatomic.load_i64(&l.calls)
-	stdatomic.store_i64(&l.slow_ms, 2000)
+	stdatomic.store_i64(&l.slow_ms, 10_000)
+	defer {
+		stdatomic.store_i64(&l.slow_ms, 0)
+	}
 	sw := time.new_stopwatch()
 	for sw.elapsed().milliseconds() < 2000 && stdatomic.load_i64(&l.calls) == booted {
 		time.sleep(time.millisecond)
 	}
 	assert stdatomic.load_i64(&l.calls) > booted, 'the resolver thread never looked up'
 	// Until 10 are answered, not for a fixed count: how many re-dials complete
-	// per request is the machine's load. The bound is for a pool that never
-	// comes back.
+	// per request is the machine's load. All of it while one lookup lasts, so a
+	// re-dial that waited for its end would not be answered.
 	mut worst := i64(0)
 	mut ok := 0
 	mut sent := 0
 	begin := time.new_stopwatch()
-	for ok < 10 && begin.elapsed().seconds() < 30 {
+	for ok < 10 && begin.elapsed().seconds() < 8 {
 		k := sent
 		sent++
 		t := time.new_stopwatch()
@@ -365,11 +369,11 @@ fn check_redial_does_not_wait_for_the_resolver(backend server.IOBackend) ! {
 			// connection whose FIN had not arrived yet (it costs that query).
 			assert got.starts_with('HTTP/1.1 503') || got.starts_with('HTTP/1.1 500'), 'request ${k}: ${got}'
 		}
-		time.sleep(5 * time.millisecond)
+		time.sleep(20 * time.millisecond) // vtest keeps every connection open
 	}
-	eprintln('${sent} requests over re-dials: ${ok} answered 200, the slowest in ${worst} ms, while each lookup takes 2000 ms')
+	eprintln('${sent} requests over re-dials: ${ok} answered 200, the slowest in ${worst} ms, while a lookup lasts')
 	// A worker that resolves holds a request for a whole lookup.
-	assert worst < 1500, 'a request waited ${worst} ms: the worker resolved'
+	assert worst < 5000, 'a request waited ${worst} ms: the worker resolved'
 	assert ok >= 10, 'the re-dials did not complete'
 	assert fake.stat('authenticated') >= ok // every query had a connection of its own
 }
