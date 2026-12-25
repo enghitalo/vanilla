@@ -440,8 +440,9 @@ fn se_check_work_in_every_state_is_cut(backend server.IOBackend) ! {
 	h.stop()
 }
 
+// The program closed a watched fd, and an accept got its number.
 fn test_a_watch_on_another_workers_client() ! {
-	$if linux {
+	$if !windows {
 		for backend in se_watch_lanes()! {
 			se_check_a_watch_on_another_workers_client(backend)!
 		}
@@ -456,7 +457,7 @@ fn se_check_a_watch_on_another_workers_client(backend server.IOBackend) ! {
 	mut peers := []int{}
 	mut clients := []int{}
 	mut taken := 0
-	for _ in 0 .. 16 {
+	for i in 0 .. 16 {
 		asker := se_client(h, '/')!
 		assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
 		clients << asker
@@ -469,11 +470,15 @@ fn se_check_a_watch_on_another_workers_client(backend server.IOBackend) ! {
 		assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
 		C.close(sv[0])
 		C.close(hole)
-		next := se_client(h, '/')! // takes the hole, and its accept the pair's
-		assert testkit.fd_read_until(next, 'ok', 5000).ends_with('ok')
+		// Takes the hole, and its accept the pair's. Every other one is silent: no
+		// worker hears of it.
+		next := se_client(h, if i % 2 == 0 { '/' } else { '' })!
+		if i % 2 == 0 {
+			assert testkit.fd_read_until(next, 'ok', 5000).ends_with('ok')
+		}
 		clients << next
-		target := os.readlink('/proc/self/fd/${sv[0]}') or { '' }
-		if next == hole && target.starts_with('socket:') {
+		assert se_wait(&h.server_ref().active_conns.n, clients.len)
+		if next == hole && socket.local_port(sv[0]) == h.port() {
 			taken++
 		}
 	}
@@ -515,6 +520,34 @@ fn test_a_watch_on_the_ports_udp_socket() ! {
 			assert !os.exists('/proc/self/fd/${udp}'), '${backend}: the watched socket is still open'
 			assert se_ended(c)
 			h.stop()
+		}
+	}
+}
+
+// It is not a connection of the server, though it is a unix socket too.
+fn test_a_watch_on_the_programs_own_listener() ! {
+	$if !windows {
+		for backend in se_watch_lanes()! {
+			path := os.join_path(os.temp_dir(), 'se_${os.getpid()}.sock')
+			own := socket.create_unix_server_socket(path + '2')!
+			mut st := &SeState{
+				pair: own
+			}
+			mut h := vtest.start(server.ServerConfig{
+				...se_config(st, backend)
+				unix_socket_path: path
+			})!
+			c := transport.dial_unix(path)!
+			assert testkit.fd_write_all(c, 'GET /watch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+			assert testkit.fd_read_until(c, 'ok', 5000).ends_with('ok')
+			silent := transport.dial_unix(path)!
+			assert se_wait(&h.server_ref().active_conns.n, 2)
+			assert h.server_ref().shutdown(50)
+			assert C.fcntl(own, C.F_GETFD, 0) < 0, '${backend}: the watched listener is still open'
+			assert se_ended(c)
+			assert se_ended(silent), '${backend}: a client was left open'
+			h.stop()
+			os.rm(path + '2')!
 		}
 	}
 }

@@ -46,7 +46,8 @@ fn new_stoppable_kqueue() int {
 // kq_signal_stop wakes the thread in run() for its part of drain() (shutdown(2)
 // does nothing to a listener on macOS) and of shutdown(). If run() was not
 // called yet there is none to wake, and it will look at `draining`. After the
-// end of run() the number is closed, or another file's: kevent(2) refuses that.
+// end of run() the number is closed, or another file's, which kevent(2) refuses, or
+// another server's kqueue, whose thread looks and goes on.
 fn kq_signal_stop(drain_fd &core.Counter) {
 	kq := int(stdatomic.load_i64(&drain_fd.n)) - 1
 	if kq >= 0 {
@@ -108,15 +109,20 @@ fn (w &KqWorker) is_unseen(fd int) bool {
 		|| kind != C.SOCK_STREAM {
 		return false
 	}
-	if w.listen_port != 0 {
+	mut listening := i32(0)
+	len = 4
+	if C.getsockopt(fd, C.SOL_SOCKET, C.SO_ACCEPTCONN, &listening, &len) != 0 || listening != 0 {
+		return false // the program's own listener
+	}
+	if w.listen_path == '' {
 		return socket.local_port(fd) == w.listen_port
 	}
 	// Accepted on a unix socket: it has the listener's path. sockaddr_un: a byte
 	// of length, one of family, the path.
 	mut name := [128]u8{}
-	len = 128
+	len = 127
 	return C.getsockname(fd, voidptr(&name[0]), &len) == 0 && int(name[1]) == C.AF_UNIX
-		&& name[2] != 0
+		&& unsafe { cstring_to_vstring(&char(&name[2])) } == w.listen_path
 }
 
 // cancel_all_waits gives every wait of a worker that ends its last call, for

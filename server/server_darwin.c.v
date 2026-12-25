@@ -167,7 +167,7 @@ pub fn run_kqueue_backend(srv Server, mut threads []thread) {
 		t := spawn process_kqueue_worker(worker_kqs[i], srv.handler, srv.make_state,
 			srv.on_worker_start, srv.limits, srv.inflight[i], srv.active_conns, srv.tls_config, mbox,
 			srv.push_watermark, srv.on_worker_stop,
-			if srv.unix_socket_path == '' { srv.port } else { 0 }, life)
+			srv.port, srv.unix_socket_path, life)
 		threads[i] = t
 		workers[i] = t
 	}

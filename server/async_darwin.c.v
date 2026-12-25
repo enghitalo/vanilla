@@ -191,7 +191,8 @@ mut:
 	inflight    &core.Counter = unsafe { nil }
 	active      &core.Counter = unsafe { nil }
 	life        &core.Counter = unsafe { nil } // Server.life: life_ending once shutdown() stopped the workers
-	listen_port int // the server's TCP port, 0 on a unix socket (is_unseen)
+	listen_port int    // where the server listens (is_unseen)
+	listen_path string // or its unix socket
 	tls_cfg     &tls.Config = unsafe { nil } // the server's TLS config, nil for plain HTTP: an HTTPS connection starts with its handshake (conn_for)
 	// A continuation that answers no one (a tombstone's, run_orphan; a
 	// clientless watch's, run_background) appends to scratch. A request-owned
@@ -259,7 +260,7 @@ mut:
 // fds (registered by the accept loop) and watched fds share this kqueue. Returns
 // once the server has stopped (stop_darwin.c.v).
 @[direct_array_access]
-fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int, on_worker_stop core.WorkerStopFn, listen_port int, life &core.Counter) {
+fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int, on_worker_stop core.WorkerStopFn, listen_port int, listen_path string, life &core.Counter) {
 	mut state := voidptr(unsafe { nil })
 	if make_state != unsafe { nil } {
 		state = make_state()
@@ -284,6 +285,7 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		tls_cfg:     tls_cfg
 		life:        life
 		listen_port: listen_port
+		listen_path: listen_path
 	}
 	if !w.init_push(mbox, push_watermark) {
 		C.perror(c'kevent mailbox')
