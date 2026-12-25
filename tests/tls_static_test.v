@@ -851,19 +851,19 @@ fn check_past_cap_file(backend server.IOBackend, ktls bool, pipelined int) ! {
 	assert accepted == 1, 'ktls=${ktls} pipelined=${pipelined}: ${accepted} hand-offs, want 1'
 }
 
-// ts_shutdown calls shutdown(grace_ms) and returns how long it blocked, in ms.
+// ts_shutdown calls drain(grace_ms) and returns how long it blocked, in ms.
 fn ts_shutdown(h &vtest.Harness, grace_ms int) i64 {
 	sw := time.new_stopwatch()
 	unsafe {
 		mut hm := &vtest.Harness(voidptr(h))
-		hm.server_ref().shutdown(grace_ms)
+		hm.server_ref().drain(grace_ms)
 	}
 	return sw.elapsed().milliseconds()
 }
 
-// Server.shutdown() waits for a body still going out over TLS (vanilla#422):
+// Server.drain() waits for a body still going out over TLS (vanilla#422):
 // the client starts to read 500 ms after the call and gets all of it; one that
-// never reads holds shutdown() for the grace, and no longer. Over plain HTTP:
+// never reads holds drain() for the grace, and no longer. Over plain HTTP:
 // tests/shutdown_drain_test.v.
 fn check_shutdown_waits_for_the_body(backend server.IOBackend, ktls bool) ! {
 	$if tinyc {
@@ -894,9 +894,9 @@ fn check_shutdown_waits_for_the_body(backend server.IOBackend, ktls bool) ! {
 	got += ts_read_n(mut c, want - got).len
 	waited := t.wait()
 	assert got == want, 'ktls=${ktls}: ${got} of ${want} bytes'
-	assert unread >= 250 && unread < 2000, 'ktls=${ktls}: shutdown(300) took ${unread} ms with a body nobody was reading'
-	assert waited >= 250, 'ktls=${ktls}: shutdown(5000) returned after ${waited} ms with the body still going out'
-	assert waited < 4500, 'ktls=${ktls}: shutdown(5000) waited ${waited} ms: the body kept its count after it was sent'
+	assert unread >= 250 && unread < 2000, 'ktls=${ktls}: drain(300) took ${unread} ms with a body nobody was reading'
+	assert waited >= 250, 'ktls=${ktls}: drain(5000) returned after ${waited} ms with the body still going out'
+	assert waited < 4500, 'ktls=${ktls}: drain(5000) waited ${waited} ms: the body kept its count after it was sent'
 }
 
 // A file replaced on disk (rename of a same-length file) is served on the

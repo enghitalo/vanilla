@@ -110,6 +110,7 @@ jobs:
         run: |
           failed=0
           for t in tests/close_flush_test.v tests/shutdown_drain_test.v \
+            tests/shutdown_ends_test.v \
             tests/listener_gone_test.v tests/listener_errors_test.v \
             tests/epoll_timeouts_test.v tests/chunked_trailer_test.v \
             tests/framing_ambiguity_test.v tests/uds_test.v; do

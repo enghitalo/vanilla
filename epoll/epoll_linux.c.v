@@ -1,5 +1,7 @@
 module epoll
 
+import os
+
 #include <errno.h>
 
 #include <sys/epoll.h>
@@ -45,6 +47,43 @@ pub fn event_fd(ev C.epoll_event) int {
 @[inline]
 pub fn event_tagged(ev C.epoll_event) bool {
 	return C.v_epoll_event_get_fd(&ev) & accept_tag != 0
+}
+
+// tagged_fds lists the fds in the epoll set whose registration is still the
+// accept thread's (add_fd_to_epoll_tagged). The kernel has no call for it: it
+// is read from /proc, so it is empty where /proc is not mounted. Cold: for the
+// end of a server.
+@[manualfree]
+pub fn tagged_fds(epoll_fd int) []int {
+	path := '/proc/self/fdinfo/${epoll_fd}'
+	info := os.read_file(path) or { '' }
+	mut fds := []int{}
+	// One line per fd: `tfd:        9 events: 80002019 data:         40000009 ...`
+	// data is the event's 64 bits in hex; its first int is the fd it stores.
+	for i := 0; i + 5 < info.len; i++ {
+		if unsafe { vmemcmp(info.str + i, c'data:', 5) } != 0 {
+			continue
+		}
+		i += 5
+		for i < info.len && info[i] == ` ` {
+			i++
+		}
+		mut data := u64(0)
+		for i < info.len && info[i].is_hex_digit() {
+			c := info[i]
+			data = data << 4 | u64(if c <= `9` { c - `0` } else { c - `a` + 10 })
+			i++
+		}
+		stored := int(unsafe { *(&i32(&data)) })
+		if stored & accept_tag != 0 {
+			fds << stored & (accept_tag - 1)
+		}
+	}
+	unsafe {
+		info.free()
+		path.free()
+	}
+	return fds
 }
 
 // Callbacks for epoll-driven IO events.

@@ -239,7 +239,7 @@ fn test_http2_graceful_shutdown_end_to_end() ! {
 			},
 		])!
 		assert sent.conns[0].connect_err == ''
-		h.server_ref().shutdown(5000)
+		h.server_ref().drain(5000)
 		out := h.wait(sent.group, fn (acc []u8) bool {
 			return false // until the server closes
 		})!

@@ -172,7 +172,7 @@ fn test_sse_tick_sizes_multi_digit_counters() {
 	assert out.bytestr() == '14\r\ndata: tick 10 of 5\n\n\r\n' + bye_and_end
 }
 
-// Server.shutdown() ends the body at once, with its `bye`; .closed has
+// Server.drain() ends the body at once, with its `bye`; .closed has
 // nothing to free.
 fn test_sse_tick_shutdown_and_closed() {
 	mut r := &Recorded{}
@@ -301,7 +301,7 @@ fn test_sse_stream_ends_and_the_connection_closes() ! {
 	assert out.active_after == 0
 }
 
-// Server.shutdown(grace) does not wait for the stream: the stream is not
+// Server.drain(grace) does not wait for the stream: the stream is not
 // parked, so the drain does not count it, and its wake fn gets .shutdown and
 // ends the body at once with its `bye`. The server has no push mailbox (posts
 // are off): .shutdown does not need one.
@@ -328,9 +328,9 @@ fn test_shutdown_ends_the_stream_early() ! {
 	])!
 	assert first.conns[0].connect_err == '', first.conns[0].connect_err
 	sw := time.new_stopwatch()
-	h.server_ref().shutdown(5000)
+	h.server_ref().drain(5000)
 	waited := sw.elapsed().milliseconds()
-	assert waited < 1000, 'the stream held shutdown(5000) for ${waited} ms'
+	assert waited < 1000, 'the stream held drain(5000) for ${waited} ms'
 	got := h.wait(first.group, stream_ended)!
 	c := got.conns[0]
 	assert !c.unmet, 'the stream did not end on shutdown: ${c.raw.bytestr()}'

@@ -1,16 +1,16 @@
-// Server.shutdown(grace_ms) drains requests PARKED on a watch (.suspend) — a
+// Server.drain(grace_ms) drains requests PARKED on a watch (.suspend) — a
 // DB query, a timer, an upstream call — not only the ones running at that
 // instant (issue #187). Before the fix, epoll held the in-flight count only
-// while a handler or continuation executed: shutdown(3000) with a request
+// while a handler or continuation executed: drain(3000) with a request
 // parked on an 800 ms timer returned after 0 ms, and in the documented
-// `shutdown(); exit(0)` flow that response was lost. Now a parked connection
+// `drain(); exit(0)` flow that response was lost. Now a parked connection
 // holds one count from its park until it resumes or closes.
 //
 // The checks, per backend (epoll; io_uring where io_uring_setup is allowed;
 // kqueue on macOS):
 //   * a handler still running is waited for (io_uring counted only posted
-//     sends, so shutdown() did not wait for it either);
-//   * shutdown() returns only once the parked response was written;
+//     sends, so drain() did not wait for it either);
+//   * drain() returns only once the parked response was written;
 //   * grace_ms still bounds the wait;
 //   * a park with an earlier deadline of its own (watch_fd_deadline, #200)
 //     holds it only until that deadline answers it (epoll: the only backend
@@ -21,7 +21,7 @@
 //     end and counted once;
 //   * a response still going out to a client that reads slowly is waited for,
 //     to its last byte, whether it is in the write buffer or a file region
-//     (core.queue_file); one that its client never reads holds shutdown() for
+//     (core.queue_file); one that its client never reads holds drain() for
 //     the grace and no longer; the connection does not count once it is idle
 //     (epoll and io_uring; kqueue, IOCP and poll do not wait for it yet, #422);
 //   * so is the reply to a streamed upload, held until the whole body came
@@ -88,7 +88,7 @@ const sd_pq_req = 'GET /pq HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const sd_pq_prefix = 'GET /pq '.bytes()
 const sd_pq_head = 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n'.bytes()
 
-// How long the slow reader leaves a /big* response alone during shutdown().
+// How long the slow reader leaves a /big* response alone during drain().
 const sd_slow_ms = 700
 
 // /busy runs for 800 ms on the worker before it answers (a synchronous slow
@@ -300,10 +300,10 @@ fn sd_reset_parks() {
 	stdatomic.store_i64(&r.n, 0)
 }
 
-// sd_shutdown calls shutdown(grace_ms) and returns how long it blocked, in ms.
+// sd_shutdown calls drain(grace_ms) and returns how long it blocked, in ms.
 fn sd_shutdown(mut h vtest.Harness, grace_ms int) i64 {
 	sw := time.new_stopwatch()
-	h.server_ref().shutdown(grace_ms)
+	h.server_ref().drain(grace_ms)
 	return sw.elapsed().milliseconds()
 }
 
@@ -319,7 +319,7 @@ fn sd_close_upstream() {
 }
 
 // check_shutdown_waits_for_parked is the issue's repro as asserts: one
-// request parked on an 800 ms timer, then shutdown(5000). It must block until
+// request parked on an 800 ms timer, then drain(5000). It must block until
 // the parked response is written (~800 ms), not return at once — and not wait
 // out the grace either: the count goes when the response does.
 fn check_shutdown_waits_for_parked(backend server.IOBackend) ! {
@@ -335,16 +335,16 @@ fn check_shutdown_waits_for_parked(backend server.IOBackend) ! {
 	parked := sd_until_parked(mut h, 1)
 	waited := sd_shutdown(mut h, 5000)
 	got := testkit.fd_read_until(fd, 'delayed', 2000)
-	assert waited >= sd_delay_ms - 300, '${backend}: shutdown(5000) returned after ${waited} ms with a request parked on an ${sd_delay_ms} ms timer'
+	assert waited >= sd_delay_ms - 300, '${backend}: drain(5000) returned after ${waited} ms with a request parked on an ${sd_delay_ms} ms timer'
 	assert got.contains('delayed'), '${backend}: the parked request was not answered: ${got}'
-	assert waited < 4000, '${backend}: shutdown(5000) waited ${waited} ms: the parked request kept its count after it was answered'
+	assert waited < 4000, '${backend}: drain(5000) waited ${waited} ms: the parked request kept its count after it was answered'
 	assert parked == 1, '${backend}: a request parked on a watch must count as in flight, the sum was ${parked}'
 	left := sd_until_inflight(mut h, 0)
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked after the parked request was answered'
 }
 
 // check_shutdown_waits_for_running: the baseline the parked checks build on,
-// on every backend — a handler still running when shutdown(5000) is called
+// on every backend — a handler still running when drain(5000) is called
 // (800 ms of synchronous work) is waited for, and answered.
 fn check_shutdown_waits_for_running(backend server.IOBackend) ! {
 	sd_reset_parks()
@@ -365,15 +365,15 @@ fn check_shutdown_waits_for_running(backend server.IOBackend) ! {
 	}
 	waited := sd_shutdown(mut h, 5000)
 	got := testkit.fd_read_until(fd, 'busy', 2000)
-	assert waited >= sd_busy_ms - 300, '${backend}: shutdown(5000) returned after ${waited} ms while an ${sd_busy_ms} ms handler was running'
+	assert waited >= sd_busy_ms - 300, '${backend}: drain(5000) returned after ${waited} ms while an ${sd_busy_ms} ms handler was running'
 	assert got.contains('busy'), '${backend}: the running request was not answered: ${got}'
-	assert waited < 4000, '${backend}: shutdown(5000) waited ${waited} ms: the request kept its count after it was answered'
+	assert waited < 4000, '${backend}: drain(5000) waited ${waited} ms: the request kept its count after it was answered'
 	left := sd_until_inflight(mut h, 0)
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked after the running request was answered'
 }
 
 // check_shutdown_grace_bounds_parked: a request parked for 5 s holds
-// shutdown(300) for its whole grace, and no longer.
+// drain(300) for its whole grace, and no longer.
 fn check_shutdown_grace_bounds_parked(backend server.IOBackend) ! {
 	sd_reset_parks()
 	mut h := vtest.start(sd_config(backend))!
@@ -386,13 +386,13 @@ fn check_shutdown_grace_bounds_parked(backend server.IOBackend) ! {
 	}
 	parked := sd_until_parked(mut h, 1)
 	waited := sd_shutdown(mut h, 300)
-	assert waited >= 250, '${backend}: shutdown(300) returned after ${waited} ms with a request parked for ${sd_long_ms} ms'
-	assert waited < 2500, '${backend}: shutdown(300) blocked ${waited} ms: the grace must bound the wait'
+	assert waited >= 250, '${backend}: drain(300) returned after ${waited} ms with a request parked for ${sd_long_ms} ms'
+	assert waited < 2500, '${backend}: drain(300) blocked ${waited} ms: the grace must bound the wait'
 	assert parked == 1, '${backend}: a request parked on a watch must count as in flight, the sum was ${parked}'
 }
 
 // check_shutdown_bounded_by_park_deadline (vanilla#200): a request parked on a
-// 5 s timer with a 300 ms deadline of its own. shutdown(5000) waits for the
+// 5 s timer with a 300 ms deadline of its own. drain(5000) waits for the
 // deadline, whose continuation answers 504, and not for the timer or the
 // grace. Epoll worker only: the other backends do not enforce park
 // deadlines.
@@ -410,15 +410,15 @@ fn check_shutdown_bounded_by_park_deadline(backend server.IOBackend) ! {
 	waited := sd_shutdown(mut h, 5000)
 	got := testkit.fd_read_until(fd, 'timeout', 2000)
 	assert got.contains('HTTP/1.1 504 '), '${backend}: the parked request did not get its timeout answer: ${got}'
-	assert waited < 2500, '${backend}: shutdown(5000) waited ${waited} ms for a park with a ${sd_dl_ms} ms deadline'
-	assert waited >= sd_dl_ms - 200, '${backend}: shutdown(5000) returned after ${waited} ms, before the ${sd_dl_ms} ms deadline answered'
+	assert waited < 2500, '${backend}: drain(5000) waited ${waited} ms for a park with a ${sd_dl_ms} ms deadline'
+	assert waited >= sd_dl_ms - 200, '${backend}: drain(5000) returned after ${waited} ms, before the ${sd_dl_ms} ms deadline answered'
 	assert parked == 1, '${backend}: a request parked on a watch must count as in flight, the sum was ${parked}'
 	left := sd_until_inflight(mut h, 0)
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked by a park that timed out'
 }
 
 // check_shutdown_after_parked_client_left: the client of a parked request
-// disconnects, then shutdown(5000). Its count must not be held until the
+// disconnects, then drain(5000). Its count must not be held until the
 // grace runs out. epoll tears the watch down when the client leaves, so the
 // count goes at once (req parks for 5 s, bound_ms is far below it). io_uring
 // arms no op on a parked client, so it learns of the hangup only when the
@@ -433,7 +433,7 @@ fn check_shutdown_after_parked_client_left(backend server.IOBackend, req []u8, b
 	parked := sd_until_parked(mut h, 1)
 	transport.close_fd(fd)
 	waited := sd_shutdown(mut h, 5000)
-	assert waited < bound_ms, '${backend}: shutdown(5000) blocked ${waited} ms after the parked client left: its count was not released'
+	assert waited < bound_ms, '${backend}: drain(5000) blocked ${waited} ms after the parked client left: its count was not released'
 	assert parked == 1, '${backend}: a request parked on a watch must count as in flight, the sum was ${parked}'
 	left := sd_until_inflight(mut h, 0)
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked by a parked client that left'
@@ -456,9 +456,9 @@ fn check_shutdown_waits_for_reparked_chain(backend server.IOBackend) ! {
 	waited := sd_shutdown(mut h, 5000)
 	got := testkit.fd_read_until(fd, 'chained', 2000)
 	chain_ms := sd_chain_steps * sd_chain_ms
-	assert waited >= chain_ms / 2, '${backend}: shutdown(5000) returned after ${waited} ms during a ${chain_ms} ms chain of parks'
+	assert waited >= chain_ms / 2, '${backend}: drain(5000) returned after ${waited} ms during a ${chain_ms} ms chain of parks'
 	assert got.contains('chained'), '${backend}: the chained request was not answered: ${got}'
-	assert waited < 4000, '${backend}: shutdown(5000) waited ${waited} ms: the chain was counted more than once'
+	assert waited < 4000, '${backend}: drain(5000) waited ${waited} ms: the chain was counted more than once'
 	assert parked == 1, '${backend}: a request parked on a watch must count as in flight, the sum was ${parked}'
 	left := sd_until_inflight(mut h, 0)
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked by a request that re-parked'
@@ -468,7 +468,7 @@ fn check_shutdown_waits_for_reparked_chain(backend server.IOBackend) ! {
 // one shared persistent fd (a pipelined pg connection: A heads its queue).
 // A disconnects: on epoll its slot becomes a tombstone and its count goes at
 // once; io_uring keeps it until A's result arrives. The "DB" answers all
-// three 300 ms after shutdown(5000) starts: shutdown must wait for B's and
+// three 300 ms after drain(5000) starts: shutdown must wait for B's and
 // C's responses (in order: A's result is never handed to them) and leave
 // nothing counted.
 fn check_shutdown_waits_for_pipelined_parks(backend server.IOBackend, hangup_seen bool) ! {
@@ -511,10 +511,10 @@ fn check_shutdown_waits_for_pipelined_parks(backend server.IOBackend, hangup_see
 	waited := sd_shutdown(mut h, 5000)
 	got_b := testkit.fd_read_until(b, '\r\n\r\n2', 2000)
 	got_c := testkit.fd_read_until(c, '\r\n\r\n3', 2000)
-	assert waited >= 150, '${backend}: shutdown(5000) returned after ${waited} ms with two requests queued on a pipelined fd'
+	assert waited >= 150, '${backend}: drain(5000) returned after ${waited} ms with two requests queued on a pipelined fd'
 	assert got_b.ends_with('\r\n\r\n2'), '${backend}: client B did not get its own result: ${got_b}'
 	assert got_c.ends_with('\r\n\r\n3'), '${backend}: client C did not get its own result: ${got_c}'
-	assert waited < 4000, '${backend}: shutdown(5000) waited ${waited} ms: a pipelined park kept its count after it was answered'
+	assert waited < 4000, '${backend}: drain(5000) waited ${waited} ms: a pipelined park kept its count after it was answered'
 	assert n1 == 1, '${backend}: client A must count as in flight once parked, the sum was ${n1}'
 	assert n2 == 2, '${backend}: client B must count once queued behind A, the sum was ${n2}'
 	assert n3 == 3, '${backend}: client C must count once queued behind B, the sum was ${n3}'
@@ -574,9 +574,9 @@ fn sd_read_big(fd int, after_ms int) int {
 }
 
 // check_shutdown_waits_for_slow_reader: a response larger than the sockets
-// hold, and a client that starts to read it sd_slow_ms after shutdown(8000).
-// shutdown() returns once the last byte left the worker, with the connection
-// idle: before that, `shutdown(); exit(0)` cut the response short.
+// hold, and a client that starts to read it sd_slow_ms after drain(8000).
+// drain() returns once the last byte left the worker, with the connection
+// idle: before that, `drain(); exit(0)` cut the response short.
 fn check_shutdown_waits_for_slow_reader(backend server.IOBackend, req []u8) ! {
 	sd_reset_parks()
 	mut f, path := sd_big_open()!
@@ -598,19 +598,19 @@ fn check_shutdown_waits_for_slow_reader(backend server.IOBackend, req []u8) ! {
 	waited := sd_shutdown(mut h, 8000)
 	got := reader.wait()
 	what := req.bytestr().all_before(' HTTP')
-	assert waited >= sd_slow_ms - 200, '${backend}, ${what}: shutdown(8000) returned after ${waited} ms with the response still going out'
+	assert waited >= sd_slow_ms - 200, '${backend}, ${what}: drain(8000) returned after ${waited} ms with the response still going out'
 	assert got == sd_big_head.len + sd_big_len, '${backend}, ${what}: ${got} good bytes of ${sd_big_head.len + sd_big_len}'
-	assert waited < 7000, '${backend}, ${what}: shutdown(8000) waited ${waited} ms: the response kept its count after it was sent'
+	assert waited < 7000, '${backend}, ${what}: drain(8000) waited ${waited} ms: the response kept its count after it was sent'
 	assert counted == 1, '${backend}, ${what}: a response still going out must count as in flight, the sum was ${counted}'
 	left := sd_until_inflight(mut h, 0)
 	assert left == 0, '${backend}, ${what}: ${left} in-flight count(s) leaked after the response was sent'
 	// The connection is open and idle, and holds nothing.
 	again := sd_shutdown(mut h, 5000)
-	assert again < 1000, '${backend}, ${what}: an idle connection held shutdown(5000) for ${again} ms'
+	assert again < 1000, '${backend}, ${what}: an idle connection held drain(5000) for ${again} ms'
 }
 
 // check_shutdown_grace_bounds_unread: a client that never reads its response
-// holds shutdown(500) for the grace, and no longer; its count goes with it.
+// holds drain(500) for the grace, and no longer; its count goes with it.
 fn check_shutdown_grace_bounds_unread(backend server.IOBackend, req []u8) ! {
 	sd_reset_parks()
 	mut f, path := sd_big_open()!
@@ -627,14 +627,14 @@ fn check_shutdown_grace_bounds_unread(backend server.IOBackend, req []u8) ! {
 	waited := sd_shutdown(mut h, 500)
 	transport.close_fd(fd)
 	left := sd_until_inflight(mut h, 0)
-	assert waited >= 450, '${backend}: shutdown(500) returned after ${waited} ms with a response nobody reads still going out'
-	assert waited < 2500, '${backend}: shutdown(500) waited ${waited} ms'
+	assert waited >= 450, '${backend}: drain(500) returned after ${waited} ms with a response nobody reads still going out'
+	assert waited < 2500, '${backend}: drain(500) waited ${waited} ms'
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked by a client that left without reading'
 }
 
 // check_shutdown_waits_for_a_streamed_upload: half of a large body is in, and
 // with it the handler's answer, which goes out only after the other half. The
-// client sends that sd_slow_ms after shutdown(8000), and gets its answer.
+// client sends that sd_slow_ms after drain(8000), and gets its answer.
 fn check_shutdown_waits_for_a_streamed_upload(backend server.IOBackend) ! {
 	sd_reset_parks()
 	mut h := vtest.start(sd_config(backend))!
@@ -656,9 +656,9 @@ fn check_shutdown_waits_for_a_streamed_upload(backend server.IOBackend) ! {
 	waited := sd_shutdown(mut h, 8000)
 	sent := sender.wait()
 	got := testkit.fd_read_until(fd, '\r\n\r\nok', 2000)
-	assert waited >= sd_slow_ms - 200, '${backend}: shutdown(8000) returned after ${waited} ms with an upload under way'
+	assert waited >= sd_slow_ms - 200, '${backend}: drain(8000) returned after ${waited} ms with an upload under way'
 	assert sent && got == sd_ok.bytestr(), '${backend}: the upload was not answered: ${got}'
-	assert waited < 7000, '${backend}: shutdown(8000) waited ${waited} ms: the upload kept its count after it was answered'
+	assert waited < 7000, '${backend}: drain(8000) waited ${waited} ms: the upload kept its count after it was answered'
 	assert counted == 1, '${backend}: a held reply must count as in flight, the sum was ${counted}'
 	left := sd_until_inflight(mut h, 0)
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked after the upload was answered'

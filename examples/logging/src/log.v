@@ -65,8 +65,6 @@ struct Shared {
 	retry_ms    int         = 500         // the first backoff after a failed batch (doubles, up to 30 s)
 mut:
 	reopen_gen i64    // SIGHUP and a rotation bump it: every worker reopens before its next write
-	stop       i64    // set at shutdown: every worker flushes at its next tick and acks
-	flushed    i64    // workers that acked
 	workers    i64    // workers that ran make_state
 	total      Counts // every worker's counts (atomic adds)
 }
@@ -83,8 +81,7 @@ mut:
 	kicked   bool // the timer was asked to fire now
 	timer_fd int = -1
 	fd       int = -1 // the log file, this worker's own O_APPEND descriptor
-	gen      i64 // the reopen_gen fd was opened at
-	acked    bool
+	gen      i64     // the reopen_gen fd was opened at
 	sec      i64     // the second `ts` holds
 	ts       [19]u8  // YYYY-MM-DDTHH:MM:SS for `sec`
 	counts   Counts  // not yet published
@@ -128,6 +125,23 @@ fn on_worker_start(worker_state voidptr, mut el core.EventLoop) {
 	}
 	w.timer_fd = fd
 	arm_timer(fd, w.sh.flush_ms, w.sh.flush_ms)
+}
+
+// on_worker_stop is the worker's last act, on its own thread, as the server
+// ends: the lines of the last tick reach the file. The timer is closed by then
+// (the event loop's).
+fn on_worker_stop(worker_state voidptr) {
+	mut w := unsafe { &Worker(worker_state) }
+	w.timer_fd = -1
+	w.flush()
+	w.publish()
+	if w.fd >= 0 {
+		C.close(w.fd)
+		w.fd = -1
+	}
+	if w.ship.pool != unsafe { nil } {
+		w.ship.pool.abort()
+	}
 }
 
 // record appends one JSON line for the request just answered into the
@@ -375,9 +389,9 @@ fn arm_timer(fd int, first_ms int, period_ms int) {
 
 // tick is the worker's timer: every flush_ms, or at once when kicked, it
 // drains the line buffer (to the file, then into the shipping queue), lets
-// worker 0 rotate the file, sends the next batch, publishes the counts, and
-// at shutdown acks its final flush. It runs between requests on the worker's
-// own loop and never waits on another worker.
+// worker 0 rotate the file, sends the next batch and publishes the counts. It
+// runs between requests on the worker's own loop and never waits on another
+// worker.
 fn tick(mut _ []u8, ready_fd int, _ bool, _ voidptr, worker_state voidptr, mut el core.EventLoop) core.Step {
 	mut expirations := u64(0)
 	C.vanilla_read(ready_fd, &expirations, 8)
@@ -389,10 +403,6 @@ fn tick(mut _ []u8, ready_fd int, _ bool, _ voidptr, worker_state voidptr, mut e
 	}
 	w.send_batch(mut el)
 	w.publish()
-	if !w.acked && stdatomic.load_i64(&w.sh.stop) != 0 {
-		w.acked = true
-		stdatomic.add_i64(&w.sh.flushed, 1)
-	}
 	// Last: the timer is the watch this run keeps (send_batch may have armed
 	// the collector's socket before it).
 	el.watch_fd(ready_fd, .readable, tick, unsafe { nil })
@@ -463,20 +473,4 @@ fn (sh &Shared) stats_json(mut b []u8) {
 	core.append_str(mut b, ',"ship_failures":')
 	wi(mut b, stdatomic.load_i64(&t.ship_failures))
 	core.append_str(mut b, '}\n')
-}
-
-// final_flush asks every worker to flush at its next tick and waits until all
-// of them acked, at most timeout_ms: a worker stuck on a dead disk must not
-// hold the exit. A line recorded after its worker's ack is lost with the
-// process.
-fn (sh &Shared) final_flush(timeout_ms int) bool {
-	stdatomic.store_i64(&sh.stop, 1)
-	n := stdatomic.load_i64(&sh.workers)
-	for _ in 0 .. timeout_ms {
-		if stdatomic.load_i64(&sh.flushed) >= n {
-			return true
-		}
-		time.sleep(time.millisecond)
-	}
-	return stdatomic.load_i64(&sh.flushed) >= n
 }

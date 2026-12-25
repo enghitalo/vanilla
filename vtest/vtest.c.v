@@ -124,7 +124,7 @@ mut:
 	conns   []HConn
 	stopped bool
 pub mut:
-	grace_ms int = 500 // shutdown grace handed to Server.shutdown in stop()
+	grace_ms int = 500 // the grace stop() gives Server.shutdown()
 }
 
 // start brings the server up and returns once it is accepting: new_server binds
@@ -234,8 +234,11 @@ pub fn (mut h Harness) send(group Group, bytes []u8, until fn (acc []u8) bool) !
 	return h.results(group)
 }
 
-// stop closes every client connection, then shuts the server down (draining
-// in-flight up to grace_ms). Idempotent.
+// stop closes every client connection, then ends the server (Server.shutdown,
+// draining in-flight up to grace_ms). Idempotent. A server that cannot be ended
+// (a handler that does not return) panics here, in the test that made it: the
+// next one must not run beside its workers. Not on a backend whose workers
+// shutdown() cannot end yet, which always leaves them.
 pub fn (mut h Harness) stop() {
 	if h.stopped {
 		return
@@ -247,7 +250,19 @@ pub fn (mut h Harness) stop() {
 			c.fd = -1
 		}
 	}
-	h.server.shutdown(h.grace_ms)
+	if !h.server.shutdown(h.grace_ms) && ends_workers(h.server.io_multiplexing) {
+		panic('vtest: the server did not end within ${h.grace_ms} ms and a second: a handler, a continuation or make_state has not returned, or a connection was left open')
+	}
+}
+
+// ends_workers reports whether Server.shutdown() ends the workers of `backend`.
+fn ends_workers(backend server.IOBackend) bool {
+	$if linux {
+		return backend == .epoll
+	} $else $if windows {
+		return true
+	}
+	return false
 }
 
 // drive is the one-shot form: start → fire → stop, with the Outcome's server
