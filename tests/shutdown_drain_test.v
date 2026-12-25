@@ -593,7 +593,7 @@ fn check_shutdown_waits_for_slow_reader(backend server.IOBackend, req []u8) ! {
 		transport.close_fd(fd)
 	}
 	sd_until_answered(1)
-	counted := sd_inflight(mut h)
+	counted := sd_until_inflight(mut h, 1)
 	reader := spawn sd_read_big(fd, sd_slow_ms)
 	waited := sd_shutdown(mut h, 8000)
 	got := reader.wait()
@@ -647,6 +647,7 @@ fn check_shutdown_waits_for_a_streamed_upload(backend server.IOBackend) ! {
 	}
 	half := []u8{len: sd_up_half, init: `u`}
 	assert testkit.fd_write_all(fd, half, 3000)
+	time.sleep(100 * time.millisecond) // the worker has read it, and is idle
 	counted := sd_until_inflight(mut h, 1)
 	sender := spawn fn [fd, half] () bool {
 		time.sleep(sd_slow_ms * time.millisecond)

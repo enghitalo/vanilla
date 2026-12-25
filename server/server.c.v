@@ -135,7 +135,9 @@ pub fn (s &Server) push_stats() PushStats {
 // file region (core.queue_file). A client that stops reading holds the drain
 // for the whole grace, unless Limits.write_timeout_ms closes it first. On epoll
 // so is the reply to a streamed upload (a body above 1 MiB), which goes out
-// only once the whole body came.
+// only once the whole body came; Limits.read_timeout_ms bounds one that stalls.
+// What a ConnHandler has not written yet is not: an HTTP/2 response that waits
+// for its client's flow-control window.
 //
 // A subscribed connection (core.EventLoop.subscribe: an SSE stream, a
 // WebSocket) is not parked: its wake fn gets .shutdown, and the drain waits

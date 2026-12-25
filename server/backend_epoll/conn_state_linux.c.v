@@ -173,8 +173,8 @@ mut:
 	// into write_buf ahead of its answer (materialise_file), as any pipelined
 	// request does, and the 100 is then not needed.
 	held bool
-	// write_counted: its write wait (begin_write_wait) holds a count of the
-	// worker's in-flight counter.
+	// write_counted: a response waits to go out, and holds a count of the
+	// worker's in-flight counter (count_response).
 	write_counted bool
 	// The conn-mode seam (issue #136): nil (the default) means the HTTP/1.1
 	// state machine drives this connection — the hot path pays exactly one
@@ -205,6 +205,10 @@ mut:
 	// takeover end in write_buf (install_takeover). Read only while file_fd is
 	// set (pending_own).
 	http_end int
+	// While bytes wait to go out: where the last response in write_buf ends,
+	// and how much of write_buf had been told apart by then (count_response).
+	resp_end  int
+	resp_seen int
 	// While parked with a deadline (park_conn): this connection's entry in
 	// PlainState.timers, -1 when none is armed. Kept in step by the heap.
 	park_timer int = -1
@@ -615,47 +619,57 @@ fn client_in() u32 {
 	return u32(C.EPOLLIN) | u32(C.EPOLLRDHUP) | u32(C.EPOLLET)
 }
 
-// no_write_deadline is ConnState.write_deadline of a write wait
-// (begin_write_wait) with no time limit: a moment that never comes.
+// no_write_deadline is ConnState.write_deadline of bytes that wait to go out
+// with no time limit: a moment that never comes.
 const no_write_deadline = max_u64
 
-// begin_write_wait marks the connection as having response bytes that cannot
-// go out yet: its socket is full (park_write), or they are the reply to an
-// upload whose body is still arriving (start_body_drain). Until all that waits
-// is out or the connection closes (end_write_wait), it holds one count of the
-// worker's in-flight counter, so Server.shutdown() waits for it (#422).
+// begin_write_wait: the connection has bytes that cannot go out yet, because
+// its socket is full (park_write), or because they are the reply to an upload
+// whose body is still arriving (start_body_drain).
 @[inline]
 fn begin_write_wait(mut st PlainState, mut cs ConnState) {
 	if cs.write_deadline == 0 {
 		cs.write_deadline = no_write_deadline
 	}
-	if !cs.write_counted {
-		cs.write_counted = true
-		stdatomic.add_i64(&st.inflight.n, 1)
+	count_response(mut st, mut cs)
+}
+
+// count_response holds one count of the worker's in-flight counter while bytes
+// of a response wait to go out, so that Server.shutdown() waits for them
+// (#422), and gives it back once the last of them is out. What waits behind it
+// was written by a wake fn, and the drain does not wait for that. Call it
+// wherever bytes are left waiting: what was appended since its last run is a
+// response's, because deliver_wake moves resp_seen past what its wake fn wrote.
+@[noinline]
+fn count_response(mut st PlainState, mut cs ConnState) {
+	if cs.write_buf.len > cs.resp_seen {
+		cs.resp_seen = cs.write_buf.len
+		cs.resp_end = cs.write_buf.len
+	}
+	waits := cs.write_off < cs.resp_end || cs.file_remaining > 0
+	if waits != cs.write_counted {
+		cs.write_counted = waits
+		stdatomic.add_i64(&st.inflight.n, if waits { i64(1) } else { i64(-1) })
 	}
 }
 
-// uncount_write_wait gives that count back, for a wait with nothing but what a
-// wake fn wrote (deliver_wake). A response that later waits behind it counts
-// again (park_write).
+// end_write_wait: nothing waits any more, because all of it is out or the
+// connection closes. A connection whose bytes all went out at once pays the
+// one compare.
 @[inline]
-fn uncount_write_wait(mut st PlainState, mut cs ConnState) {
+fn end_write_wait(mut st PlainState, mut cs ConnState) {
+	if cs.write_deadline == 0 {
+		return
+	}
+	if cs.write_deadline != no_write_deadline {
+		st.parked--
+	}
+	cs.write_deadline = 0
+	cs.resp_end = 0
+	cs.resp_seen = 0
 	if cs.write_counted {
 		cs.write_counted = false
 		stdatomic.add_i64(&st.inflight.n, -1)
-	}
-}
-
-// end_write_wait ends it, and the deadline park_write gave it. A connection
-// whose bytes all went out at once pays the one compare.
-@[inline]
-fn end_write_wait(mut st PlainState, mut cs ConnState) {
-	if cs.write_deadline != 0 {
-		if cs.write_deadline != no_write_deadline {
-			st.parked--
-		}
-		cs.write_deadline = 0
-		uncount_write_wait(mut st, mut cs)
 	}
 }
 
@@ -990,6 +1004,7 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 				continue
 			}
 			if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
+				count_response(mut st, mut cs)
 				return true // still parked
 			}
 			close_conn(epoll_fd, fd, active_conns, mut st)

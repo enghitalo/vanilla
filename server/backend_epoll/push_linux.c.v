@@ -201,25 +201,30 @@ fn deliver_wake(mut reactor Reactor, epoll_fd int, fd int, reason core.WakeReaso
 		unpark_conn(mut st, mut cs)
 		ending = true
 	}
-	// What a wake fn writes adds no count to the drain of Server.shutdown() if
-	// it has to wait: a stream has no end, and a subscriber that stopped reading
-	// would hold the drain for the whole grace. A response already waiting ahead
-	// of it keeps its own.
-	if ending {
-		counted := cs.write_counted
-		begin_close(mut st, mut cs) // what was appended goes out, then the close
-		if flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) && !counted {
-			uncount_write_wait(mut st, mut cs)
+	// What a wake fn writes is no response: if it has to wait, the drain of
+	// Server.shutdown() does not wait for it (count_response). A stream has no
+	// end, and a subscriber that stopped reading would hold the drain for the
+	// whole grace.
+	if parked_flush {
+		cs.resp_seen = cs.write_buf.len
+		if ending {
+			flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+		} else if pending_own(cs) > st.push_watermark {
+			close_conn(epoll_fd, fd, active_conns, mut st) // not reading: no point flushing
 		}
+		return true // else the parked flush sends it
+	}
+	if ending {
+		begin_close(mut st, mut cs) // what was appended goes out, then the close
+	} else if pending_own(cs) > st.push_watermark {
+		close_conn(epoll_fd, fd, active_conns, mut st)
+		return true
+	} else if cs.write_off >= cs.write_buf.len {
 		return true
 	}
-	if pending_own(cs) > st.push_watermark {
-		close_conn(epoll_fd, fd, active_conns, mut st) // not reading: no point flushing
-		return true
-	}
-	if !parked_flush && cs.write_off < cs.write_buf.len
-		&& flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) {
-		uncount_write_wait(mut st, mut cs) // nothing waited before it
+	if flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) && cs.write_counted {
+		cs.resp_end = 0 // nothing waited before it: all that waits is the wake fn's
+		count_response(mut st, mut cs)
 	}
 	return true
 }
