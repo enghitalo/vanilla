@@ -13,8 +13,8 @@
 //   - a client that leaves, one that closes its half, and one that does not read
 //     within write_timeout_ms: the request's fd is closed, and nothing stays in
 //     flight. The second one is sent all that was written before;
-//   - a client that reads gets a response written faster than a send completes,
-//     which adds up to more than the cap;
+//   - a client that reads gets a response that comes in pieces larger than the
+//     cap, written before the sends ahead of them have completed;
 //   - one that does not is cut at
 //     core.max_pending_write_bytes (not on epoll yet: #471);
 //   - Server.shutdown() ends the worker.
@@ -427,11 +427,11 @@ fn check_slow_reader_is_cut(backend server.IOBackend) ! {
 	C.close(other)
 }
 
-// The continuation runs before the send that it follows has been heard of: what
-// the client has got by then must not count as unsent.
-fn check_quick_writer_is_not_cut(backend server.IOBackend) ! {
-	size := 9 * 512 * 1024
-	mut h := ps_start(backend, size, size, 2, server.Limits{})!
+// The request writes `first` bytes, then a piece at once, while the first send is
+// still in flight, and another later. The client reads all along: it gets
+// everything, whatever the sizes.
+fn check_reader_is_not_cut(backend server.IOBackend, first int, piece int) ! {
+	mut h := ps_start(backend, first, piece, 2, server.Limits{})!
 	defer {
 		h.stop()
 	}
@@ -442,16 +442,39 @@ fn check_quick_writer_is_not_cut(backend server.IOBackend) ! {
 		C.close(fd)
 	}
 	ps_send(fd, ps_feed_req)!
-	head := ps_head(3 * size)
-	mut got := ps_read(fd, head.len + size)
+	total := first + 2 * piece
+	head := ps_head(total)
+	what := '${backend}, ${first} and ${piece} bytes'
+	mut got := ps_read(fd, head.len + first + piece)
+	assert got.len == head.len + first + piece, '${what}: a client that reads was cut after ${got.len} bytes'
 	assert ps_until(&s.steps, 1)
-	got << ps_read(fd, size)
-	assert got.len == head.len + 2 * size, '${backend}: a client that reads was cut after ${got.len} bytes'
 	assert ps_feed()
-	got << ps_read(fd, size)
-	wrong := ps_wrong(got, head.len, 3 * size)
-	assert wrong == '', '${backend}: ${wrong}'
-	assert ps_gone(mut h) == '', '${backend}'
+	got << ps_read(fd, piece)
+	wrong := ps_wrong(got, head.len, total)
+	assert wrong == '', '${what}: ${wrong}'
+	assert ps_gone(mut h) == '', what
+}
+
+// A response of 9 MiB ends while the send of its head is still in flight, and the
+// request behind it parks: it is not what waits that is new, so nothing is cut.
+fn check_answer_that_waits_is_not_cut(backend server.IOBackend) ! {
+	size := 9 * 1024 * 1024
+	mut h := ps_start(backend, 10, size, 1, server.Limits{})!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { ps }
+	stdatomic.store_i64(&s.ahead, 1)
+	fd := ps_dial(h.port())!
+	defer {
+		C.close(fd)
+	}
+	mut both := ps_feed_req.clone()
+	both << ps_feed_req
+	ps_send(fd, both)!
+	head := ps_head(10 + size)
+	got := ps_read(fd, head.len + 10 + size)
+	assert got.len == head.len + 10 + size, '${backend}: cut after ${got.len} bytes'
 }
 
 fn check_shutdown_while_sending(backend server.IOBackend) ! {
@@ -478,7 +501,12 @@ fn check_all(backend server.IOBackend) ! {
 	check_client_leaves_while_sending(backend, false)!
 	check_client_leaves_while_sending(backend, true)!
 	check_write_timeout_while_parked(backend)!
-	check_quick_writer_is_not_cut(backend)!
+	check_reader_is_not_cut(backend, 9 * 512 * 1024, 9 * 512 * 1024)!
+	check_reader_is_not_cut(backend, 10, 9 * 1024 * 1024)!
+	if backend != .epoll { // it cuts these two (#471)
+		check_reader_is_not_cut(backend, 20 * 1024 * 1024, 10)!
+		check_answer_that_waits_is_not_cut(backend)!
+	}
 	check_shutdown_while_sending(backend)!
 }
 

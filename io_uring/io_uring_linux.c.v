@@ -732,6 +732,9 @@ pub mut:
 	// parked with something to send.
 	out_buf  []u8
 	out_sent int
+	// out_waiting is how much response_buffer already held, behind that send, when
+	// the request last parked.
+	out_waiting int
 }
 
 // ParkTimer is one armed park deadline (the server's iou_arm_park_timer): when
@@ -1126,7 +1129,15 @@ pub fn prepare_parked_send(ring &Ring, mut c Connection) bool {
 		return false
 	}
 	swap_out_buf(mut c)
+	$if !gcboehm ? {
+		if c.response_buffer.cap == 0 {
+			// Its blocks are freed as it outgrows them; without a collector V
+			// otherwise leaves them behind, for each connection.
+			unsafe { c.response_buffer.flags.set(.noslices) }
+		}
+	}
 	c.out_sent = 0
+	c.out_waiting = 0
 	return true
 }
 
