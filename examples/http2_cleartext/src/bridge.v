@@ -183,14 +183,16 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 	mut bridge := unsafe { &BridgeState(takeover_state) }
 	mut conn := bridge.conn
 	bridge.reqs.clear()
-	burst_start := out.len
+	call_start := out.len
 	consumed, closing := conn.consume(buf, mut out, mut bridge.reqs)
 	mut must_close := closing
-	// One burst can complete 128 requests, and the worker closes a connection
-	// that has core.max_pending_write_bytes unsent after this call, whether its
-	// client reads or not. So a request is refused (REFUSED_STREAM: not
-	// processed, the client may ask again) when an answer as large as this
-	// burst's largest would pass that.
+	// One call can complete 128 requests, and the worker closes a connection
+	// that has core.max_pending_write_bytes unsent once it has read all there
+	// is, whether its client reads or not. So a request is refused
+	// (REFUSED_STREAM: not processed, the client may ask again) when an answer
+	// as large as this call's largest would pass that. It bounds one call, not
+	// what several add before the worker sends: nothing tells a ConnHandler how
+	// much of `out` went out already (vanilla#435).
 	mut largest := 0
 	// Index, not `for x in bridge.reqs`: serve_http2_request takes `mut bridge`,
 	// and V forbids passing a container as mut while ranging over it. consume
@@ -204,7 +206,7 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 			continue
 		}
 		answer_start := out.len
-		if answer_start - burst_start + largest > core.max_pending_write_bytes {
+		if answer_start - call_start + largest > core.max_pending_write_bytes {
 			conn.abort_stream(mut out, req.stream_id, .refused_stream)
 			continue
 		}

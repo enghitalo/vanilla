@@ -170,13 +170,15 @@ from a handler that takes the preface over, as this one does.
   (`ServerConn.reset` included) and gives it back (`bridge_event`). Once a
   worker has seen its peak of concurrent connections, a new one allocates
   nothing. A buffer that a large body grew past 16 KiB is freed, not pooled.
-- **Bounds on a client that does not take its responses.** DATA that waits for
-  the client's flow-control window is capped at 8 MiB per connection
-  (`core.max_pending_write_bytes`): the response that would pass it gets
-  `RST_STREAM` (`ENHANCE_YOUR_CALM`), unless it is the only one that waits. The
-  worker closes a connection with 8 MiB unsent, and one burst can complete 128
-  requests: once their answers near that, the rest of the burst gets
-  `REFUSED_STREAM`, so the client may ask again
+- **Bounds on a client that does not take its responses.** What a connection
+  keeps for a client whose flow-control window is shut is capped at 8 MiB
+  (`core.max_pending_write_bytes`) beside its largest response, which is kept
+  whole: the response that would pass it gets `RST_STREAM`
+  (`ENHANCE_YOUR_CALM`). The worker closes a connection with 8 MiB unsent, and
+  one read can complete 128 requests: once their answers near that, the rest of
+  that read's requests get `REFUSED_STREAM`, so the client may ask again. A
+  burst that takes several reads (uploads that end together) can still pass it,
+  and the worker then closes the connection
   ([#435](https://github.com/enghitalo/vanilla/issues/435)).
 - **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
   naming the last stream the server will answer (RFC 9113 §6.8). The open

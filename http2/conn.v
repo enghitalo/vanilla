@@ -53,12 +53,12 @@ const max_header_block = 64 * 1024
 const max_body_bytes = core.default_max_request_bytes
 
 // max_parked_bytes caps the response DATA one connection holds back while its
-// client's flow-control windows are shut, over all its streams: a client that
-// asks for responses faster than it opens its windows would otherwise have all
-// of them kept for it. The response that would pass it is reset (RST_STREAM
-// ENHANCE_YOUR_CALM), unless it is the only one that waits: one response is
-// kept whole whatever its size, so a large one reaches a client whose windows
-// are small.
+// client's flow-control windows are shut, over all its streams but the one that
+// holds the most: a client that asks for responses faster than it opens its
+// windows would otherwise have all of them kept for it. The response that would
+// pass it is reset (RST_STREAM ENHANCE_YOUR_CALM). The largest does not count:
+// one response is kept whole whatever its size, so a large one reaches a client
+// whose windows are small, and the small ones beside it are served too.
 const max_parked_bytes = core.max_pending_write_bytes
 
 @[heap]
@@ -252,18 +252,27 @@ pub fn (c &ServerConn) open_streams() int {
 	return n
 }
 
-// parked_bytes is how much memory the response DATA that waits for a window
-// takes, over all the streams: what is unsent, and what was sent but not
-// dropped yet (drop_sent), at most as much again. Walks the stream table: only
-// a response that has to wait asks.
-fn (c &ServerConn) parked_bytes() i64 {
-	mut n := i64(0)
+// can_park reports whether `more` bytes of the stream's response DATA can wait
+// for a window within max_parked_bytes. What counts is the memory: what is
+// unsent, and what was sent but not dropped yet (drop_sent), at most as much
+// again. Walks the stream table: only a response that has to wait asks.
+fn (c &ServerConn) can_park(stream_id u32, more int) bool {
+	mut total := i64(0)
+	mut largest := i64(0)
 	for i in 0 .. stream_slots {
-		if c.streams.ids[i] != 0 {
-			n += c.streams.vals[i].pending.len
+		id := c.streams.ids[i]
+		if id != 0 {
+			mut n := i64(c.streams.vals[i].pending.len)
+			if id == stream_id {
+				n += more
+			}
+			total += n
+			if n > largest {
+				largest = n
+			}
 		}
 	}
-	return n
+	return total - largest <= max_parked_bytes
 }
 
 // write_server_preface appends the server connection preface — the SETTINGS
@@ -1008,10 +1017,10 @@ pub fn (mut c ServerConn) write_response_headers(mut out []u8, stream_id u32, bl
 // the connection and stream send windows and the peer's max frame size.
 // Whatever the windows cannot take is parked in the stream's pending buffer
 // and flushed as the peer's WINDOW_UPDATEs arrive (through consume). The
-// last DATA frame carries END_STREAM and releases the stream state. If other
-// responses are parked already and the rest of this one would bring them all
-// above max_parked_bytes (8 MiB), none of it is sent: the stream is reset with
-// ENHANCE_YOUR_CALM.
+// last DATA frame carries END_STREAM and releases the stream state. If parking
+// the rest would leave the connection holding more than max_parked_bytes
+// (8 MiB) beside its largest response, none of `body` is sent: the stream is
+// reset with ENHANCE_YOUR_CALM.
 pub fn (mut c ServerConn) write_response_data(mut out []u8, stream_id u32, body []u8) {
 	c.write_response_body(mut out, stream_id, body, true)
 }
@@ -1042,8 +1051,7 @@ pub fn (mut c ServerConn) write_response_body(mut out []u8, stream_id u32, body 
 	mut sendable := body.len
 	if i64(sendable) > allow {
 		sendable = if allow > 0 { int(allow) } else { 0 }
-		parked := c.parked_bytes()
-		if parked > 0 && parked + i64(body.len - sendable) > max_parked_bytes {
+		if !c.can_park(stream_id, body.len - sendable) {
 			c.abort_stream(mut out, stream_id, .enhance_your_calm)
 			return
 		}

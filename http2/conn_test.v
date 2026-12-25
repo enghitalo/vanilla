@@ -1175,35 +1175,48 @@ fn open_more_streams(mut c ServerConn, after u32, n int) {
 	assert reqs.len == n
 }
 
+// parked_bytes is what the streams of a connection hold for a window.
+fn (c &ServerConn) parked_bytes() int {
+	mut n := 0
+	for i in 0 .. stream_slots {
+		if c.streams.ids[i] != 0 {
+			n += c.streams.vals[i].pending.len
+		}
+	}
+	return n
+}
+
 // A client that never opens a window has at most max_parked_bytes kept for
-// it, however many responses it asks for: the stream that would pass that is
-// reset, and the others still get their whole body.
+// it beside one response, however many it asks for: the stream that would pass
+// that is reset, and the others still get their whole body.
 fn test_parked_data_is_capped_per_connection() {
+	mib := 1024 * 1024
 	mut c := open_request_stream(1)
-	open_more_streams(mut c, 1, 9)
-	body := []u8{len: 1024 * 1024 + 1, init: u8(index % 251)}
+	open_more_streams(mut c, 1, 10)
+	body := []u8{len: mib + 1, init: u8(index % 251)}
 	mut out := []u8{}
-	// 1 byte sent and 1 MiB parked on each of the first eight: exactly the cap.
-	for i in 0 .. 8 {
+	// 1 byte sent and 1 MiB parked on each of the first nine: one, and exactly
+	// the cap beside it.
+	for i in 0 .. 9 {
 		c.write_response_data(mut out, u32(1 + 2 * i), body)
 	}
-	assert c.parked_bytes() == max_parked_bytes
+	assert c.parked_bytes() == max_parked_bytes + mib
 	assert frames_of(out).all(it.fh.type_ == .data && it.payload.len == 1)
-	// The ninth is reset, before any of its body goes out.
+	// The tenth is reset, before any of its body goes out.
 	out.clear()
 	sent_window := c.conn_send_window
-	c.write_response_data(mut out, 17, body)
+	c.write_response_data(mut out, 19, body)
 	mut frames := frames_of(out)
 	assert frames.len == 1
 	assert frames[0].fh.type_ == .rst_stream
-	assert frames[0].fh.stream_id == 17
+	assert frames[0].fh.stream_id == 19
 	assert read_u32(frames[0].payload, 0) == u32(ErrorCode.enhance_your_calm)
 	assert c.conn_send_window == sent_window
-	assert !c.streams.has(17)
-	assert c.parked_bytes() == max_parked_bytes
+	assert !c.streams.has(19)
+	assert c.parked_bytes() == max_parked_bytes + mib
 	// One that fits the window parks nothing: it is served.
 	out.clear()
-	c.write_response_data(mut out, 19, [u8(7)])
+	c.write_response_data(mut out, 21, [u8(7)])
 	frames = frames_of(out)
 	assert frames.len == 1
 	assert frames[0].fh.type_ == .data
@@ -1223,17 +1236,17 @@ fn test_parked_data_is_capped_per_connection() {
 		got << f.payload
 	}
 	assert got == body
-	assert c.parked_bytes() == max_parked_bytes - 1024 * 1024
-	open_more_streams(mut c, 19, 1)
-	out.clear()
-	c.write_response_data(mut out, 21, body)
-	assert frames_of(out).len == 1
 	assert c.parked_bytes() == max_parked_bytes
+	open_more_streams(mut c, 21, 1)
+	out.clear()
+	c.write_response_data(mut out, 23, body)
+	assert frames_of(out).len == 1
+	assert c.parked_bytes() == max_parked_bytes + mib
 	// A stream the client gives up on frees its room too.
 	mut rst := []u8{}
 	write_rst_stream(mut rst, 5, .cancel)
 	c.consume(rst, mut out, mut reqs)
-	assert c.parked_bytes() == max_parked_bytes - 1024 * 1024
+	assert c.parked_bytes() == max_parked_bytes
 }
 
 // A window that a smaller SETTINGS made negative (§6.9.2) sends nothing, and
@@ -1294,6 +1307,47 @@ fn test_one_large_response_reaches_a_client_with_small_windows() {
 	}
 	assert got == body
 	assert c.streams.len == 0
+}
+
+// A download above the cap does not take the others down: what waits beside it
+// is counted without it, whichever was asked for first. A body written in
+// pieces is one response too, however much of it waits.
+fn test_a_large_response_leaves_room_for_the_others() {
+	large := []u8{len: max_parked_bytes + 1024 * 1024}
+	small := []u8{len: 1000}
+	mut out := []u8{}
+	mut c := open_request_stream(0)
+	c.conn_send_window = 0
+	open_more_streams(mut c, 1, 4)
+	c.write_response_data(mut out, 1, large)
+	c.write_response_data(mut out, 3, small)
+	assert out.len == 0
+	assert c.parked_bytes() == large.len + small.len
+	// A second large one passes the cap. So does the piece that makes an open
+	// body the second largest.
+	c.write_response_data(mut out, 5, large)
+	assert out.len == frame_header_len + 4 && !c.streams.has(5)
+	out.clear()
+	c.write_response_body(mut out, 7, large[..max_parked_bytes / 2], false)
+	assert out.len == 0
+	c.write_response_body(mut out, 7, large[..max_parked_bytes / 2], false)
+	assert out.len == frame_header_len + 4 && !c.streams.has(7)
+	assert c.parked_bytes() == large.len + small.len
+	// The small one first.
+	out.clear()
+	c = open_request_stream(0)
+	c.conn_send_window = 0
+	open_more_streams(mut c, 1, 1)
+	c.write_response_data(mut out, 1, small)
+	c.write_response_data(mut out, 3, large)
+	assert out.len == 0
+	// Alone, in two pieces.
+	c = open_request_stream(0)
+	c.conn_send_window = 0
+	c.write_response_body(mut out, 1, large, false)
+	c.write_response_body(mut out, 1, large, true)
+	assert out.len == 0
+	assert c.parked_bytes() == 2 * large.len
 }
 
 // held_bytes is what the pending buffers of a connection take, those of the
