@@ -191,10 +191,13 @@ fn (st &PlainState) park_wait_ms() int {
 // fire_timers runs every timer due by the batch clock, earliest first: a park
 // times out (on_park_timeout), so does a stream's wait (on_wait_timeout), a
 // wake_after timer wakes its subscription with .timeout (deliver_wake).
-// Whatever they re-arm is due later than st.now, so the loop ends.
+// Whatever they re-arm is due later than st.now, so the loop ends. It ends
+// early once Server.shutdown() stopped the workers, as the batch of events
+// does: with many due at once, each slow, it would run long past the grace
+// (#452). What is left ends with the worker (end_worker).
 @[direct_array_access]
-fn fire_timers(h core.Handler, mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr) {
-	for st.timers.len > 0 && st.timers[0].at <= st.now {
+fn fire_timers(h core.Handler, mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr, stop &core.Counter) {
+	for st.timers.len > 0 && st.timers[0].at <= st.now && stdatomic.load_i64(&stop.n) >= 0 {
 		fd := st.timers[0].fd
 		kind := st.timers[0].kind
 		mut cs := st.conns[fd]

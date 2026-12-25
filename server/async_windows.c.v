@@ -232,6 +232,7 @@ mut:
 	tls_cfg    &tls.Config   = unsafe { nil } // the server's TLS config, nil for plain HTTP: an HTTPS connection starts with its handshake (conn_for)
 	inflight   &core.Counter = unsafe { nil }
 	active     &core.Counter = unsafe { nil }
+	life       &core.Counter = unsafe { nil } // Server.life: life_ending once shutdown() stopped the workers
 	// A continuation that answers no one (a tombstone's, run_orphan; a
 	// clientless watch's, run_background) appends to scratch. A request-owned
 	// fd that a tombstone's watches (orphan_fd) is closed after its run.
@@ -325,6 +326,7 @@ fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_s
 		tls_cfg:  tls_cfg
 		inflight: inflight
 		active:   active_conns
+		life:     life
 	}
 	w.init_push(mbox, push_watermark)
 	idle_ms := limits.idle_ms()
