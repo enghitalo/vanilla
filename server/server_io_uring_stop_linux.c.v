@@ -279,11 +279,15 @@ fn (mut env IouEnv) iou_take_completions(mut left IouEnding) bool {
 	n := io_uring.peek_batch_cqe(&w.ring, &cqes[0], u32(io_uring.drain_batch))
 	for i in 0 .. int(n) {
 		cqe := cqes[i]
+		more := cqe.flags & io_uring.ioring_cqe_f_more != 0 // its request is still armed
 		match io_uring.decode_op_type(cqe.user_data) {
 			io_uring.op_read, io_uring.op_write {
 				left.transfers--
 			}
 			io_uring.op_poll {
+				if more {
+					continue
+				}
 				fd := io_uring.decode_ext_fd(cqe.user_data)
 				if fd < env.watches.len && env.watches[fd].active && env.watches[fd].armed
 					&& env.watches[fd].tag == io_uring.decode_poll_tag(cqe.user_data) {
@@ -296,7 +300,7 @@ fn (mut env IouEnv) iou_take_completions(mut left IouEnding) bool {
 			}
 			io_uring.op_hangup {
 				mut conn := io_uring.hangup_connection(w, cqe.user_data)
-				if unsafe { conn != nil } && conn.hangup_armed {
+				if unsafe { conn != nil } && conn.hangup_armed && !more {
 					conn.hangup_armed = false
 					left.polls--
 				}
@@ -305,7 +309,7 @@ fn (mut env IouEnv) iou_take_completions(mut left IouEnding) bool {
 				if cqe.res >= 0 {
 					C.close(cqe.res)
 				}
-				if (cqe.flags & io_uring.ioring_cqe_f_more) == 0 {
+				if !more {
 					w.accept_armed = false
 				}
 			}
