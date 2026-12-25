@@ -139,8 +139,10 @@ and waits for in-flight requests up to the grace period, leaving the workers
 running; `srv.shutdown(grace_ms int) bool` drains, then ends the workers
 (`on_worker_stop` runs last on each) and `run()` returns. It gives `false` when
 something is left a second after the grace: a handler that has not returned, or
-a backend whose workers cannot be ended yet (kqueue). On epoll and io_uring a
-response still going out to a slow client is in flight too.
+a backend whose workers cannot be ended yet (kqueue). If the listener dies with
+neither call, the server ends too, with a line on stderr (not yet on kqueue; on
+epoll and io_uring, not when the program itself closes its number). On
+epoll and io_uring a response still going out to a slow client is in flight too.
 
 On POSIX, if SIGPIPE still has its default action, `new_server` makes the
 whole process ignore it: a write to a peer that has closed or reset the

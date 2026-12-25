@@ -353,9 +353,8 @@ fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Io
 		// The listener was shut down or closed. Whoever did it, a new accept
 		// would fail the same way at once: re-arming it would spin this worker
 		// (#163).
-		if env.life.draining() {
-			env.iou_stop_accepting()
-		}
+		listener_lost(env.life.server)
+		env.iou_stop_accepting()
 		return
 	}
 	if !w.accept_armed {
@@ -1131,7 +1130,7 @@ pub fn run_io_uring_backend(srv Server, mut threads []thread) {
 	// Worker count = the thread array new_server sized from config.workers (one
 	// SO_REUSEPORT listener was created per worker, so server.listener_fds.len matches).
 	num_workers := threads.len
-	life := iou_begin(srv, num_workers) or { return }
+	life := iou_begin(unsafe { &srv }, num_workers) or { return }
 	// One ring size for every worker, from an even share of RLIMIT_MEMLOCK
 	// where rings are charged to it.
 	charged := iou_rings_charged()

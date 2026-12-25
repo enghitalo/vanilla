@@ -39,8 +39,12 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 // run starts the workers and serves on the calling thread, which it keeps:
 // it prints the listening line, calls after_server_start, then accepts
 // (epoll) or sleeps (io_uring, poll). It returns once shutdown() has ended the
-// workers, or at once when drain() or shutdown() came first. A failed
-// epoll/eventfd/pipe setup or io_uring ring ends the process with exit(1).
+// workers, or at once when drain() or shutdown() came first. It also returns, the
+// workers ended as by shutdown(0) and a line on stderr, when the listener dies
+// with neither (what goes unnoticed: a close(2) of its number on epoll and
+// io_uring, and on io_uring a unix socket's shutdown(2)): the
+// caller may exit and be started again. A failed epoll/eventfd/pipe setup or
+// io_uring ring ends the process with exit(1).
 pub fn (mut srv Server) run() {
 	run_selected_backend(srv, mut srv.threads)
 }
@@ -49,15 +53,15 @@ pub fn (mut srv Server) run() {
 fn run_epoll(srv Server, mut threads []thread) {
 	// From here on only this thread closes the listener. A drain() that came
 	// first closed it already: there is nothing to serve.
-	if !socket.hold_listener(&srv.listener_state.n) {
+	if !srv.listeners.hold() {
 		return
 	}
 	stop_fd := backend_epoll.new_stop_fd()
 	stdatomic.store_i64(&srv.stop_fd.n, stop_fd)
 	stdatomic.store_i64(&srv.life.n, life_serving)
 	backend_epoll.run_epoll_backend(srv.socket_fd, srv.handler, srv.make_state, srv.on_worker_start,
-		srv.after_server_start, srv.port, srv.limits, srv.inflight, srv.active_conns, srv.listener_state,
-		srv.tls_config, srv.mailboxes, srv.push_watermark, srv.stop_fd, srv.on_worker_stop, mut threads)
+		srv.after_server_start, srv.port, srv.limits, srv.inflight, srv.active_conns, srv.listeners,
+		srv.tls_config, srv.mailboxes, srv.push_watermark, srv.stop_fd, srv.on_worker_stop, listener_lost, unsafe { &srv }, mut threads)
 	// signal_stop was called, once, and every worker saw it.
 	socket.close_socket(stop_fd)
 	stdatomic.store_i64(&srv.life.n, life_ended)

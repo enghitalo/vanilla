@@ -29,7 +29,8 @@
 //   * a forked child, which has a copy of every fd, keeps no worker from ending
 //     (Linux);
 //   * shutdown() with no run(), or before it, gives true, leaves no fd (Linux),
-//     and run() returns; run() returns after a drain() too.
+//     and run() returns; run() returns after a drain() too;
+//   * a listener that dies with no drain() or shutdown() ends the server.
 // Each on the platform's default backend and, on Linux, on io_uring, but for
 // what needs a subscription; and with `-d vanilla_poll` on the poll reactor,
 // but for what needs a watch. There a client in the middle of an upload stands
@@ -56,6 +57,7 @@ fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.socket(domain int, typ int, protocol int) int
 fn C.bind(fd int, addr voidptr, len u32) int
 fn C.pause() int
+fn C.shutdown(fd int, how int) int
 
 const se_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
 const se_workers = 2
@@ -825,5 +827,28 @@ fn test_a_forked_child() ! {
 			assert gave, '${backend}'
 			h.stop()
 		}
+	}
+}
+
+// The listener is shut down behind the server's back (Windows: closed, as its
+// shutdown() does nothing to a listener): with nobody there to call shutdown(),
+// the server must end, not go on with its port closed (#470).
+fn test_a_lost_listener_ends_the_server() ! {
+	for backend in se_lanes()! {
+		mut st := &SeState{}
+		mut h := vtest.start(se_config(st, backend))!
+		idle := se_client(h, '/')!
+		assert testkit.fd_read_until(idle, 'ok', 5000).ends_with('ok')
+		lfd := h.server_ref().socket_fd
+		$if windows {
+			C.close(lfd)
+		} $else {
+			assert C.shutdown(lfd, C.SHUT_RDWR) == 0
+		}
+		assert se_wait(&st.stops, se_workers), '${backend}: the server went on'
+		assert se_ended(idle)
+		assert h.server_ref().shutdown(1000), '${backend}: run() did not return'
+		assert stdatomic.load_i64(&st.late) == 0
+		h.stop()
 	}
 }

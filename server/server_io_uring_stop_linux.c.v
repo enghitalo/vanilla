@@ -8,7 +8,7 @@ module server
 // for each of the two. Nobody reads them before the workers have ended, so a
 // worker that polls late is told at once.
 //
-// The workers hold the listeners together (socket.hold_listener): each ends its
+// The workers hold the listeners together (socket.Listeners.hold): each ends its
 // own accept, and the last one to do so closes them, so none of their numbers
 // is freed while an accept may still be posted with it (#433).
 //
@@ -31,14 +31,14 @@ fn C.getsockname(fd int, addr voidptr, addrlen &u32) int
 // stop and to end.
 @[heap]
 struct IouLife {
-	drain_fd       int           // the eventfd that Server.drain() writes
-	stop_fd        int           // the eventfd that Server.shutdown() writes
-	stop           &core.Counter // Server.stop_fd: < 0 once the workers have to end
-	drain          &core.Counter // Server.draining: != 0 once they have to stop accepting
-	listeners      []int         // Server.listener_fds
-	listener_state &core.Counter
-	listen_name    [128]u8 // the listeners' local address, or what of it tells their clients (accepted)
-	listen_len     u32
+	server      &Server = unsafe { nil }
+	drain_fd    int               // the eventfd that Server.drain() writes
+	stop_fd     int               // the eventfd that Server.shutdown() writes
+	stop        &core.Counter     // Server.stop_fd: < 0 once the workers have to end
+	drain       &core.Counter     // Server.draining: != 0 once they have to stop accepting
+	listeners   &socket.Listeners // Server.listeners
+	listen_name [128]u8           // the listeners' local address, or what of it tells their clients (accepted)
+	listen_len  u32
 mut:
 	accepting core.Counter // the workers that may still accept
 }
@@ -73,12 +73,12 @@ fn (l &IouLife) accepted(fd int) bool {
 
 // iou_begin takes the listeners for the workers, and makes the eventfds that
 // stop them. None when drain() or shutdown() came first: nothing to serve.
-fn iou_begin(srv Server, workers int) ?&IouLife {
+fn iou_begin(srv &Server, workers int) ?&IouLife {
 	// Known to drain() before the listeners are held: from then on it relies on
 	// the workers.
 	drain_fd := backend_epoll.new_stop_fd()
 	stdatomic.store_i64(&srv.drain_fd.n, drain_fd + 1) // 0 is a fd, and no fd yet
-	if !socket.hold_listener(&srv.listener_state.n) {
+	if !srv.listeners.hold() {
 		socket.close_socket(drain_fd)
 		return none
 	}
@@ -90,15 +90,15 @@ fn iou_begin(srv Server, workers int) ?&IouLife {
 		len = 4 // the family and the port: a client's address is not 0.0.0.0
 	}
 	life := &IouLife{
-		listen_name:    name
-		listen_len:     len
-		drain_fd:       drain_fd
-		stop_fd:        stop_fd
-		stop:           srv.stop_fd
-		drain:          srv.draining
-		listeners:      srv.listener_fds
-		listener_state: srv.listener_state
-		accepting:      core.Counter{
+		server:      unsafe { srv }
+		listen_name: name
+		listen_len:  len
+		drain_fd:    drain_fd
+		stop_fd:     stop_fd
+		stop:        srv.stop_fd
+		drain:       srv.draining
+		listeners:   srv.listeners
+		accepting:   core.Counter{
 			n: workers
 		}
 	}
@@ -129,7 +129,7 @@ fn iou_end(srv Server, life &IouLife, workers []thread) {
 	}
 	// shutdown() drains first, but maybe on another thread than the one that
 	// ended the workers: it writes drain_fd, then has the listeners closed.
-	for !socket.listener_released(&srv.listener_state.n) {
+	for !srv.listeners.released() {
 		time.sleep(100 * time.microsecond)
 	}
 	socket.close_socket(life.drain_fd)
@@ -166,7 +166,7 @@ fn (mut env IouEnv) iou_stop_accepting() {
 	}
 	env.accept_over = true
 	if stdatomic.add_i64(&env.life.accepting.n, -1) == 0 {
-		socket.release_listeners(env.life.listeners, &env.life.listener_state.n)
+		env.life.listeners.release()
 	}
 }
 

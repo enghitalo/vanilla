@@ -152,8 +152,10 @@ pub fn fd_read_until(fd int, needle string, deadline_ms int) string {
 			}
 			break // reset counts as close for test purposes
 		}
+		// Only what is new: a long response would be searched again every 4 KiB.
+		from := if acc.len > needle.len { acc.len - needle.len } else { 0 }
 		unsafe { acc.push_many(&buf[0], n) }
-		if acc.bytestr().contains(needle) {
+		if acc[from..].bytestr().contains(needle) {
 			break
 		}
 	}
