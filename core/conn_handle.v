@@ -12,6 +12,8 @@ module core
 //               post_bytes, from any thread): event_loop.post_tag() and
 //               event_loop.post_data() (a view valid during the call);
 //   .timeout  — the timer armed with event_loop.wake_after(ms) expired;
+//   .flushed  — everything written to the connection is out, which it asked
+//               to be told with event_loop.wake_on_flush();
 //   .shutdown — Server.shutdown() was called (also for a connection that
 //               subscribes afterwards): say goodbye, e.g. a WebSocket close
 //               1001, and return .close; or .suspend, when something is
@@ -44,7 +46,7 @@ module core
 // signature every existing continuation has stays as it is.
 //
 // The epoll, kqueue and IOCP workers implement subscriptions (.closed,
-// .shutdown and wake_after always; posts only with
+// .shutdown, wake_after and wake_on_flush always; posts only with
 // ServerConfig.push_mailbox_slots > 0). Everywhere else subscribe returns a
 // nil handle and posts report .unsupported.
 
@@ -103,11 +105,13 @@ pub fn (h ConnHandle) post_bytes(tag u64, data []u8) PostResult {
 }
 
 // SubscribeFn and WakeAfterFn are the backend-installed hooks behind
-// EventLoop.subscribe / wake_after (named types, as RegisterFn). nil where
+// EventLoop.subscribe / wake_after / wake_on_flush (named types, as RegisterFn). nil where
 // the backend has no subscriptions.
 pub type SubscribeFn = fn (mut event_loop EventLoop, wake_fn WakeFn, sub_state voidptr) ConnHandle
 
 pub type WakeAfterFn = fn (mut event_loop EventLoop, ms int) bool
+
+pub type WakeOnFlushFn = fn (mut event_loop EventLoop) bool
 
 // ConnHooks is what a backend does for a taken-over connection besides reading
 // and writing: one constant per backend, so that an EventLoop, which is made
@@ -117,6 +121,7 @@ pub struct ConnHooks {
 pub:
 	subscribe  SubscribeFn   = unsafe { nil } // EventLoop.subscribe
 	wake_after WakeAfterFn   = unsafe { nil } // EventLoop.wake_after
+	on_flush   WakeOnFlushFn = unsafe { nil } // EventLoop.wake_on_flush
 	watch      StreamWatchFn = unsafe { nil } // EventLoop.watch_fd_stream, cancel_stream (stream_watch.v)
 }
 
@@ -148,6 +153,32 @@ pub fn (mut event_loop EventLoop) wake_after(ms int) bool {
 		return false
 	}
 	return event_loop.conn_hooks.wake_after(mut event_loop, ms)
+}
+
+// wake_on_flush asks for one wake of the current, subscribed connection: its
+// wake fn runs with .flushed once everything written to the connection, what
+// this call still writes included, was handed to the kernel. It is how a
+// connection with much to send sends it in parts, without knowing how fast its
+// client reads: a connection with too much unsent is closed (.close is not
+// asked first), after a ConnHandler or a continuation at
+// core.max_pending_write_bytes, after a wake fn at
+// ServerConfig.push_watermark_bytes, 1 MiB by default. So stop below that, ask,
+// and go on in the wake.
+//
+// The wake comes at the end of the worker's current iteration when nothing has
+// to wait, so other connections take their turn in between, and never within
+// this call. One wake however often it is asked for before it comes; ask again
+// in the wake for another. A client that ends its side (shutdown of its write
+// half) still gets what a connection goes on sending this way: the connection
+// closes after the wake that asks for no other. None comes when the connection
+// closes first (.closed). Every backend with subscriptions has it. False when
+// the connection has no subscription.
+pub fn (mut event_loop EventLoop) wake_on_flush() bool {
+	if event_loop.conn_hooks == unsafe { nil }
+		|| event_loop.conn_hooks.on_flush == unsafe { nil } {
+		return false
+	}
+	return event_loop.conn_hooks.on_flush(mut event_loop)
 }
 
 // reason is why the running continuation or wake fn was called.

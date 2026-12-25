@@ -365,6 +365,7 @@ fn bridge_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 	if step == .close {
 		bridge.leave(mut out)
 	}
+	bridge.go_on_when_sent(mut event_loop)
 	return if bridge.finished() { core.Step.close } else { core.Step.done }
 }
 

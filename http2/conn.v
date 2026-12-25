@@ -23,6 +23,8 @@ import core
 //   - a response may end with trailers: write_response_body(end_stream=false)
 //     then write_response_trailers, which waits behind any DATA still parked
 //     on flow control (gRPC's grpc-status travels this way).
+//   - how much one call appends to `out` is up to the caller: limit_output
+//     holds the response DATA past a bound back, resume_output goes on with it.
 //   - trailers are decoded (HPACK state is connection-global and MUST see
 //     every block) but not surfaced; PRIORITY is parsed and ignored.
 //   - errors follow RFC 9113 §5.4: connection-fatal ones append a GOAWAY and
@@ -32,7 +34,8 @@ import core
 // like :method/:path included, in wire order) plus the reassembled body. Both
 // live in the stream's pooled storage: valid until the response is written
 // whole, or until the next consume, which may read the client's reset of it.
-// Copy anything that must outlive that.
+// Copy anything that must outlive that, or keep the stream id and ask again
+// (ServerConn.request).
 pub struct Http2Request {
 pub:
 	stream_id u32           // the stream to answer on
@@ -59,14 +62,19 @@ const max_body_bytes = core.default_max_request_bytes
 // is left of its window, 64 KiB at most.
 const max_held_bytes = i64(max_body_bytes)
 
-// max_parked_bytes caps the response DATA one connection holds back while its
-// client's flow-control windows are shut, over all its streams but the one that
-// holds the most: a client that asks for responses faster than it opens its
-// windows would otherwise have all of them kept for it. The response that would
+// max_parked_bytes caps the response DATA one connection holds back, while its
+// client's flow-control windows are shut or for limit_output, over all its
+// streams but the one that holds the most: a client that asks for responses
+// faster than it opens its windows would otherwise have all of them kept for it
+// (backed_up tells when to serve no more of them). The response that would
 // pass it is reset (RST_STREAM ENHANCE_YOUR_CALM). The largest does not count:
 // one response is kept whole whatever its size, so a large one reaches a client
 // whose windows are small, and the small ones beside it are served too.
 const max_parked_bytes = core.max_pending_write_bytes
+
+// min_output_share is the least a stream gets per turn of resume_output: a
+// frame of the size every peer takes.
+const min_output_share = default_max_frame_size
 
 @[heap]
 struct StreamState {
@@ -148,6 +156,14 @@ mut:
 	goaway_last u32
 	// a stream was retired during this consume (drop_retired)
 	retired bool
+	// limit_output: `out` takes response DATA up to this length (0: no bound),
+	// and whether some was held back for it (holds_output)
+	out_limit int
+	out_held  bool
+	// where resume_output starts in the stream table: after the last it served
+	out_turn int
+	// the bytes of all the streams' pending buffers (can_park, backed_up)
+	parked i64
 }
 
 // kept_buffer_bytes is the capacity a pooled connection's buffer keeps from
@@ -228,6 +244,10 @@ pub fn (mut c ServerConn) reset() {
 	c.goaway_sent = false
 	c.goaway_last = 0
 	c.retired = false
+	c.out_limit = 0
+	c.out_held = false
+	c.out_turn = 0
+	c.parked = 0
 }
 
 // clear_fields is clear_buffer for a list of header fields.
@@ -316,16 +336,101 @@ pub fn (c &ServerConn) streams_ended() bool {
 	return c.retired
 }
 
+// request is the complete request of a stream that has no answer yet, as
+// consume gave it: for a server that answers it later, after other consumes.
+// none: the client has reset it meanwhile.
+pub fn (c &ServerConn) request(stream_id u32) ?Http2Request {
+	s := c.streams.get(stream_id)?
+	if !s.remote_done {
+		return none
+	}
+	return Http2Request{
+		stream_id: stream_id
+		headers:   unsafe { s.headers }
+		body:      unsafe { s.body }
+	}
+}
+
+// limit_output bounds what the connection appends: once `out` is `bytes` long
+// it takes no more response DATA, whatever the client's windows allow. The rest
+// waits in its stream, as for a window. For a caller that sends `out` in parts:
+// it asks holds_output, and calls resume_output when `out` is sent. 0, the
+// default, is no bound.
+pub fn (mut c ServerConn) limit_output(bytes int) {
+	c.out_limit = bytes
+}
+
+// holds_output reports whether response DATA was held back for limit_output
+// since the last resume_output.
+pub fn (c &ServerConn) holds_output() bool {
+	return c.out_held
+}
+
+// resume_output goes on with what limit_output held back, up to the bound
+// again. The streams take turns, an eighth of the bound each, so a large
+// response does not keep the others waiting until its end.
+pub fn (mut c ServerConn) resume_output(mut out []u8) {
+	if !c.out_held {
+		return
+	}
+	bound := c.out_limit
+	limit := if bound > 0 { bound } else { max_int }
+	share := if limit > 8 * min_output_share { limit / 8 } else { min_output_share }
+	c.streams.ids_from(c.out_turn, mut c.iter_ids)
+	for c.out_held && out.len < limit {
+		c.out_held = false
+		for id in c.iter_ids {
+			if out.len >= limit {
+				c.out_held = true // not all had their turn
+				break
+			}
+			c.out_limit = if limit - out.len > share { out.len + share } else { limit }
+			slot := c.streams.find(id)
+			c.flush_pending(mut out, id)
+			// The next slot, or this one if its stream ended: remove may have
+			// moved another there.
+			c.out_turn = if c.streams.has(id) { slot + 1 } else { slot }
+		}
+	}
+	c.out_limit = bound
+}
+
+// backed_up reports whether `bytes` or more of response DATA wait, beside the
+// stream that holds the most, and one more response would only add to it: the
+// client's connection window is shut, or limit_output holds some back. What
+// waits for the window of its own stream is in nobody's way: in the second case
+// it does not count. A caller
+// that can serve a request later (request) leaves it until that has changed:
+// after resume_output, or after consume, which brings the client's windows and
+// resets.
+pub fn (c &ServerConn) backed_up(bytes int) bool {
+	if c.parked < bytes {
+		return false
+	}
+	if c.conn_send_window <= 0 {
+		return c.parked_beside_largest(0, 0, false) >= bytes
+	}
+	return c.out_held && c.parked_beside_largest(0, 0, true) >= bytes
+}
+
 // can_park reports whether `more` bytes of the stream's response DATA can wait
 // for a window within max_parked_bytes. What counts is the memory: what is
 // unsent, and what was sent but not dropped yet (drop_sent), at most as much
-// again. Walks the stream table: only a response that has to wait asks.
+// again. Walks the stream table once that much waits.
 fn (c &ServerConn) can_park(stream_id u32, more int) bool {
+	return c.parked + more <= max_parked_bytes
+		|| c.parked_beside_largest(stream_id, more, false) <= max_parked_bytes
+}
+
+// parked_beside_largest is what all the pending buffers hold but the largest,
+// were `more` bytes added to stream_id's; with `sendable`, of the streams whose
+// own window is open.
+fn (c &ServerConn) parked_beside_largest(stream_id u32, more int, sendable bool) i64 {
 	mut total := i64(0)
 	mut largest := i64(0)
 	for i in 0 .. stream_slots {
 		id := c.streams.ids[i]
-		if id != 0 {
+		if id != 0 && !(sendable && c.streams.vals[i].send_window <= 0) {
 			mut n := i64(c.streams.vals[i].pending.len)
 			if id == stream_id {
 				n += more
@@ -336,7 +441,7 @@ fn (c &ServerConn) can_park(stream_id u32, more int) bool {
 			}
 		}
 	}
-	return total - largest <= max_parked_bytes
+	return total - largest
 }
 
 // write_server_preface appends the server connection preface — the SETTINGS
@@ -650,6 +755,7 @@ fn (mut c ServerConn) release_stream(mut out []u8, stream_id u32) {
 			c.release_body(mut out, stream_id, mut s)
 		}
 		s.headers.clear()
+		c.parked -= s.pending.len
 		clear_buffer(mut s.pending) // a large one is freed, not kept for the next stream
 		s.trailers.clear()
 		c.free_streams << s
@@ -1237,6 +1343,17 @@ pub fn (mut c ServerConn) write_response_body(mut out []u8, stream_id u32, body 
 	if s.send_window < allow {
 		allow = s.send_window
 	}
+	if c.out_limit > 0 && body.len > c.out_limit - out.len {
+		// What `out` does not take waits, and what comes after it waits behind it.
+		c.out_held = true
+		if s.pending_off < s.pending.len || out.len >= c.out_limit {
+			allow = 0
+		} else if i64(c.out_limit - out.len) < allow {
+			allow = i64(c.out_limit - out.len)
+		}
+	} else if s.pending_off < s.pending.len {
+		allow = 0
+	}
 	mut sendable := body.len
 	if i64(sendable) > allow {
 		sendable = if allow > 0 { int(allow) } else { 0 }
@@ -1259,8 +1376,9 @@ pub fn (mut c ServerConn) write_response_body(mut out []u8, stream_id u32, body 
 		s.send_window -= i64(chunk)
 	}
 	if off < body.len {
-		s.drop_sent()
+		c.drop_sent(mut s)
 		unsafe { s.pending.push_many(&body[off], body.len - off) }
+		c.parked += body.len - off
 		s.pending_end = end_stream
 		if end_stream {
 			c.answered(mut out, mut s)
@@ -1274,11 +1392,12 @@ pub fn (mut c ServerConn) write_response_body(mut out []u8, stream_id u32, body 
 // it, so a byte is moved once on average: a stream whose client leaves its last
 // bytes waiting, or whose open body is written in pieces, would otherwise keep
 // all it ever parked. A large buffer is replaced by one of the size left.
-fn (mut s StreamState) drop_sent() {
+fn (mut c ServerConn) drop_sent(mut s StreamState) {
 	rest := s.pending.len - s.pending_off
 	if s.pending_off < rest || s.pending_off == 0 {
 		return
 	}
+	c.parked -= s.pending_off
 	unsafe {
 		left := &u8(s.pending.data) + s.pending_off
 		if s.pending.cap > kept_buffer_bytes {
@@ -1320,8 +1439,16 @@ fn (mut c ServerConn) flush_pending(mut out []u8, stream_id u32) {
 		}
 		if allow <= 0 {
 			// parked until a WINDOW_UPDATE reopens a window
-			s.drop_sent()
+			c.drop_sent(mut s)
 			return
+		}
+		if c.out_limit > 0 && i64(c.out_limit - out.len) < allow {
+			if out.len >= c.out_limit {
+				c.out_held = true
+				c.drop_sent(mut s)
+				return
+			}
+			allow = i64(c.out_limit - out.len)
 		}
 		mut chunk := s.pending.len - s.pending_off
 		if i64(chunk) > allow {
@@ -1346,7 +1473,7 @@ fn (mut c ServerConn) flush_pending(mut out []u8, stream_id u32) {
 			s.trailers_pending = false
 			c.write_response_headers(mut out, stream_id, s.trailers, true)
 		} else {
-			s.drop_sent() // an open body: nothing of it waits
+			c.drop_sent(mut s) // an open body: nothing of it waits
 		}
 	}
 }

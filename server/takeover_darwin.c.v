@@ -141,9 +141,19 @@ fn kq_pending_own(cs &KqConn) int {
 // HTTP connection (RFC 9112 section 9.6): the switching response of an
 // upgrade request read together with its FIN, the responses pipelined
 // before it, the answers to the frames that came ahead of the FIN. A park
-// ends here (its continuation never runs). Returns false when the connection
-// was closed, true when it is closing (the caller's end_burst flushes it).
+// ends here (its continuation never runs). With more of it to come
+// (wake_on_flush), the connection stays for that: notify_flushed calls this
+// again after each part, until none asks for another. Returns false when the
+// connection was closed, true when it is closing or stays (the caller's
+// end_burst flushes it).
 fn (mut w KqWorker) takeover_eof(fd int, mut cs KqConn) bool {
+	if cs.flush_asked {
+		cs.eof = true
+		if !cs.read_off {
+			w.read_filter(fd, mut cs, false) // it would report the EOF on every wait
+		}
+		return true
+	}
 	if cs.write_off == cs.write_buf.len {
 		w.close_conn(fd, mut cs)
 		return false

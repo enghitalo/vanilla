@@ -135,6 +135,11 @@ mut:
 	// drain_waits: its wake fn answered .shutdown with .suspend, so it holds a
 	// count of the worker's in-flight counter until it closes (deliver_wake).
 	drain_waits bool
+	// flush_asked: its wake fn is due .flushed once nothing waits to go out
+	// (kq_wake_on_flush_conn). flush_queued: it has its note in flush_q, one at
+	// most.
+	flush_asked  bool
+	flush_queued bool
 	// Its open watch_fd_stream waits (stream_watch_darwin.c.v), in no order. The
 	// buffer stays with the state for its next connection.
 	streams []KqWait
@@ -214,6 +219,7 @@ mut:
 	shutdown_seen  bool
 	late_shutdown  []KqLateShutdown
 	closed_q       []KqClosedNote
+	flush_q        []KqFlushNote // connections to look at for .flushed (notify_flushed), reused as closed_q is
 	// Several waiters on one fd (watch_queue_darwin.c.v). run_src is the fd
 	// whose head's continuation is running (resume, run_orphan,
 	// run_background), -1 once that head gave the fd up (gave_up): a watch on
@@ -321,7 +327,9 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		// intervals late. w.now is the clock read after the last kevent return,
 		// an EINTR included (no extra read); rounding up lands the wake at or
 		// after next_sweep.
-		mut wait_ms := if !(sweep_on && w.parked > 0) {
+		mut wait_ms := if w.flush_q.len > 0 {
+			0 // a connection asked again to be told when all it wrote is out (notify_flushed)
+		} else if !(sweep_on && w.parked > 0) {
 			-1
 		} else if w.now >= w.next_sweep {
 			0
@@ -430,9 +438,13 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		// interval (a timeout wake always scans). The wait above never sleeps
 		// past next_sweep, so consecutive scans are at most one interval
 		// (+ the batch) apart and so is expiry lateness.
-		if sweep_on && w.parked > 0 && (nev == 0 || w.now >= w.next_sweep) {
+		if sweep_on && w.parked > 0 && ((nev == 0 && w.flush_q.len == 0) || w.now >= w.next_sweep) {
 			w.next_sweep = w.now + sweep_ns
 			w.sweep_timeouts()
+		}
+		// Connections that asked to be told when all they wrote is out.
+		if w.flush_q.len > 0 {
+			w.notify_flushed()
 		}
 		// The batch is over: the slots of the connections it closed are free.
 		if w.closed.len > 0 {
@@ -1209,6 +1221,9 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 		if sent == 0 {
 			return // still waiting for room
 		}
+	}
+	if cs.flush_asked {
+		w.queue_flushed(fd, mut cs)
 	}
 	if cs.held {
 		// The file that held the connection is out (file_first): serve what

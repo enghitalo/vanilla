@@ -202,8 +202,84 @@ fn (mut w KqWorker) on_wake_timer(conn_id u64, udata u64) {
 	w.deliver_wake(fd, mut cs, .timeout, 0, unsafe { nil }, 0)
 }
 
+// KqFlushNote is a connection that may be due .flushed (notify_flushed).
+struct KqFlushNote {
+	fd      int
+	conn_id u64
+}
+
+// kq_wake_on_flush_conn is core.EventLoop.wake_on_flush on this worker.
+@[direct_array_access]
+fn kq_wake_on_flush_conn(mut el core.EventLoop) bool {
+	mut w := unsafe { &KqWorker(el.reactor) }
+	fd := el.client_fd
+	if fd < 0 || fd >= w.conns.len {
+		return false
+	}
+	mut cs := w.conns[fd]
+	if unsafe { cs == nil } || w.is_dead(cs) || cs.wake_fn == unsafe { nil } {
+		return false
+	}
+	if !cs.flush_asked {
+		cs.flush_asked = true
+		w.queue_flushed(fd, mut cs)
+	}
+	return true
+}
+
+fn (mut w KqWorker) queue_flushed(fd int, mut cs KqConn) {
+	if cs.flush_queued {
+		return
+	}
+	cs.flush_queued = true
+	w.flush_q << KqFlushNote{
+		fd:      fd
+		conn_id: cs.conn_id
+	}
+}
+
+// notify_flushed delivers .flushed to the connections queued so far that asked
+// for it (flush_asked) and have nothing left to send. One that has leaves the
+// queue, and is back in it when its last byte went out (on_writable). One that
+// asks again in its wake is looked at in the next iteration, after a wait that
+// does not block: a connection with much to send takes turns with the others.
+// Once Server.shutdown() stopped the workers the rest is told nothing: their
+// connections close with the worker.
+@[direct_array_access]
+fn (mut w KqWorker) notify_flushed() {
+	n := w.flush_q.len
+	for i in 0 .. n {
+		if stdatomic.load_i64(&w.life.n) == life_ending {
+			break
+		}
+		note := w.flush_q[i]
+		mut cs := w.conns[note.fd]
+		if unsafe { cs == nil } || w.is_dead(cs) || cs.conn_id != note.conn_id {
+			continue
+		}
+		cs.flush_queued = false
+		if !cs.flush_asked || cs.write_off < cs.write_buf.len || cs.file_remaining > 0 {
+			continue
+		}
+		cs.flush_asked = false
+		w.deliver_wake(note.fd, mut cs, .flushed, 0, unsafe { nil }, 0)
+		if cs.eof && !w.is_dead(cs) && cs.conn_id == note.conn_id && !cs.close_after_flush
+			&& cs.awaiting_fd < 0 {
+			w.takeover_eof(note.fd, mut cs) // its client ended its side, and waits for the parts
+		}
+	}
+	// The ones queued meanwhile move up: the queue keeps its buffer.
+	rest := w.flush_q.len - n
+	for i in 0 .. rest {
+		w.flush_q[i] = w.flush_q[n + i]
+	}
+	unsafe {
+		w.flush_q.len = rest
+	}
+}
+
 // deliver_wake runs connection fd's wake fn for `reason` (.posted with the
-// post's tag and data view, .timeout, .shutdown) and carries out its step:
+// post's tag and data view, .timeout, .flushed, .shutdown) and carries out its step:
 //   .close  — what it appended goes out, then the connection closes, as for
 //             any other .close. A watch the connection was parked on ends
 //             here: nothing would resume a closing connection;
@@ -431,6 +507,8 @@ fn (mut w KqWorker) queue_closed(mut cs KqConn) {
 	}
 	cs.wake_fn = unsafe { nil }
 	cs.sub_state = unsafe { nil }
+	cs.flush_asked = false
+	cs.flush_queued = false
 }
 
 // notify_closed runs the .closed notifications queued this iteration, after

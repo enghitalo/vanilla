@@ -182,6 +182,14 @@ mut:
 	// drain_waits: its wake fn answered .shutdown with .suspend, so it holds a
 	// count of the worker's in-flight counter until it closes (deliver_wake).
 	drain_waits bool
+	// flush_fd: its fd, when its wake fn is due .flushed once nothing waits to
+	// go out (wake_on_flush_conn); else -1. flush_queued: it has its note in
+	// PlainState.flush_q, one at most.
+	flush_fd     int = -1
+	flush_queued bool
+	// eof: the client ended its side, and a taken-over connection stays open
+	// for what it said it still has to send (takeover_eof).
+	eof bool
 	// The conn-mode seam (issue #136): nil (the default) means the HTTP/1.1
 	// state machine drives this connection — the hot path pays exactly one
 	// predictable nil-check in handle_readable. Set (via core.queue_takeover
@@ -308,6 +316,8 @@ mut:
 	posts          bool
 	mbox_armed     bool
 	closed_q       []ClosedNote
+	flush_q        []FlushNote // connections to look at for .flushed (notify_flushed), reused as closed_q is
+	has_notes      bool        // closed_q or flush_q has some: the one check an iteration without any pays
 	push_watermark int
 	shutdown_seen  bool
 	late_shutdown  []LateShutdown
@@ -677,6 +687,9 @@ fn end_write_wait(mut st PlainState, mut cs ConnState) {
 	}
 	cs.write_deadline = 0
 	cs.resp_seen = 0
+	if cs.flush_fd >= 0 {
+		st.queue_flushed(mut cs)
+	}
 	if cs.write_counted {
 		cs.write_counted = false
 		stdatomic.add_i64(&st.inflight.n, -1)
@@ -1187,6 +1200,7 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			cs.no_sendfile = false
 			cs.held = false
 			cs.fin = false
+			cs.eof = false
 			cs.tls_pend = 0
 			st.conns[fd] = unsafe { nil }
 			st.free_conns << cs

@@ -116,26 +116,7 @@ fn handle(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event
 		return .close
 	}
 	if slice_eq(hr.buffer, hr.method, pri_method) && slice_eq(hr.buffer, hr.path, star_target) {
-		// The http2 client connection preface. Takeover FIRST: only answer
-		// with the server preface if this worker can actually flip the mode.
-		mut bridge := take_bridge(worker_state)
-		if !core.queue_takeover(http2_takeover_conn, voidptr(bridge)) {
-			give_back_bridge(worker_state, mut bridge) // never handed out
-			core.append_str(mut res, cannot_takeover_response)
-			return .close
-		}
-		// The connection's close gives its state back (#269): the wake fn's
-		// .closed is its last call, on every close path. Where it cannot
-		// subscribe, the worker does not take the connection over either: a
-		// preface with a body so large that the worker streams it.
-		if event_loop.subscribe(bridge_event, voidptr(bridge)).is_nil() {
-			core.take_queued_takeover()
-			give_back_bridge(worker_state, mut bridge)
-			core.append_str(mut res, cannot_takeover_response)
-			return .close
-		}
-		bridge.conn.write_server_preface(mut res)
-		return .done
+		return take_over(mut res, worker_state, mut event_loop)
 	}
 	if !slice_eq(hr.buffer, hr.version, http11_version)
 		&& !slice_eq(hr.buffer, hr.version, http10_version) {
@@ -147,6 +128,32 @@ fn handle(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event
 		return .close
 	}
 	return app_route(hr, mut res, mut event_loop)
+}
+
+// take_over answers the http2 client connection preface. Takeover FIRST: only
+// answer with the server preface if this worker can actually flip the mode. Out
+// of line: once per http2 connection, in the way of every h1 request.
+@[noinline]
+fn take_over(mut res []u8, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut bridge := take_bridge(worker_state)
+	if !core.queue_takeover(http2_takeover_conn, voidptr(bridge)) {
+		give_back_bridge(worker_state, mut bridge) // never handed out
+		core.append_str(mut res, cannot_takeover_response)
+		return .close
+	}
+	// The connection's close gives its state back (#269): the wake fn's
+	// .closed is its last call, on every close path. Where it cannot
+	// subscribe, the worker does not take the connection over either: a
+	// preface with a body so large that the worker streams it.
+	if event_loop.subscribe(bridge_event, voidptr(bridge)).is_nil() {
+		core.take_queued_takeover()
+		give_back_bridge(worker_state, mut bridge)
+		core.append_str(mut res, cannot_takeover_response)
+		return .close
+	}
+	bridge.conn.limit_output(output_limit)
+	bridge.conn.write_server_preface(mut res)
+	return .done
 }
 
 // app_route is the application: plain h1 routes, protocol-blind. Async routes
