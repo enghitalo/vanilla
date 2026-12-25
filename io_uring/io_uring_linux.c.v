@@ -84,6 +84,9 @@ pub const op_hangup = u8(7)
 // op_wake: the poll on an eventfd by which another thread wakes the worker
 // (prepare_wake): only the thread that owns a ring may post to it.
 pub const op_wake = u8(8)
+// op_parked_write: the send of what a parked connection has written so far
+// (prepare_parked_send).
+pub const op_parked_write = u8(9)
 
 // poll(2) event bits (asm-generic/poll.h; identical values to the epoll bits) for
 // prepare_poll masks and for decoding a poll CQE's res (which carries the RETURNED
@@ -711,11 +714,8 @@ pub mut:
 
 	// >= 0 while a request on this connection is PARKED on the async runtime
 	// (Worker.watch returned .suspend awaiting this external fd). A parked
-	// connection has no recv or send in flight — no recv (so the slot cannot be
-	// freed under a stale CQE) and no send (responses buffered before/at the park
-	// are HELD in response_buffer until resume: an in-flight send's captured data
-	// pointer would dangle if a resume appended to, and thereby reallocated, the
-	// buffer). The op_poll CQE on awaiting_fd is what eventually resumes it.
+	// connection has no recv in flight, and no send but the one over out_buf.
+	// The op_poll CQE on awaiting_fd is what eventually resumes it.
 	awaiting_fd int = -1
 	// Where the park's deadline is in Worker.timers, -1 without one.
 	park_timer int = -1
@@ -723,6 +723,18 @@ pub mut:
 	hangup_armed bool
 	// That poll has told of the client's FIN (handle_io_uring_hangup).
 	fin bool
+
+	// What a parked connection is sending: [out_sent..out_buf.len) is still
+	// pending, and not empty means that the send is in flight. The kernel reads
+	// this buffer, so nothing appends to it (an append may move it): it was
+	// response_buffer, which the request goes on writing to, and the two changed
+	// places (prepare_parked_send). Without memory in a connection that never
+	// parked with something to send.
+	out_buf  []u8
+	out_sent int
+	// out_waiting is how much response_buffer already held, behind that send, when
+	// the request last parked.
+	out_waiting int
 }
 
 // ParkTimer is one armed park deadline (the server's iou_arm_park_timer): when
@@ -888,6 +900,9 @@ pub fn pool_release(mut w Worker, mut c Connection) {
 			c.response_buffer.len = 0
 		}
 	}
+	if c.out_buf.cap > 0 {
+		pool_drop_out_buf(mut c)
+	}
 	c.bytes_sent = 0
 	c.close_after_send = false
 	c.idle = false
@@ -906,6 +921,36 @@ pub fn pool_release(mut w Worker, mut c Connection) {
 			w.free_stack[w.free_top] = idx
 			w.free_top++
 		}
+	}
+}
+
+// pool_drop_out_buf frees the second buffer of a connection that sent while it
+// was parked. The slot keeps the one of base size, whichever of the two it is, or
+// none.
+@[noinline]
+fn pool_drop_out_buf(mut c Connection) {
+	if c.out_buf.cap == write_buf_cap {
+		swap_out_buf(mut c)
+	}
+	unsafe {
+		c.out_buf.free()
+		c.response_buffer.len = 0
+		if c.response_buffer.cap < write_buf_cap {
+			c.response_buffer.free()
+			c.response_buffer = []u8{} // pool_acquire makes one
+		}
+	}
+	c.out_buf = []u8{}
+	c.out_sent = 0
+}
+
+// swap_out_buf makes the two write buffers of a connection change places.
+@[inline]
+fn swap_out_buf(mut c Connection) {
+	unsafe {
+		out := c.out_buf
+		c.out_buf = c.response_buffer
+		c.response_buffer = out
 	}
 }
 
@@ -1071,6 +1116,65 @@ pub fn prepare_send(ring &Ring, mut c Connection, data &u8, data_len u64) bool {
 		}
 	}
 	return true
+}
+
+// prepare_parked_send posts a send for all of response_buffer, which becomes
+// out_buf: the request that is parked goes on writing to the other buffer,
+// empty now, while the kernel reads this one. Out of the way of the requests
+// that do not park: a completion of its own (op_parked_write). Only without
+// another such send in flight. Returns false, and changes nothing, if the SQ
+// is full.
+pub fn prepare_parked_send(ring &Ring, mut c Connection) bool {
+	if !post_parked_send(ring, mut c, c.response_buffer.data, c.response_buffer.len) {
+		return false
+	}
+	swap_out_buf(mut c)
+	$if !gcboehm ? {
+		if c.response_buffer.cap == 0 {
+			// Its blocks are freed as it outgrows them; without a collector V
+			// otherwise leaves them behind, for each connection.
+			unsafe { c.response_buffer.flags.set(.noslices) }
+		}
+	}
+	c.out_sent = 0
+	c.out_waiting = 0
+	return true
+}
+
+// prepare_parked_send_rest posts the rest of a parked send that the socket took
+// in part.
+pub fn prepare_parked_send_rest(ring &Ring, mut c Connection) bool {
+	return post_parked_send(ring, mut c, unsafe { &u8(c.out_buf.data) + c.out_sent },
+		c.out_buf.len - c.out_sent)
+}
+
+fn post_parked_send(ring &Ring, mut c Connection, data voidptr, data_len int) bool {
+	sqe := next_sqe(ring)
+	if unsafe { sqe == nil } {
+		return false
+	}
+	unsafe {
+		*sqe = Sqe{
+			opcode:    ioring_op_send
+			fd:        c.fd
+			addr:      u64(data)
+			len:       u32(data_len)
+			op_flags:  u32(C.MSG_NOSIGNAL)
+			user_data: encode_user_data(op_parked_write, &c)
+		}
+	}
+	return true
+}
+
+// parked_send_done ends the send of prepare_parked_send, which is complete. The
+// first buffer takes its place back, unless the other one has something to send
+// by now.
+pub fn parked_send_done(mut c Connection) {
+	c.out_buf.clear()
+	c.out_sent = 0
+	if c.response_buffer.len == 0 {
+		swap_out_buf(mut c)
+	}
 }
 
 // prepare_poll posts a ONESHOT IORING_OP_POLL_ADD on an external fd (a watched DB

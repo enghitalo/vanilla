@@ -180,7 +180,7 @@ fn iou_on_park_timeout(mut env IouEnv, mut conn io_uring.Connection, limits Limi
 	if cont == unsafe { nil } {
 		// A park always has its watch, so this does not happen; if it did,
 		// nothing could ever resume the request: close it.
-		iou_release(env.worker, mut conn, active_conns, limits.max_connections > 0)
+		iou_cut_parked(mut env, mut conn, limits, active_conns)
 		return
 	}
 	if owned {
@@ -311,15 +311,15 @@ fn handle_io_uring_hangup(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, acti
 // the connection already owes goes out first, unless it failed: the client may
 // have closed only its half, and still read (RFC 9112 §9.6).
 fn iou_client_left(mut env IouEnv, mut conn io_uring.Connection, failed bool, limits Limits, active_conns &core.Counter) {
+	if failed {
+		iou_cut_parked(mut env, mut conn, limits, active_conns)
+		return
+	}
 	iou_inflight_add(env.worker, 1) // until what it owes is counted by its send
 	ext_fd := conn.awaiting_fd
 	iou_unpark(env.worker, mut conn)
 	env.iou_detach_rejected_watch(ext_fd, unsafe { &conn })
-	if failed {
-		iou_release(env.worker, mut conn, active_conns, limits.max_connections > 0)
-	} else {
-		conn.close_after_send = true
-		iou_finish_resume(mut env, mut conn, limits, active_conns)
-	}
+	conn.close_after_send = true
+	iou_finish_resume(mut env, mut conn, limits, active_conns)
 	iou_inflight_add(env.worker, -1)
 }
