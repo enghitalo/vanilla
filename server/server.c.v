@@ -352,12 +352,8 @@ fn (s Server) stop_listening() {
 			iou_signal_drain(s.drain_fd)
 		}
 	}
-	// The socket file outlives the process unless removed. Before the listener
-	// closes: from then on another server may own the path
-	// (create_unix_server_socket also unlinks a stale one defensively).
-	if s.unix_socket_path != '' {
-		socket.unlink_socket_path(s.unix_socket_path)
-	}
+	// The socket file outlives the process unless removed.
+	s.listeners.unlink_path()
 	s.listeners.shut()
 }
 
@@ -634,7 +630,7 @@ pub fn new_server(config ServerConfig) !Server {
 		threads:            []thread{len: n_workers, cap: n_workers}
 		inflight:           []&core.Counter{len: n_workers, init: &core.Counter{}}
 		listener_fds:       listener_fds
-		listeners:          socket.new_listeners(listener_fds)
+		listeners:          socket.new_listeners(listener_fds, config.unix_socket_path)
 		mailboxes:          mailboxes
 		push_watermark:     config.push_watermark_bytes
 	}

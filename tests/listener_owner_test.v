@@ -22,7 +22,8 @@
 //   * a second drain() leaves alone what took that number since, and one
 //     made while the first still drains waits as well;
 //   * a server that takes the AF_UNIX path while the first still drains keeps
-//     its socket file;
+//     its socket file, and so does one that took it before the first was told
+//     to end, as in a rolling restart (#481);
 //   * drain() before run() closes the listener itself, and run() then
 //     returns at once;
 //   * the issue's sequence: server A stopped, then server B on the same path,
@@ -373,6 +374,75 @@ fn test_epoll_drain_leaves_the_next_servers_path() ! {
 	assert freed
 	assert draining == 1, 'server A was done before server B started: nothing was tested'
 	assert served == 4, 'server B answered ${served} of 4 after server A had drained'
+}
+
+// B takes A's path while A serves, and then A ends.
+fn check_rolling_restart(backend server.IOBackend) ! {
+	path := lo_path('rolling', true)
+	for only_drain in [true, false] {
+		mut a := vtest.start(server.ServerConfig{
+			io_multiplexing:  backend
+			unix_socket_path: path
+			workers:          1
+			handler:          lo_handler_a
+		})!
+		mut b := vtest.start(server.ServerConfig{
+			io_multiplexing:  backend
+			unix_socket_path: path
+			workers:          1
+			handler:          lo_handler_b
+		})!
+		if only_drain {
+			a.server_ref().drain(500)
+		} else {
+			assert a.server_ref().shutdown(500)
+		}
+		kept := os.exists(path)
+		served := if kept { lo_answers(mut b, 4, lo_b)! } else { 0 }
+		a.stop()
+		b.stop()
+		assert kept, '${backend}, only drained ${only_drain}: server A removed the socket file of server B'
+		assert served == 4, '${backend}, only drained ${only_drain}: server B answered ${served} of 4'
+		assert !os.exists(path), '${backend}: server B left its socket file'
+	}
+}
+
+fn test_epoll_rolling_restart() ! {
+	check_rolling_restart(.epoll)!
+}
+
+fn test_iouring_rolling_restart() ! {
+	if vtest.iouring_ready()! {
+		check_rolling_restart(.io_uring)!
+	}
+}
+
+fn test_poll_rolling_restart() ! {
+	$if vanilla_poll ? {
+		check_rolling_restart(.poll)!
+	}
+}
+
+// The program closed A's listener, so its inode is free, and the file system may
+// give it to B's socket file (ext4 does): the inode alone does not tell them
+// apart.
+fn test_a_lost_listener_leaves_the_next_servers_path() ! {
+	path := lo_path('lost', true)
+	a := server.new_server(server.ServerConfig{
+		unix_socket_path: path
+		workers:          1
+		handler:          lo_handler_a
+	})!
+	C.close(a.socket_fd)
+	mut b := vtest.start(server.ServerConfig{
+		unix_socket_path: path
+		workers:          1
+		handler:          lo_handler_b
+	})!
+	a.drain(0)
+	kept := os.exists(path)
+	b.stop()
+	assert kept, 'server A removed the socket file of server B'
 }
 
 fn check_second_drain_leaves_number_alone(backend server.IOBackend) ! {
