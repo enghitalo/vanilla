@@ -7,6 +7,8 @@
 //     is parked for good see the end; a timer stops; subscriptions get
 //     .shutdown, then .closed, and then on_worker_stop runs, last and once per
 //     worker, with the worker's own fd still open; run() returns;
+//   * a response nobody reads, an upload that stalls, half a request, a request
+//     parked on its own socket and one on a fd of its own are cut (Linux);
 //   * 20 servers, one after another, with such clients: the process has as many
 //     threads and fds after the last as after the first (Linux: /proc);
 //   * drain() alone leaves the workers serving, and shutdown() after it ends
@@ -34,12 +36,16 @@ import transport
 import vtest
 
 #flag windows -I @VMODROOT/testkit/windows
+#include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
 fn C.close(fd int) int
+fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
+fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 
 const se_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
 const se_workers = 2
+const se_big = 6 * 1024 * 1024 // more than the sockets take
 
 // SeState is what the server of one check counts. Atomic: workers and the test
 // both use it.
@@ -54,6 +60,7 @@ mut:
 	closed   i64             // .closed wakes
 	entered  i64             // requests inside /hold, /park or /subscribe
 	hold     i64             // /hold returns once this is 0, or after ten seconds
+	pair     i64             // what /pair watches: the server's end of a pair
 	inside   i64             // 1 + what a handler's own shutdown() gave
 	handle   core.ConnHandle // of the one /subscribe-keep, set before `entered`
 	server   &server.Server = unsafe { nil }
@@ -147,6 +154,22 @@ fn se_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			el.watch_fd(testkit.signal_fd(false), .readable, se_never, unsafe { nil })
 			stdatomic.add_i64(&st.entered, 1)
 			return .suspend
+		}
+		'/own' {
+			el.watch_fd(client_fd, .readable, se_never, unsafe { nil })
+			stdatomic.add_i64(&st.entered, 1)
+			return .suspend
+		}
+		'/pair' {
+			el.watch_fd(int(stdatomic.load_i64(&st.pair)), .readable, se_never, unsafe { nil })
+			stdatomic.add_i64(&st.entered, 1)
+			return .suspend
+		}
+		'/big' {
+			core.append_str(mut out, 'HTTP/1.1 200 OK\r\nContent-Length: ${se_big}\r\n\r\n')
+			out << []u8{len: se_big, init: `x`}
+			stdatomic.add_i64(&st.entered, 1)
+			return .done
 		}
 		'/subscribe', '/subscribe-keep' {
 			if !core.queue_takeover(se_conn, unsafe { nil }) {
@@ -281,6 +304,47 @@ fn se_check_shutdown_ends_everything(uring bool) ! {
 	assert h.server_ref().shutdown(0), 'a second shutdown() gave false'
 	h.stop()
 	assert stdatomic.load_i64(&st.stops) == se_workers
+}
+
+fn test_work_in_every_state_is_cut() ! {
+	$if linux {
+		for uring in se_lanes()! {
+			se_check_work_in_every_state_is_cut(uring)!
+		}
+	}
+}
+
+// Each of these has the kernel, or the worker, wait for something else.
+fn se_check_work_in_every_state_is_cut(uring bool) ! {
+	mut st := &SeState{}
+	mut sv := [i32(-1), -1]! // C ints
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	st.pair = sv[0]
+	mut h := vtest.start(se_config(st, uring))!
+	unread := se_client(h, '/big')! // a response that it does not read
+	own := se_client(h, '/own')! // parked on its own socket
+	pair := se_client(h, '/pair')! // parked on a fd of its own
+	upload := se_client(h, '')! // an upload that has not all come
+	assert testkit.fd_write_all(upload, 'POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\nabc'.bytes(),
+		5000)
+	partial := se_client(h, '')! // half a request
+	assert testkit.fd_write_all(partial, 'GET / HT'.bytes(), 5000)
+	assert se_wait(&st.entered, 3)
+	time.sleep(20 * time.millisecond)
+	sw := time.new_stopwatch()
+	assert h.server_ref().shutdown(50), 'uring ${uring}: shutdown() gave false'
+	took := sw.elapsed().milliseconds()
+	// The request's own fd was closed, for good: its peer is told.
+	mut b := [1]u8{}
+	told := C.vanilla_recv(sv[1], &b[0], 1, C.MSG_DONTWAIT)
+	assert told == 0, 'uring ${uring}: the fd of a parked request is still open'
+	C.close(sv[1])
+	for i, fd in [unread, own, pair, upload, partial] {
+		assert se_ended(fd), 'uring ${uring}: client ${i} was left open'
+	}
+	assert took < 450, 'uring ${uring}: ${took} ms to end the workers'
+	assert stdatomic.load_i64(&st.stops) == se_workers
+	h.stop()
 }
 
 fn test_servers_one_after_another_leave_nothing() ! {
