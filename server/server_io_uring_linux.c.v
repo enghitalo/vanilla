@@ -878,7 +878,8 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 			}
 			for i in 0 .. int(n) {
 				// Looked at before every completion, not every batch: a batch of
-				// slow handlers would run long past the grace.
+				// slow handlers would run long past the grace. Nowhere else: the
+				// poll of stop_fd (iou_arm_wakes) completes too.
 				if stdatomic.load_i64(&stop.n) < 0 {
 					io_uring.cq_advance(&worker.ring, u32(i))
 					return
@@ -893,9 +894,6 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 			// to free SQ slots before draining the rest (keeps the SQ from ever
 			// overflowing, regardless of how many completions piled up).
 			io_uring.submit(&worker.ring)
-		}
-		if stdatomic.load_i64(&stop.n) < 0 {
-			return
 		}
 		// Then the parks whose deadline has passed: a fd that became ready in
 		// this batch came first.

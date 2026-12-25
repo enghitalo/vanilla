@@ -604,6 +604,7 @@ pub fn submit_and_wait_timeout(ring &Ring, wait_nr u32, ts &KernelTimespec) int 
 // with one cq_advance(n) once the batch is dispatched. When the CQ is empty but
 // the kernel holds completions back (see cq_needs_flush), one
 // io_uring_enter(GETEVENTS) posts them first.
+@[inline]
 pub fn peek_batch_cqe(ring &Ring, cqes &&Cqe, count u32) u32 {
 	mut flushed := false
 	for {
