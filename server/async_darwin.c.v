@@ -82,10 +82,15 @@ const kq_table_min = 1024
 // KqWatch.client_fd when nothing waits on the fd, when a tombstone does
 // (drop_watch), and when a clientless watch does (run_background).
 // kq_watch_orphaned is also the client_fd of a tombstone run's EventLoop,
-// which tells its watches from a clientless one's (-1).
+// which tells its watches from a clientless one's (-1). kq_watch_wait and
+// kq_watch_dead_wait: a wait of watch_fd_stream (stream_watch_darwin.c.v), open
+// or not any more. None is a connection's number, so whoever looks up a parked
+// request's place by its number never finds one of these.
 const kq_watch_free = -1
 const kq_watch_orphaned = -2
 const kq_watch_background = -3
+const kq_watch_wait = -4
+const kq_watch_dead_wait = -5
 
 // KqConn is one connection's state, from its first event to its close. The
 // poll backend's PollConn is its twin; awaiting_fd and the three flags after
@@ -127,7 +132,16 @@ mut:
 	sub_state  voidptr
 	wake_gen   u32
 	wake_armed bool
-	held       bool // an interim 100 Continue waits for the file region to be out (file_first)
+	// drain_waits: its wake fn answered .shutdown with .suspend, so it holds a
+	// count of the worker's in-flight counter until it closes (deliver_wake).
+	drain_waits bool
+	// Its open watch_fd_stream waits (stream_watch_darwin.c.v), in no order. The
+	// buffer stays with the state for its next connection.
+	streams []KqWait
+	// One of them was on a fd the app closed: the connection closes at the end
+	// of this loop iteration (strand_wait).
+	stranded bool
+	held     bool // an interim 100 Continue waits for the file region to be out (file_first)
 	// TLS only (tls_darwin.c.v). tls: how the connection's bytes move
 	// (kq_tls_plain for plain HTTP). tls_pend: the length a write that stopped
 	// midway must be retried with (kq_tls_send). sess: the Mbed TLS session.
@@ -141,11 +155,9 @@ mut:
 // the first one's, the head of the line, and queue holds the others in order
 // (watch_queue_darwin.c.v); gen, writable, persistent and armed are the fd's.
 struct KqWatch {
+	KqSlot
 mut:
-	client_fd  int = kq_watch_free // the parked connection, kq_watch_free, kq_watch_orphaned or kq_watch_background
-	gen        u64 // the udata its kqueue registration carries
-	cont       core.WakeFn = unsafe { nil }
-	udata      voidptr     = unsafe { nil }
+	gen        u64      // the udata its kqueue registration carries
 	writable   bool     // waits for EVFILT_WRITE (else EVFILT_READ)
 	persistent bool     // caller-owned (watch_fd_persistent): never closed here
 	armed      bool     // registration `gen` is in the kqueue: armed, and its event not served yet
@@ -231,6 +243,14 @@ mut:
 	park_fd    int = -1
 	park_ms    int
 	timing_out bool
+	// The wait of watch_fd_stream whose continuation runs now
+	// (stream_watch_darwin.c.v): what a registration may do with its payload
+	// (kq_run_none: none runs), whether a tombstone's registered again, its fd,
+	// and its payload.
+	wait_run   u8
+	wait_again bool
+	wait_fd    int = -1
+	wait_key   voidptr
 }
 
 // process_kqueue_worker is the worker loop (one per worker thread). Client
@@ -405,17 +425,27 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		}
 		// The batch is over: the slots of the connections it closed are free.
 		if w.closed.len > 0 {
-			for fd in w.closed {
-				w.conns[fd] = unsafe { nil }
-			}
-			w.closed.clear()
+			w.free_closed()
 		}
 		// Subscriptions that ended this iteration, whatever closed them, get
 		// their .closed now, before the next wait.
 		if w.closed_q.len > 0 {
 			w.notify_closed()
+			if w.closed.len > 0 {
+				w.free_closed() // it closes a connection whose wait can never end
+			}
 		}
 	}
+}
+
+// free_closed frees the slots of the connections closed since the batch was
+// read: none of its events is still to come.
+@[direct_array_access]
+fn (mut w KqWorker) free_closed() {
+	for fd in w.closed {
+		w.conns[fd] = unsafe { nil }
+	}
+	w.closed.clear()
 }
 
 // conn_for creates the state of a connection the worker sees for the first
@@ -497,6 +527,14 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	}
 	if cs.write_deadline != 0 {
 		w.parked--
+	}
+	if cs.streams.len > 0 {
+		w.end_waits(fd, mut cs) // their last calls come before .closed
+	}
+	cs.stranded = false
+	if cs.drain_waits {
+		cs.drain_waits = false
+		stdatomic.add_i64(&w.inflight.n, -1)
 	}
 	if cs.wake_fn != unsafe { nil } {
 		// A subscription ends with the connection: its wake fn gets .closed
@@ -653,9 +691,13 @@ fn (mut w KqWorker) update_read_deadline(mut cs KqConn) {
 // what is already appended still goes out, then the connection closes. No
 // further request is served, so the buffered leftover goes, and so does a
 // read deadline (an idle one too), which would cut the flush short (the write
-// deadline bounds it).
+// deadline bounds it). Its watch_fd_stream waits end: nothing may follow what
+// is appended.
 @[inline]
-fn (mut w KqWorker) begin_close(mut cs KqConn) {
+fn (mut w KqWorker) begin_close(fd int, mut cs KqConn) {
+	if cs.streams.len > 0 {
+		w.end_waits(fd, mut cs)
+	}
 	unsafe {
 		cs.read_buf.len = 0
 	}
@@ -752,7 +794,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 			if target > kq_stream_body_above && target <= w.req_cap {
 				match w.start_body_drain(fd, mut cs, target) {
 					1 { continue } // draining started; keep consuming the body
-					2 { w.begin_close(mut cs) }
+					2 { w.begin_close(fd, mut cs) }
 					else {}
 				}
 
@@ -812,7 +854,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				break
 			}
 			if cs.body_drain == 0 && (cs.write_buf.len > cs.write_off || cs.file_remaining > 0) {
-				w.begin_close(mut cs)
+				w.begin_close(fd, mut cs)
 				cs.eof = true
 				break
 			}
@@ -857,7 +899,7 @@ fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 	}
 	buffered := cs.read_buf.len
 	if !w.drain_requests(fd, mut cs) {
-		w.begin_close(mut cs)
+		w.begin_close(fd, mut cs)
 		return false
 	}
 	if cs.read_buf.len < buffered {
@@ -883,7 +925,7 @@ fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 		if cs.file_remaining <= 0 || kq_materialise_file(mut cs) {
 			cs.write_buf << response.status_413_response
 		}
-		w.begin_close(mut cs)
+		w.begin_close(fd, mut cs)
 		return false
 	}
 	return true
@@ -1304,15 +1346,7 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 		w.drop_watch(earlier, client_fd)
 	}
 	if ext_fd >= w.watches.len {
-		mut new_len := if w.watches.len == 0 { kq_table_min } else { w.watches.len }
-		for new_len <= ext_fd {
-			new_len *= 2
-		}
-		mut grown := []KqWatch{len: new_len}
-		for i in 0 .. w.watches.len {
-			grown[i] = w.watches[i]
-		}
-		w.watches = grown
+		w.grow_watches(ext_fd)
 	}
 	writable := interest == .writable
 	if ext_fd == client_fd {
@@ -1337,10 +1371,12 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 			w.read_filter(ext_fd, mut cs, true)
 		}
 		w.watches[ext_fd] = KqWatch{
-			client_fd: client_fd
-			cont:      cont
-			udata:     udata
-			writable:  writable
+			KqSlot:   KqSlot{
+				client_fd: client_fd
+				cont:      cont
+				udata:     udata
+			}
+			writable: writable
 		}
 		ev.last_watched = ext_fd
 		w.park_fd = client_fd
@@ -1424,6 +1460,21 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 	}
 }
 
+// grow_watches makes the watch table hold ext_fd. Out of line: a worker that
+// has served its peak never comes here again.
+@[direct_array_access; noinline]
+fn (mut w KqWorker) grow_watches(ext_fd int) {
+	mut new_len := if w.watches.len == 0 { kq_table_min } else { w.watches.len }
+	for new_len <= ext_fd {
+		new_len *= 2
+	}
+	mut grown := []KqWatch{len: new_len}
+	for i in 0 .. w.watches.len {
+		grown[i] = w.watches[i]
+	}
+	w.watches = grown
+}
+
 // drop_watch ends the watch `client_fd` holds on ext_fd without resuming its
 // request: the connection is closing, or the call that armed the watch did
 // not park on it (.done/.close after watch_fd, a second watch).
@@ -1485,6 +1536,8 @@ fn (mut w KqWorker) on_watch_event(ext_fd int, gen u64, ready_err bool) {
 			w.run_orphan(ext_fd, ready_err)
 		} else if client_fd == kq_watch_background {
 			w.run_background(ext_fd, ready_err)
+		} else if client_fd == kq_watch_wait || client_fd == kq_watch_dead_wait {
+			w.run_wait(ext_fd, ready_err)
 		}
 		// Whoever ran either watches the fd again (armed) or gave its place
 		// to the next waiter, which has not run yet.
@@ -1611,14 +1664,14 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 		w.drop_watch(armed, fd)
 	}
 	if step != .done {
-		w.begin_close(mut cs)
+		w.begin_close(fd, mut cs)
 	} else if !w.dispatch(fd, mut cs) {
 		// closing
 	} else if cs.awaiting_fd < 0 {
 		if cs.eof {
 			// The peer half-closed while this request was parked: everything
 			// it sent is answered now, and nothing more can come.
-			w.begin_close(mut cs)
+			w.begin_close(fd, mut cs)
 		} else if cs.read_off {
 			// A full buffer had EVFILT_READ switched off (on_readable_parked).
 			w.read_filter(fd, mut cs, true)

@@ -5,7 +5,8 @@
 // wake_after timer, the server's shutdown, and, last, its close. The
 // connection stays in takeover mode the whole time: it keeps reading client
 // frames, it is not parked (it holds no in-flight count, so
-// Server.shutdown(grace) does not wait for it), and the wake fn runs on the
+// Server.shutdown(grace) does not wait for it, unless its wake fn asks for that:
+// KqConn.drain_waits), and the wake fn runs on the
 // same thread as its ConnHandler, never at the same time. What a wake fn
 // appends is sent by the connection's flush, so on an HTTPS connection it
 // goes through the TLS session like every other byte.
@@ -40,11 +41,14 @@ import sync.stdatomic
 const kq_push_default_watermark = 1024 * 1024
 
 // KqClosedNote is a .closed notification due: the subscription that ended,
-// and its connection's id (core.EventLoop.conn_id).
+// and its connection's id (core.EventLoop.conn_id). Or, with `cancelled`, a
+// .cancelled one: a watch_fd_stream wait's last call (stream_watch_darwin.c.v).
 struct KqClosedNote {
 	wake_fn   core.WakeFn = unsafe { nil }
 	sub_state voidptr
 	conn_id   u64
+	stranded  int = -1 // .cancelled: the connection to close after it (strand_wait), if it is still conn_id's
+	cancelled bool
 }
 
 // KqLateShutdown is a connection that subscribed after its worker delivered
@@ -202,6 +206,8 @@ fn (mut w KqWorker) on_wake_timer(conn_id u64, udata u64) {
 //   .close  — what it appended goes out, then the connection closes, as for
 //             any other .close. A watch the connection was parked on ends
 //             here: nothing would resume a closing connection;
+//   .suspend, to .shutdown — the connection counts as in flight until it closes
+//             (KqConn.drain_waits), and the rest as for .done;
 //   else    — over the push watermark the connection is closed (a subscriber
 //             that does not read); otherwise what was appended is flushed,
 //             unless a flush is already waiting on EVFILT_WRITE, which sends it.
@@ -259,6 +265,10 @@ fn (mut w KqWorker) deliver_wake(fd int, mut cs KqConn, reason core.WakeReason, 
 		w.drop_watch(el.last_watched, fd)
 	}
 	mut ending := step == .close
+	if step == .suspend && reason == .shutdown && !cs.drain_waits {
+		cs.drain_waits = true
+		stdatomic.add_i64(&w.inflight.n, 1)
+	}
 	if cs.awaiting_fd >= 0 {
 		if ending {
 			w.drop_watch(cs.awaiting_fd, fd)
@@ -270,7 +280,7 @@ fn (mut w KqWorker) deliver_wake(fd int, mut cs KqConn, reason core.WakeReason, 
 		}
 	}
 	if ending {
-		w.begin_close(mut cs)
+		w.begin_close(fd, mut cs)
 		w.end_burst(fd, mut cs)
 		return true
 	}
@@ -423,7 +433,9 @@ fn (mut w KqWorker) queue_closed(mut cs KqConn) {
 // notify_closed runs the .closed notifications queued this iteration, after
 // every close of it: each wake fn exactly once, with a scratch response, no
 // connection (ready_fd -1, but the closed connection's conn_id) and no
-// watches. Called before the worker waits again.
+// watches. The last calls of the waits that ended (.cancelled) are in the same
+// queue: one that ended with its connection comes before that .closed. Called
+// before the worker waits again.
 @[direct_array_access]
 fn (mut w KqWorker) notify_closed() {
 	for i := 0; i < w.closed_q.len; i++ {
@@ -435,13 +447,23 @@ fn (mut w KqWorker) notify_closed() {
 			loop_fd:  w.kq
 			reactor:  unsafe { voidptr(w) }
 			register: core.reject_register
-			reason:   .closed
+			reason:   if note.cancelled {
+				core.WakeReason.cancelled
+			} else {
+				core.WakeReason.closed
+			}
 			conn_id:  note.conn_id
 		}
 		core.set_queue_file_allowed(false)
 		call_wake(note.wake_fn, mut w.scratch, -1, false, note.sub_state, w.state, mut el)
 		core.set_queue_file_allowed(true)
 		w.drop_queued_takeover()
+		if note.stranded >= 0 {
+			mut cs := w.conns[note.stranded]
+			if unsafe { cs != nil } && !w.is_dead(cs) && cs.conn_id == note.conn_id {
+				w.close_conn(note.stranded, mut cs)
+			}
+		}
 	}
 	unsafe {
 		w.closed_q.len = 0

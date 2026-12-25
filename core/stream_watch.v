@@ -36,11 +36,14 @@ module core
 // the continuation closes it when it is done with it, and the runtime closes
 // it if the wait is cancelled or the connection closes first. With
 // `persistent` it is the application's, and the runtime never closes it: only
-// such a fd can have more than one wait. Never close a fd that waits are still
+// such a fd can have more than one wait, or a parked request besides. Never close a fd that waits are still
 // on, but from the continuation of its only one: nothing comes for them any
 // more. When this worker sees the fd's number again they get .cancelled, and
 // their connections close. So before a pooled connection is made anew, every
-// wait on the old one is to be answered and cancelled.
+// wait on the old one is to be answered and cancelled. On kqueue make the new
+// one before the old is closed, so that its fd has another number: in a
+// continuation that runs for the old fd the worker cannot tell the two apart,
+// and a wait still owed a reply there would take the new one's.
 //
 // The payload belongs to the runtime from the moment watch_fd_stream returned
 // true until the wait's LAST CALL. There is exactly one, whatever ends the wait:
@@ -81,7 +84,7 @@ module core
 // The end of a wait does not call the ConnHandler: bytes that it left
 // unconsumed are given to it again when more come from the client.
 //
-// The epoll workers have it. Elsewhere watch_fd_stream returns false.
+// The epoll and kqueue workers have it. Elsewhere watch_fd_stream returns false.
 
 // StreamWatch is what watch_fd_stream may be told besides.
 @[params]
@@ -103,8 +106,8 @@ pub type StreamWatchFn = fn (mut event_loop EventLoop, fd int, interest WatchInt
 //   - on a backend without such waits, and for a connection that is not taken
 //     over or is closing;
 //   - for a fd below 0, one that the event loop does not take (a regular
-//     file), the connection's own socket, and one that has a wait already and
-//     is not `persistent`;
+//     file, on epoll), the connection's own socket, and one that has a wait
+//     already and is not `persistent`;
 //   - for a payload whose wait is on another fd (cancel that one, or move it
 //     from its own continuation); and, in the .timeout run of a persistent
 //     fd, for its payload on another fd: the reply of this one is still due to

@@ -1486,6 +1486,12 @@ fn test_kqueue_tls_takeover_and_push() ! {
 	}
 }
 
+fn test_kqueue_tls_wait_does_not_park() ! {
+	$if macos {
+		check_tls_wait_does_not_park(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_tls_taken_over_client_close_is_noticed() ! {
 	$if macos {
 		check_tls_taken_over_client_close_is_noticed(unsafe { server.IOBackend(0) })!

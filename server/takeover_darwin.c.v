@@ -152,7 +152,7 @@ fn (mut w KqWorker) takeover_eof(fd int, mut cs KqConn) bool {
 		w.drop_watch(cs.awaiting_fd, fd)
 		w.park(mut cs, -1)
 	}
-	w.begin_close(mut cs)
+	w.begin_close(fd, mut cs)
 	cs.eof = true
 	return true
 }
@@ -270,7 +270,7 @@ fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
 		// peer that reads nothing hold the connection, and its 8 MiB, open.
 		// What the one flush could not send is dropped, so the caller's
 		// end_burst finds nothing owed and closes.
-		w.begin_close(mut cs)
+		w.begin_close(fd, mut cs)
 		if w.flush(fd, mut cs) != 1 {
 			unsafe {
 				cs.write_buf.len = cs.write_off
@@ -279,7 +279,7 @@ fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
 		return false
 	}
 	if !alive {
-		w.begin_close(mut cs)
+		w.begin_close(fd, mut cs)
 	}
 	return alive
 }

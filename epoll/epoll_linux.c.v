@@ -132,6 +132,17 @@ pub fn add_fd_to_epoll_tagged(epoll_fd int, fd int, events u32) int {
 	return 0
 }
 
+// fd_in_epoll reports whether fd is in the epoll set, without touching what it
+// is there for.
+pub fn fd_in_epoll(epoll_fd int, fd int) bool {
+	mut ev := C.epoll_event{}
+	if C.epoll_ctl(epoll_fd, C.EPOLL_CTL_ADD, fd, &ev) == 0 {
+		C.epoll_ctl(epoll_fd, C.EPOLL_CTL_DEL, fd, &ev)
+		return false
+	}
+	return C.errno == C.EEXIST
+}
+
 // Change the watched events for an fd already in the epoll set (EPOLL_CTL_MOD).
 // Used to add/drop EPOLLOUT when a response is parked for backpressure.
 pub fn mod_fd_in_epoll(epoll_fd int, fd int, events u32) int {

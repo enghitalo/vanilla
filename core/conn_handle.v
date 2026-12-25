@@ -18,7 +18,8 @@ module core
 //               still to be done before the connection may close (HTTP/2
 //               streams still open, the peer's close frame still to come):
 //               it then counts as in flight until it closes, so the drain
-//               waits for it, up to its grace (epoll);
+//               waits for it, up to its grace (epoll,
+//               kqueue);
 //   .closed   — the LAST call: the connection is gone, for whatever reason
 //               (peer, error, timeout, pending-write cap, shutdown). `response`
 //               is scratch; event_loop.conn_id() still names the connection.
