@@ -125,6 +125,7 @@ mut:
 	hdr_stream     u32
 	hdr_end_stream bool
 	hdr_refused    bool
+	hdr_late       bool // refuse_incomplete came before its end: its stream is refused then
 	hdr_trailers   bool
 	hdr_malformed  bool
 	hdr_block      []u8
@@ -215,6 +216,7 @@ pub fn (mut c ServerConn) reset() {
 	c.hdr_stream = 0
 	c.hdr_end_stream = false
 	c.hdr_refused = false
+	c.hdr_late = false
 	c.hdr_trailers = false
 	c.hdr_malformed = false
 	clear_buffer(mut c.hdr_block)
@@ -241,8 +243,8 @@ fn clear_fields(mut fields []HeaderField) {
 // goaway appends a GOAWAY naming the last stream this connection processes:
 // the newest the client had opened when the first one was sent. A later
 // GOAWAY repeats it, since the client may be retrying the streams above it
-// elsewhere already (RFC 9113 §6.8). The connection goes on serving; see
-// going_away and refuses for a graceful end.
+// elsewhere already (RFC 9113 §6.8). The connection goes on serving the ones up
+// to it, and refuses those above; see going_away for a graceful end.
 pub fn (mut c ServerConn) goaway(mut out []u8, code ErrorCode) {
 	if !c.goaway_sent {
 		c.goaway_sent = true
@@ -257,23 +259,61 @@ pub fn (c &ServerConn) going_away() bool {
 }
 
 // refuses reports whether the GOAWAY told the client that stream_id would not
-// be processed: a request that crossed it on the wire, to be refused.
-pub fn (c &ServerConn) refuses(stream_id u32) bool {
+// be processed. A request that crossed it on the wire is refused as it comes,
+// so that a client cannot keep the connection open with more of them.
+fn (c &ServerConn) refuses(stream_id u32) bool {
 	return c.goaway_sent && stream_id > c.goaway_last
+}
+
+// refuse_incomplete resets the streams whose requests are still arriving
+// (REFUSED_STREAM: not processed, the client may ask again elsewhere): at once,
+// or when its header block ends. For a server that is to close the connection
+// without waiting for the client. What the client has sent of them meanwhile is
+// dropped as it comes.
+pub fn (mut c ServerConn) refuse_incomplete(mut out []u8) {
+	c.streams.ids_into(mut c.iter_ids)
+	for id in c.iter_ids {
+		mut s := c.streams.get(id) or { continue }
+		if !s.remote_done && !s.rejected {
+			write_rst_stream(mut out, id, .refused_stream)
+			s.rejected = true
+			c.answered(mut out, mut s)
+		}
+	}
+	c.hdr_late = c.hdr_expecting
 }
 
 // open_streams is how many streams still await the end of their request or of
 // their response: one parked on flow control counts, and so does one whose
-// header block is still arriving. A malformed one, already reset, does not:
-// its client may never send anything on it again. Walks the stream table.
+// header block is still arriving. A malformed or refused one does not, reset
+// already or to be when its header block ends: its client may never send
+// anything on it again. Walks the stream table.
 pub fn (c &ServerConn) open_streams() int {
-	mut n := if c.hdr_expecting && !c.hdr_trailers { 1 } else { 0 }
+	mut n := 0
+	if c.hdr_expecting && !c.hdr_trailers && !c.hdr_refused && !c.hdr_late
+		&& !c.refuses(c.hdr_stream) {
+		n = 1
+	}
 	for i in 0 .. stream_slots {
 		if c.streams.ids[i] != 0 && !c.streams.vals[i].rejected {
 			n++
 		}
 	}
 	return n
+}
+
+// is_open reports whether the stream still awaits the end of its request or of
+// its response.
+pub fn (c &ServerConn) is_open(stream_id u32) bool {
+	return c.streams.has(stream_id)
+}
+
+// streams_ended reports whether a stream ended during the last consume, or
+// since: the client reset it, or a window it opened let an answer out. A server
+// whose streams wait for something looks then for those that nobody waits for
+// any more (is_open).
+pub fn (c &ServerConn) streams_ended() bool {
+	return c.retired
 }
 
 // can_park reports whether `more` bytes of the stream's response DATA can wait
@@ -522,6 +562,7 @@ fn (mut c ServerConn) on_headers(fh FrameHeader, payload []u8, mut out []u8, mut
 	}
 	c.hdr_trailers = false
 	c.hdr_refused = false
+	c.hdr_late = false
 	c.hdr_malformed = false
 	if fh.flags & flag_priority != 0 {
 		if off + 5 > end {
@@ -678,7 +719,7 @@ fn (mut c ServerConn) return_windows(mut out []u8) {
 	for i in 0 .. stream_slots {
 		if c.streams.ids[i] != 0 {
 			mut s := c.streams.vals[i]
-			if !s.remote_done {
+			if !s.remote_done && !s.rejected {
 				s.return_window(mut out, c.streams.ids[i])
 			}
 		}
@@ -755,13 +796,19 @@ fn (mut c ServerConn) finish_header_block(mut out []u8, mut reqs []Http2Request)
 	// a request's headers must survive until it is served (and other streams
 	// may decode meanwhile).
 	s.store_headers(c.scratch_fields)
-	s.rejected = malformed
+	refused := c.hdr_late || c.refuses(stream_id)
+	s.rejected = malformed || refused
 	s.declared_len = declared
-	if malformed {
+	if s.rejected {
 		// Malformed request (§8.3): a stream error, never surfaced. The
 		// rejected stream state stays so the client's in-flight frames for it
-		// drain quietly instead of escalating to a connection error.
-		write_rst_stream(mut out, stream_id, .protocol_error)
+		// drain quietly instead of escalating to a connection error. So with
+		// one refused for a GOAWAY.
+		write_rst_stream(mut out, stream_id, if malformed {
+			ErrorCode.protocol_error
+		} else {
+			ErrorCode.refused_stream
+		})
 	}
 	if c.hdr_end_stream {
 		c.complete_stream(stream_id, mut out, mut reqs)
@@ -1011,7 +1058,7 @@ fn (mut c ServerConn) on_data(fh FrameHeader, payload []u8, mut out []u8, mut re
 	if c.body_held > max_held_bytes {
 		c.return_windows(mut out)
 	}
-	if !ends && (!c.above_bound || c.goes_on == fh.stream_id) {
+	if !ends && !s.rejected && (!c.above_bound || c.goes_on == fh.stream_id) {
 		s.return_window(mut out, fh.stream_id)
 	}
 	return .no_error
