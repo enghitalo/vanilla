@@ -19,10 +19,12 @@ env:
   MBEDTLS_TAG: v4.2.0
 
 # A new push to a pull request cancels that PR's run still in progress, so
-# superseded commits don't queue for the account's runners; on main every
-# commit is its own group and runs to the end.
+# superseded commits don't queue for the account's few runners of this kind.
+# On main one run at a time goes on to its end, also while its jobs still wait
+# for a runner, and only the last one to come in is kept behind it: the commits
+# in between leave the queue.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
