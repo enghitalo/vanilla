@@ -540,7 +540,12 @@ fn handle_io_uring_write(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 		} else {
 			unsafe { &u8(conn.response_buffer.data) + conn.bytes_sent }
 		}
-		iou_arm_send(worker, mut *conn, ptr, u64(pending_total - conn.bytes_sent), limits)
+		if !iou_arm_send(worker, mut *conn, ptr, u64(pending_total - conn.bytes_sent),
+			limits) {
+			// SQ full: no completion would ever come for it again. Drop it.
+			iou_inflight_add(worker, -1)
+			iou_release(worker, mut *conn, active_conns, track)
+		}
 		return
 	}
 	// Whole response sent — the write is no longer outstanding; release the drain

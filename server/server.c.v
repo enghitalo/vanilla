@@ -133,8 +133,8 @@ pub fn (s &Server) push_stats() PushStats {
 // epoll and io_uring (not yet on kqueue, IOCP and poll: #422), until its last
 // byte is handed to the kernel, whether it waits in the write buffer or is a
 // file region (core.queue_file). A client that stops reading holds the drain
-// for the whole grace, unless Limits.write_timeout_ms closes it first. On epoll
-// so is the reply to a streamed upload (a body above 1 MiB), which goes out
+// for the whole grace, unless Limits.write_timeout_ms closes it first. So,
+// there too, is the reply to a streamed upload (a body above 1 MiB), which goes out
 // only once the whole body came; Limits.read_timeout_ms bounds one that stalls.
 // What a ConnHandler has not written yet is not: an HTTP/2 response that waits
 // for its client's flow-control window.
