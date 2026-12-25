@@ -36,8 +36,8 @@
 //     as often as it watches again, and its fd is closed once it is done;
 //   - one fd that every worker watches reports to every one of them.
 //
-// io_uring runs the checks of refused and second watches; it does not do the
-// rest yet.
+// io_uring runs the checks of refused and second watches and of clientless ones;
+// it does not do the rest yet.
 //
 // The raw-socket checks read until the server closes, with no deadline of
 // their own, like the rest of the suite: a hang is a failure, and the CI
@@ -1760,7 +1760,8 @@ fn test_iocp_no_fd_keeps_the_first_watch() ! {
 }
 
 // --- io_uring (Linux) --------------------------------------------------------
-// The rules of a watch that was refused, or that a second one ends.
+// The rules of a watch that was refused, or that a second one ends, and
+// clientless watches.
 
 fn test_iouring_queued_head_whose_step_was_refused() ! {
 	$if linux {
@@ -1796,5 +1797,32 @@ fn test_iouring_no_fd_keeps_the_first_watch() ! {
 			return
 		}
 		check_no_fd_keeps_the_first_watch(.io_uring)!
+	}
+}
+
+fn test_iouring_queued_head_suspends_without_watch() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_queued_head_suspends_without_watch(.io_uring)!
+	}
+}
+
+fn test_iouring_worker_start_watch() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_worker_start_watch(.io_uring)!
+	}
+}
+
+fn test_iouring_fd_every_worker_watches() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_fd_every_worker_watches(.io_uring)!
 	}
 }

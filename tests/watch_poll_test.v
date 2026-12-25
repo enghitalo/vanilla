@@ -12,6 +12,18 @@
 //   * a watch whose fd the runtime closes at once (the call that made it did not
 //     suspend), and another request's on a new file, which gets the number before
 //     the first poll reaches the kernel: only its own readiness runs it;
+//   * a clientless watch on a number whose file the app has replaced: the old
+//     file is let go of (its peer hears of the close), and the new continuation
+//     never runs on the old file's readiness;
+//   * a request parked on a fd whose number the app gave to another file: it is
+//     closed, for nothing can resume it;
+//   * a request that watched a fd and, in the same call, gave it to a clientless
+//     watch: it is answered or closed, never left waiting, and not closed if it
+//     then waits on that fd again, or on another;
+//   * a clientless watch at the head of a pooled fd's queue, which watches the
+//     fd again: the request behind it keeps its place;
+//   * a watch of on_worker_start's that found no room in the ring: it runs
+//     without waiting for the first client;
 //   * a pooled fd whose queue never empties: a reply runs the continuations
 //     that wait for it, however many requests went before.
 import core
@@ -29,6 +41,7 @@ import vtest
 
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.dup2(from int, to int) int
+fn C.dup(fd int) int
 fn C.close(fd int) int
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
@@ -40,7 +53,7 @@ const wq_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\
 struct Wq {
 mut:
 	fd      i64 // what the routes watch
-	fresh   i64 // the file /n puts under that number
+	fresh   i64 // the file /n and /r put under that number
 	parked  i64
 	old     i64 // runs of the continuation of the first watch
 	new     i64 // and of the one that followed
@@ -73,6 +86,36 @@ fn wq_handler(req []u8, mut out []u8, client_fd int, _ voidptr, mut event_loop c
 			stdatomic.add_i64(&s.parked, 1)
 			return .suspend
 		}
+		`b` { // /b: a clientless watch
+			event_loop.watch_fd_background(fd, .readable, wq_old, unsafe { nil })
+		}
+		`r` { // /r: another file under the number, and a clientless watch on it
+			C.dup2(int(stdatomic.load_i64(&s.fresh)), fd)
+			event_loop.watch_fd_background(fd, .readable, wq_ran, unsafe { nil })
+		}
+		`u` { // /u: a clientless watch, twice
+			event_loop.watch_fd_background(fd, .readable, wq_old, unsafe { nil })
+			event_loop.watch_fd_background(fd, .writable, wq_ran, unsafe { nil })
+		}
+		`h` { // /h: parks on it, and hands it to a clientless watch
+			event_loop.watch_fd(fd, .readable, wq_old, unsafe { nil })
+			event_loop.watch_fd_background(fd, .readable, wq_ran, unsafe { nil })
+			stdatomic.add_i64(&s.parked, 1)
+			return .suspend
+		}
+		`x`, `y` { // the same, and then parks on it after all (/x), or on another (/y)
+			event_loop.watch_fd(fd, .readable, wq_old, unsafe { nil })
+			event_loop.watch_fd_background(fd, .readable, wq_ran, unsafe { nil })
+			next := if req[5] == `x` { fd } else { int(stdatomic.load_i64(&s.fresh)) }
+			event_loop.watch_fd(next, .readable, wq_bye, unsafe { nil })
+			stdatomic.add_i64(&s.parked, 1)
+			return .suspend
+		}
+		`w` { // /w: parks on it
+			event_loop.watch_fd(fd, .readable, wq_old, unsafe { nil })
+			stdatomic.add_i64(&s.parked, 1)
+			return .suspend
+		}
 		`p` { // /p: parks on it, the app's
 			event_loop.watch_fd_persistent(fd, .readable, wq_reply, unsafe { nil })
 			stdatomic.add_i64(&s.parked, 1)
@@ -95,6 +138,26 @@ fn wq_new(mut out []u8, fd int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLo
 	stdatomic.add_i64(&s.new, 1)
 	C.close(fd)
 	core.append_str(mut out, wq_ok)
+	return .done
+}
+
+// wq_ran is wq_new of a clientless watch, whose fd the runtime closes.
+fn wq_ran(mut out []u8, _ int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLoop) core.Step {
+	mut s := unsafe { wq }
+	stdatomic.add_i64(&s.new, 1)
+	return .done
+}
+
+// wq_ran_twice is wq_ran that waits for a second byte, and leaves the fd, the
+// app's, open.
+fn wq_ran_twice(mut out []u8, fd int, _ bool, _ voidptr, _ voidptr, mut event_loop core.EventLoop) core.Step {
+	mut s := unsafe { wq }
+	mut b := [1]u8{}
+	C.vanilla_read(fd, &b[0], 1)
+	if stdatomic.add_i64(&s.new, 1) == 1 {
+		event_loop.watch_fd(fd, .readable, wq_ran_twice, unsafe { nil })
+		return .suspend
+	}
 	return .done
 }
 
@@ -136,17 +199,37 @@ fn wq_pair() (int, int) {
 	return int(sv[0]), int(sv[1])
 }
 
-fn wq_start(backend server.IOBackend) !&vtest.Harness {
+fn wq_reset() {
 	mut s := unsafe { wq }
 	stdatomic.store_i64(&s.parked, 0)
 	stdatomic.store_i64(&s.old, 0)
 	stdatomic.store_i64(&s.new, 0)
 	stdatomic.store_i64(&s.replies, 0)
+}
+
+fn wq_start(backend server.IOBackend) !&vtest.Harness {
+	wq_reset()
+	return wq_serve(backend, unsafe { nil })
+}
+
+fn wq_serve(backend server.IOBackend, on_worker_start core.WorkerStartFn) !&vtest.Harness {
 	return vtest.start(server.ServerConfig{
 		io_multiplexing: backend
 		handler:         wq_handler
+		on_worker_start: on_worker_start
 		workers:         1
 	})
+}
+
+// wq_idle waits until the server has no request in flight.
+fn wq_idle(mut h vtest.Harness) bool {
+	for _ in 0 .. 2000 {
+		if stdatomic.load_i64(&h.server_ref().inflight[0].n) == 0 {
+			return true
+		}
+		time.sleep(time.millisecond)
+	}
+	return false
 }
 
 fn wq_until(p &i64, want i64) bool {
@@ -248,6 +331,166 @@ fn check_the_number_of_a_dropped_watch(backend server.IOBackend) ! {
 	assert stdatomic.load_i64(&s.old) == 0, '${backend}: the dropped watch ran'
 }
 
+fn check_clientless_watch_on_a_replaced_file(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, old_peer := wq_pair()
+	fresh, new_peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	stdatomic.store_i64(&s.fresh, i64(fresh))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(fresh)
+		C.close(old_peer)
+		C.close(new_peer)
+	}
+	wq_get(c, 'b')!
+	wq_get(c, 'r')!
+	assert wq_hears_close(old_peer), '${backend}: the replaced file is still open'
+	assert stdatomic.load_i64(&s.new) == 0, '${backend}: the new watch ran on the old file'
+	x := u8(`x`)
+	assert C.vanilla_write(new_peer, &x, 1) == 1
+	assert wq_until(&s.new, 1), '${backend}: the new watch never ran'
+	assert stdatomic.load_i64(&s.old) == 0, '${backend}: the old watch ran'
+}
+
+fn check_clientless_watched_twice_then_closed(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(peer)
+	}
+	wq_get(c, 'u')!
+	assert wq_until(&s.new, 1), '${backend}: the watch never ran'
+	assert wq_hears_close(peer), '${backend}: the fd the runtime closed is still open'
+	assert stdatomic.load_i64(&s.old) == 0, '${backend}: the first watch ran'
+}
+
+fn check_parked_on_a_replaced_file(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, old_peer := wq_pair()
+	fresh, new_peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	stdatomic.store_i64(&s.fresh, i64(fresh))
+	parked := transport.dial_tcp('127.0.0.1', h.port())!
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(parked)
+		transport.close_fd(c)
+		h.stop()
+		C.close(fd)
+		C.close(fresh)
+		C.close(old_peer)
+		C.close(new_peer)
+	}
+	wq_ask(parked, 'w')!
+	assert wq_until(&s.parked, 1)
+	wq_get(c, 'r')!
+	assert wq_hears_close(parked), '${backend}: a request that nothing can resume is still open'
+	wq_get(c, 'ok')!
+	assert wq_idle(mut h), '${backend}: it is still in flight'
+}
+
+fn check_a_fd_handed_to_a_clientless_watch(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(peer)
+	}
+	wq_ask(c, 'h')!
+	assert wq_until(&s.parked, 1)
+	x := u8(`x`)
+	assert C.vanilla_write(peer, &x, 1) == 1
+	assert wq_until(&s.new, 1), '${backend}: the clientless watch never ran'
+	assert wq_idle(mut h), '${backend}: the request waits for good'
+}
+
+fn check_a_request_that_waits_elsewhere(backend server.IOBackend) ! {
+	for route in ['x', 'y'] {
+		mut h := wq_start(backend)!
+		mut s := unsafe { wq }
+		fd, peer := wq_pair()
+		fresh, new_peer := wq_pair()
+		stdatomic.store_i64(&s.fd, i64(fd))
+		stdatomic.store_i64(&s.fresh, i64(fresh))
+		c := transport.dial_tcp('127.0.0.1', h.port())!
+		defer {
+			transport.close_fd(c)
+			h.stop()
+			C.close(peer)
+			C.close(new_peer)
+		}
+		wq_ask(c, route)!
+		assert wq_until(&s.parked, 1)
+		time.sleep(20 * time.millisecond) // time enough to close it by mistake
+		x := u8(`x`)
+		assert C.vanilla_write(if route == 'x' { peer } else { new_peer }, &x, 1) == 1
+		assert testkit.fd_read_until(c, '\r\n\r\nok', 2000).ends_with('ok'), '${backend}: /${route} was closed while it could go on'
+	}
+}
+
+fn check_a_clientless_head_that_waits_on(backend server.IOBackend) ! {
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	wq_reset()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	mut h := wq_serve(backend, fn (_ voidptr, mut event_loop core.EventLoop) {
+		event_loop.watch_fd_persistent(int(stdatomic.load_i64(&wq.fd)), .readable, wq_ran_twice, unsafe { nil })
+	})!
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(fd)
+		C.close(peer)
+	}
+	wq_ask(c, 'p')!
+	assert wq_until(&s.parked, 1)
+	for i, b in 'xyz'.bytes() {
+		assert C.vanilla_write(peer, &b, 1) == 1
+		if i < 2 {
+			assert wq_until(&s.new, i + 1), '${backend}: the clientless watch did not run for byte ${i}'
+		}
+	}
+	assert testkit.fd_read_until(c, '\r\n\r\nok', 2000).ends_with('ok'), '${backend}: the request behind it lost its place'
+}
+
+fn check_more_watches_than_the_ring_takes(backend server.IOBackend) ! {
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	wq_reset()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	x := u8(`x`)
+	assert C.vanilla_write(peer, &x, 1) == 1 // ready before it is watched
+	mut h := wq_serve(backend, fn (_ voidptr, mut event_loop core.EventLoop) {
+		// The ring takes 16384 at once: this is more than twice that. Nothing makes these ready. (With a lower
+		// limit of open files the ring takes them all, and the check says less.)
+		quiet := testkit.signal_fd(false)
+		for _ in 0 .. 40_000 {
+			event_loop.watch_fd(C.dup(quiet), .readable, wq_old, unsafe { nil })
+		}
+		event_loop.watch_fd(int(stdatomic.load_i64(&wq.fd)), .readable, wq_ran, unsafe { nil })
+	})!
+	defer {
+		h.stop()
+		C.close(peer)
+	}
+	assert wq_until(&s.new, 1), '${backend}: the last watch waits for something else to happen'
+}
+
 fn check_a_queue_that_never_empties(backend server.IOBackend) ! {
 	mut h := wq_start(backend)!
 	mut s := unsafe { wq }
@@ -335,5 +578,110 @@ fn test_iouring_a_queue_that_never_empties() ! {
 			return
 		}
 		check_a_queue_that_never_empties(.io_uring)!
+	}
+}
+
+fn test_epoll_clientless_watch_on_a_replaced_file() ! {
+	$if linux {
+		check_clientless_watch_on_a_replaced_file(.epoll)!
+	}
+}
+
+fn test_iouring_clientless_watch_on_a_replaced_file() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_clientless_watch_on_a_replaced_file(.io_uring)!
+	}
+}
+
+fn test_epoll_clientless_watched_twice_then_closed() ! {
+	$if linux {
+		check_clientless_watched_twice_then_closed(.epoll)!
+	}
+}
+
+fn test_iouring_clientless_watched_twice_then_closed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_clientless_watched_twice_then_closed(.io_uring)!
+	}
+}
+
+fn test_epoll_parked_on_a_replaced_file() ! {
+	$if linux {
+		check_parked_on_a_replaced_file(.epoll)!
+	}
+}
+
+fn test_iouring_parked_on_a_replaced_file() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_parked_on_a_replaced_file(.io_uring)!
+	}
+}
+
+fn test_epoll_a_fd_handed_to_a_clientless_watch() ! {
+	$if linux {
+		check_a_fd_handed_to_a_clientless_watch(.epoll)!
+	}
+}
+
+fn test_iouring_a_fd_handed_to_a_clientless_watch() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_fd_handed_to_a_clientless_watch(.io_uring)!
+	}
+}
+
+fn test_epoll_a_clientless_head_that_waits_on() ! {
+	$if linux {
+		check_a_clientless_head_that_waits_on(.epoll)!
+	}
+}
+
+fn test_iouring_a_clientless_head_that_waits_on() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_clientless_head_that_waits_on(.io_uring)!
+	}
+}
+
+fn test_epoll_more_watches_than_the_ring_takes() ! {
+	$if linux {
+		check_more_watches_than_the_ring_takes(.epoll)!
+	}
+}
+
+fn test_iouring_more_watches_than_the_ring_takes() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_more_watches_than_the_ring_takes(.io_uring)!
+	}
+}
+
+fn test_epoll_a_request_that_waits_elsewhere() ! {
+	$if linux {
+		check_a_request_that_waits_elsewhere(.epoll)!
+	}
+}
+
+fn test_iouring_a_request_that_waits_elsewhere() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_request_that_waits_elsewhere(.io_uring)!
 	}
 }

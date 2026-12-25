@@ -100,8 +100,10 @@ fn iou_unpark(worker &io_uring.Worker, mut conn io_uring.Connection) {
 // IouParkSlot is one parked client on a pipelined (multi-client) watched fd: the
 // same (conn, continuation, udata) triple a single IouWatchEntry holds, but queued
 // so one readiness edge on a multiplexed pg connection can complete several
-// requests in submission order. `client_fd` is the conn's fd CAPTURED at park time
-// — the dead/ABA identity, never re-resolved. `dead` marks a slot whose conn was
+// requests in submission order. `conn_id` is the conn's identity CAPTURED at park
+// time, never re-resolved: a conn whose id differs by now is a later client's
+// (iou_serves). `client_fd` is its fd number then, -1 for a clientless watch.
+// `dead` marks a slot whose conn was
 // released/reused while parked: it stays in the queue (removing it would desync
 // the queue from the DB connection's in-flight FIFO) and its result is consumed
 // against a throwaway buffer in order, then discarded.
@@ -109,9 +111,17 @@ struct IouParkSlot {
 mut:
 	conn      &io_uring.Connection = unsafe { nil }
 	client_fd int
+	conn_id   u64
 	cont      core.WakeFn = unsafe { nil }
 	udata     voidptr
 	dead      bool
+}
+
+// iou_serves reports whether conn still is the connection a watch was
+// recorded for: the id goes at release, and the next client there has its own.
+@[inline]
+fn iou_serves(conn &io_uring.Connection, conn_id u64) bool {
+	return unsafe { conn != nil } && conn.conn_id == conn_id
 }
 
 // IouWatchEntry records one parked request on an external fd: which client
@@ -123,8 +133,9 @@ mut:
 struct IouWatchEntry {
 mut:
 	active    bool
-	conn      &io_uring.Connection = unsafe { nil }
+	conn      &io_uring.Connection = unsafe { nil } // nil for a clientless watch
 	client_fd int
+	conn_id   u64
 	cont      core.WakeFn = unsafe { nil }
 	udata     voidptr
 	queue     []IouParkSlot
@@ -140,6 +151,15 @@ mut:
 	tag u16
 	// mask: the events the last watch here asked for.
 	mask u32
+}
+
+// IouStranded is a connection whose watch went with the file it waited on
+// (iou_retire): it is closed once the call that found out has returned.
+struct IouStranded {
+mut:
+	conn    &io_uring.Connection = unsafe { nil }
+	conn_id u64
+	fd      int
 }
 
 // IouEnv is one worker's async runtime: the watch registry, the async
@@ -166,6 +186,9 @@ mut:
 	// readable retry (a healthy socket parked awaiting writability raises neither
 	// POLLIN nor ERR/HUP — a readable re-arm would strand it).
 	pending_polls []PendingIouPoll
+	stranded      []IouStranded
+	// deferred: pending_polls or stranded holds something (iou_run_deferred).
+	deferred bool
 	// Set around a tombstoned slot's continuation (iou_run_tombstone): a
 	// re-arm of the tombstone's own fd re-queues the oneshot poll and
 	// updates only the head slot's continuation and udata, never dedups or
@@ -206,13 +229,12 @@ struct PendingIouPoll {
 // client identity swapped from an fd (epoll re-resolves conns via st.conns[fd])
 // to the stable &Connection slab pointer (the io_uring pool never reallocates
 // w.conns, which is exactly what makes storing the pointer sound) plus the fd
-// captured for dead/ABA identity.
+// captured for dead/ABA identity. conn is nil for a clientless watch.
 @[direct_array_access]
-fn (mut env IouEnv) iou_reactor_watch(ext_fd int, cont core.WakeFn, udata voidptr) {
+fn (mut env IouEnv) iou_reactor_watch(ext_fd int, conn &io_uring.Connection, cont core.WakeFn, udata voidptr) {
 	if ext_fd >= env.watches.len {
 		env.iou_grow_watches(ext_fd)
 	}
-	conn := env.cur_conn
 	if !env.watches[ext_fd].active {
 		// Fresh watch — the single-watch fast path. Reset fields in place and REUSE
 		// the slot's (already-empty) queue rather than assigning an IouWatchEntry{}
@@ -220,7 +242,13 @@ fn (mut env IouEnv) iou_reactor_watch(ext_fd int, cont core.WakeFn, udata voidpt
 		// allocation per park, a leak under -gc none.
 		env.iou_activate(ext_fd)
 		env.watches[ext_fd].conn = conn
-		env.watches[ext_fd].client_fd = if unsafe { conn != nil } { conn.fd } else { -1 }
+		if unsafe { conn != nil } {
+			env.watches[ext_fd].client_fd = conn.fd
+			env.watches[ext_fd].conn_id = conn.conn_id
+		} else {
+			env.watches[ext_fd].client_fd = -1
+			env.watches[ext_fd].conn_id = 0
+		}
 		env.watches[ext_fd].cont = cont
 		env.watches[ext_fd].udata = udata
 		env.watches[ext_fd].persistent = false
@@ -258,8 +286,9 @@ fn (mut env IouEnv) iou_reactor_watch(ext_fd int, cont core.WakeFn, udata voidpt
 		}
 	}
 	env.watches[ext_fd].queue << IouParkSlot{
-		conn:      conn
+		conn:      unsafe { conn }
 		client_fd: if unsafe { conn != nil } { conn.fd } else { -1 }
+		conn_id:   if unsafe { conn != nil } { conn.conn_id } else { u64(0) }
 		cont:      cont
 		udata:     udata
 	}
@@ -278,10 +307,69 @@ fn (mut env IouEnv) iou_promote(ext_fd int, dead bool) {
 	env.watches[ext_fd].queue << IouParkSlot{
 		conn:      env.watches[ext_fd].conn
 		client_fd: env.watches[ext_fd].client_fd
+		conn_id:   env.watches[ext_fd].conn_id
 		cont:      env.watches[ext_fd].cont
 		udata:     env.watches[ext_fd].udata
 		dead:      dead
 	}
+}
+
+// iou_waits reports whether conn has a live watch on ext_fd, whose slot is
+// active: its next watch there is a re-arm. A clientless one (conn nil) has none
+// while it runs, as its slot was cleared before, unless it runs from the queue:
+// clientless watches are not told apart, and any other is not the caller's.
+@[direct_array_access]
+fn (env &IouEnv) iou_waits(ext_fd int, conn &io_uring.Connection) bool {
+	if unsafe { conn == nil } {
+		return env.rearming_dead && ext_fd == env.dead_fd && env.watches[ext_fd].queue.len > 0
+			&& env.watches[ext_fd].queue[0].client_fd < 0
+	}
+	if env.watches[ext_fd].queue.len == 0 {
+		return env.watches[ext_fd].conn == conn
+	}
+	for i in 0 .. env.watches[ext_fd].queue.len {
+		if !env.watches[ext_fd].queue[i].dead && env.watches[ext_fd].queue[i].conn == conn {
+			return true
+		}
+	}
+	return false
+}
+
+// iou_retire frees the active slot of ext_fd, whose file the app closed under
+// the watch, and whose number names another file by now (epoll's retire_stale,
+// #342): the entries wait on the closed file, which reports nothing any more,
+// so none of them runs. A tombstone goes without its draining run, and a
+// request parked there is closed, as nothing can resume it. Out of line: only
+// an app that closes a watched fd gets here.
+@[direct_array_access; noinline]
+fn (mut env IouEnv) iou_retire(ext_fd int) {
+	if env.watches[ext_fd].queue.len == 0 {
+		env.iou_strand(ext_fd, env.watches[ext_fd].conn, env.watches[ext_fd].conn_id)
+	}
+	for i in 0 .. env.watches[ext_fd].queue.len {
+		if !env.watches[ext_fd].queue[i].dead {
+			env.iou_strand(ext_fd, env.watches[ext_fd].queue[i].conn, env.watches[ext_fd].queue[i].conn_id)
+		}
+	}
+	env.iou_drop_watch(ext_fd)
+	unsafe {
+		env.watches[ext_fd].queue.len = 0
+	}
+}
+
+// iou_strand notes conn for closing, if it waits on ext_fd. Not at once: a watch
+// call, somewhere under a handler or a continuation, may have got here, and it
+// may be conn's own, which parks once it returns.
+fn (mut env IouEnv) iou_strand(ext_fd int, conn &io_uring.Connection, conn_id u64) {
+	if !iou_serves(conn, conn_id) {
+		return
+	}
+	env.stranded << IouStranded{
+		conn:    unsafe { conn }
+		conn_id: conn_id
+		fd:      ext_fd
+	}
+	env.deferred = true
 }
 
 // iou_drop_watch frees ext_fd's slot together with its armed poll, for a
@@ -347,6 +435,7 @@ fn (mut env IouEnv) iou_reactor_tombstone(ext_fd int, client_fd int, cont core.W
 		env.iou_activate(ext_fd)
 		env.watches[ext_fd].conn = unsafe { nil }
 		env.watches[ext_fd].client_fd = client_fd
+		env.watches[ext_fd].conn_id = 0
 		env.watches[ext_fd].cont = cont
 		env.watches[ext_fd].udata = udata
 		unsafe {
@@ -431,17 +520,13 @@ fn (mut env IouEnv) iou_reactor_clear(ext_fd int) {
 // dispatch), so SINGLE_ISSUER holds and no synchronization is needed.
 fn iou_register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInterest, cont core.WakeFn, udata voidptr) {
 	mut env := unsafe { &IouEnv(w.reactor) }
-	// A clientless watch armed during a tombstone run (watch_fd_background)
-	// takes the live path, which refuses it below.
+	// A clientless watch armed during a tombstone run (watch_fd_background, e.g.
+	// a CancelRequest) is a watch of its own, never the tombstone's re-arm or
+	// step: it takes the live path below.
 	if env.rearming_dead && w.client_fd >= 0 {
 		// A tombstone's continuation is running (iou_run_tombstone): its
 		// watches follow the dead-mode rules, out of line.
 		iou_register_dead_watch(mut w, mut env, ext_fd, interest, cont, udata)
-		return
-	}
-	if w.client_fd < 0 {
-		// A clientless watch (watch_fd_background): this runtime resumes
-		// connections only, and would pin it to whichever one is running.
 		return
 	}
 	if ext_fd < 0 {
@@ -452,11 +537,11 @@ fn iou_register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInter
 		env.refused = true
 		return
 	}
-	if w.last_watched >= 0 && w.last_watched != ext_fd {
+	conn := if w.client_fd >= 0 { env.cur_conn } else { unsafe { nil } }
+	if w.last_watched >= 0 && w.last_watched != ext_fd && unsafe { conn != nil } {
 		// A second watch from one call: the request parks on one fd only, so
-		// the earlier watch ends like any its request does not wait on. Left
-		// armed, it would fire later against whichever connection has this
-		// slot and number by then (#415).
+		// the earlier watch ends like any its request does not wait on (#415).
+		// (A clientless call may arm many.)
 		env.iou_detach_rejected_watch(w.last_watched, env.cur_conn)
 	}
 	if env.failed_fd >= 0 && iou_names_no_file(ext_fd) {
@@ -470,7 +555,15 @@ fn iou_register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInter
 		return
 	}
 	mask := (if interest == .writable { io_uring.pollout } else { io_uring.pollin }) | io_uring.pollerr | io_uring.pollhup
-	env.iou_reactor_watch(ext_fd, cont, udata)
+	if ext_fd < env.watches.len && env.watches[ext_fd].active
+		&& !(w.persistent && env.watches[ext_fd].persistent) && !env.iou_waits(ext_fd, conn) {
+		// Only a caller-owned fd is shared, by watches that all say so. This
+		// is a new file, under the number of one the app closed while it was
+		// watched (#342). Recorded beside the old entries, the watch would wait
+		// behind them, and their continuations would run on its readiness.
+		env.iou_retire(ext_fd)
+	}
+	env.iou_reactor_watch(ext_fd, conn, cont, udata)
 	if w.persistent {
 		// Pool-owned fd (watch_persistent): never closed by the runtime. Sticky —
 		// re-stamped every park (a fresh single watch resets the entry).
@@ -555,6 +648,10 @@ fn iou_register_dead_watch(mut w core.EventLoop, mut env IouEnv, ext_fd int, int
 			env.watches[ext_fd].queue[last].cont = cont
 			env.watches[ext_fd].queue[last].udata = udata
 		} else {
+			if ext_fd < env.watches.len && env.watches[ext_fd].active
+				&& !env.watches[ext_fd].persistent {
+				env.iou_retire(ext_fd) // a closed fd's slot: see iou_register_watch (#342)
+			}
 			env.iou_reactor_tombstone(ext_fd, w.client_fd, cont, udata)
 			env.dead_step_fd = i32(ext_fd)
 		}
@@ -590,6 +687,7 @@ fn (mut env IouEnv) iou_queue_poll(ext_fd int, mask u32) {
 		mask: mask
 		tag:  tag
 	}
+	env.deferred = true
 }
 
 // iou_retry_pending_polls re-queues polls that hit a full SQ (with their original
@@ -613,16 +711,43 @@ fn iou_retry_pending_polls(mut env IouEnv) {
 	}
 }
 
+// iou_run_deferred does what a batch of completions left for after it: it
+// re-queues the polls that met a full SQ, and closes the connections whose
+// watch went with its file (iou_retire).
+@[noinline]
+fn iou_run_deferred(mut env IouEnv, limits Limits, active_conns &core.Counter) {
+	iou_retry_pending_polls(mut env)
+	for env.pending_polls.len > 0 && io_uring.submit(&env.worker.ring) > 0 {
+		iou_retry_pending_polls(mut env) // more than the SQ takes at once
+	}
+	for env.stranded.len > 0 {
+		s := env.stranded.pop()
+		mut conn := s.conn
+		if !iou_serves(conn, s.conn_id) || conn.awaiting_fd != s.fd
+			|| (env.watches[s.fd].active && env.iou_waits(s.fd, conn)) {
+			continue // released since, or it does not wait there, or waits anew
+		}
+		iou_inflight_add(env.worker, 1) // until what it owes is counted by its send
+		iou_unpark(env.worker, mut *conn)
+		conn.close_after_send = true
+		iou_finish_resume(mut env, mut *conn, limits, active_conns)
+		iou_inflight_add(env.worker, -1)
+	}
+	env.deferred = env.pending_polls.len > 0
+}
+
 // iou_event_loop builds the per-invocation EventLoop handle for a handler /
 // continuation call. loop_fd is -1 — io_uring has no event-loop fd; the ring
-// is reached via env.worker inside register.
+// is reached via env.worker inside register. conn_id is the connection's the
+// call serves, 0 where it serves none.
 @[inline]
-fn iou_event_loop(mut env IouEnv, client_fd int) core.EventLoop {
+fn iou_event_loop(mut env IouEnv, client_fd int, conn_id u64) core.EventLoop {
 	return core.EventLoop{
 		client_fd: client_fd
 		loop_fd:   -1
 		reactor:   unsafe { voidptr(env) }
 		register:  iou_register_watch
+		conn_id:   conn_id
 	}
 }
 
@@ -647,7 +772,7 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 	mut pend_len := i64(0)
 	// ONE Worker per burst, not per request: the loop-invariant fields are set once;
 	// the per-request fields are reset before each handler call below.
-	mut event_loop := iou_event_loop(mut env, conn.fd)
+	mut event_loop := iou_event_loop(mut env, conn.fd, conn.conn_id)
 	for pos < conn.read_buf.len && conn.awaiting_fd < 0 && !conn.close_after_send {
 		if pend != unsafe { nil } {
 			unsafe { conn.response_buffer.push_many(pend, int(pend_len)) }
@@ -776,7 +901,7 @@ fn iou_start_body_drain(mut env IouEnv, mut conn io_uring.Connection, total int,
 	}
 	head := buf_view(conn.read_buf, 0, head_len)
 	core.set_queue_buf_allowed(false)
-	mut event_loop := iou_event_loop(mut env, conn.fd)
+	mut event_loop := iou_event_loop(mut env, conn.fd, conn.conn_id)
 	if call_handler(env.h, head, mut conn.response_buffer, conn.fd, env.state, mut event_loop) != .done {
 		// suspend/close on a streamed-body head is unsupported (as on epoll):
 		// answer 400 and condemn. The handler may ALREADY have registered a watch
@@ -889,14 +1014,18 @@ fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active
 	cont := env.watches[ext_fd].cont
 	udata := env.watches[ext_fd].udata
 	mut conn := env.watches[ext_fd].conn
-	parked_fd := env.watches[ext_fd].client_fd
+	conn_id := env.watches[ext_fd].conn_id
 	env.iou_reactor_clear(ext_fd) // consumed; the continuation re-arms if it needs more
-	if unsafe { conn == nil } || unsafe { conn.owner == nil } || conn.fd != parked_fd {
+	if unsafe { conn == nil } {
+		iou_run_background(mut env, ext_fd, cont, udata, ready_err)
+		return
+	}
+	if conn.conn_id != conn_id {
 		return
 	}
 	iou_unpark(env.worker, mut *conn)
 	env.cur_conn = conn
-	mut event_loop := iou_event_loop(mut env, conn.fd)
+	mut event_loop := iou_event_loop(mut env, conn.fd, conn.conn_id)
 	step := call_wake(cont, mut conn.response_buffer, ext_fd, ready_err, udata, env.state, mut
 		event_loop)
 	if step != .suspend && event_loop.last_watched >= 0 {
@@ -930,6 +1059,40 @@ fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active
 			conn.close_after_send = true
 			iou_finish_resume(mut env, mut *conn, limits, active_conns)
 		}
+	}
+}
+
+// iou_start_background runs ServerConfig.on_worker_start on this worker, once,
+// before its loop: the watches it arms have no client. No request is being
+// answered, so a buffer queued here would go out with the first response.
+@[noinline]
+fn iou_start_background(on_worker_start core.WorkerStartFn, mut env IouEnv) {
+	core.set_queue_buf_allowed(false)
+	mut startup_loop := iou_event_loop(mut env, -1, 0)
+	on_worker_start(env.state, mut startup_loop)
+}
+
+// iou_run_background runs the continuation of a clientless watch
+// (on_worker_start, watch_fd_background) whose fd is ready: there is no
+// connection, and its output is discarded. Its slot was cleared before, so the
+// watch lives on only if it watches ext_fd again and suspends. On .done or
+// .close the runtime closes ext_fd; a run that suspends without it, on another
+// fd or on none, keeps it, open and unwatched (core.WorkerStartFn).
+@[noinline]
+fn iou_run_background(mut env IouEnv, ext_fd int, cont core.WakeFn, udata voidptr, ready_err bool) {
+	unsafe {
+		env.scratch.len = 0
+	}
+	mut bg_loop := iou_event_loop(mut env, -1, 0)
+	step := call_wake(cont, mut env.scratch, ext_fd, ready_err, udata, env.state, mut bg_loop)
+	if step == .suspend && bg_loop.last_watched == ext_fd {
+		return
+	}
+	env.iou_drop_watch(ext_fd) // watched again, and then not kept
+	if step != .suspend && env.failed_fd != ext_fd {
+		// (The number of a poll that failed names no file of ours: it was
+		// closed already, and may be another's by now.)
+		C.close(ext_fd)
 	}
 }
 
@@ -984,12 +1147,15 @@ fn (env &IouEnv) iou_is_live_conn_fd(fd int) bool {
 // (#257).
 @[direct_array_access; noinline]
 fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err bool) bool {
-	conn := slot.conn
 	unsafe {
 		env.scratch.len = 0
 	}
-	mut dead_loop := iou_event_loop(mut env, slot.client_fd)
-	dead_loop.reason = .orphaned
+	mut dead_loop := iou_event_loop(mut env, slot.client_fd, 0)
+	// A request's tombstone runs orphaned. A clientless slot (a background
+	// watch queued on the fd) is no request's: it keeps .ready.
+	if slot.client_fd >= 0 {
+		dead_loop.reason = .orphaned
+	}
 	// rearming_dead: a re-arm from this tombstone's continuation updates
 	// only this head slot (continuation, udata) and re-queues the oneshot
 	// poll; a watch on another fd is a step away (dead_fd). See
@@ -1000,8 +1166,7 @@ fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err boo
 	env.refused = false
 	// The dead client's number, unless its connection still holds it, is
 	// held for the run (#257): see iou_hold_free_number.
-	hold := if slot.client_fd >= 0 && (unsafe { conn == nil } || unsafe { conn.owner == nil }
-		|| conn.fd != slot.client_fd) {
+	hold := if slot.client_fd >= 0 && !iou_serves(slot.conn, slot.conn_id) {
 		iou_hold_free_number(env.worker.socket_fd, slot.client_fd)
 	} else {
 		-1
@@ -1023,6 +1188,11 @@ fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err boo
 	// from ext_fd too: it read its reply there (#257). And no reply comes on an
 	// fd whose poll failed (failed_fd): there only a new file under the number
 	// keeps the tombstone.
+	if !env.iou_heads(ext_fd, &slot) {
+		// The run handed ext_fd's number, a new file's by then, to a clientless
+		// watch, which retired the slot (#413).
+		return true
+	}
 	if dead_step == .suspend && (stepped == ext_fd
 		|| (stepped < 0 && !env.refused && ext_fd != env.failed_fd)) {
 		if stepped < 0 {
@@ -1033,8 +1203,7 @@ fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err boo
 	// Done with ext_fd, or stepped to another fd (or tried to): pop the
 	// tombstone, which would otherwise run against the next client's
 	// reply (#231).
-	env.watches[ext_fd].queue.delete(0)
-	env.iou_reactor_clear_if_drained(ext_fd)
+	env.iou_pop_head(ext_fd, &slot)
 	return true
 }
 
@@ -1066,10 +1235,10 @@ fn drain_pipelined_iou(mut env IouEnv, ext_fd int, ready_err bool, limits Limits
 		slot := env.watches[ext_fd].queue[0]
 		mut conn := slot.conn
 		// A tombstoned or released/reused slot: its continuation runs to consume
-		// its in-flight result, which is discarded (iou_run_tombstone). Never
-		// dereference conn state for a dead slot — identity is the captured fd.
-		if slot.dead || unsafe { conn == nil } || unsafe { conn.owner == nil }
-			|| conn.fd != slot.client_fd {
+		// its in-flight result, which is discarded (iou_run_tombstone). So does
+		// a clientless watch that waits among them. Never touch conn state for
+		// a dead slot beyond its identity.
+		if slot.dead || !iou_serves(conn, slot.conn_id) {
 			if !iou_run_tombstone(mut env, ext_fd, slot, ready_err) {
 				break // its result is not ready yet, so no later one is either
 			}
@@ -1077,7 +1246,7 @@ fn drain_pipelined_iou(mut env IouEnv, ext_fd int, ready_err bool, limits Limits
 		}
 		iou_unpark(env.worker, mut *conn)
 		env.cur_conn = conn
-		mut event_loop := iou_event_loop(mut env, conn.fd)
+		mut event_loop := iou_event_loop(mut env, conn.fd, conn.conn_id)
 		env.refused = false
 		step := call_wake(slot.cont, mut conn.response_buffer, ext_fd, ready_err, slot.udata,
 			env.state, mut event_loop)
@@ -1153,13 +1322,17 @@ fn drain_pipelined_iou(mut env IouEnv, ext_fd int, ready_err bool, limits Limits
 
 // iou_heads reports whether `slot`, as it was before its continuation ran from
 // the head of ext_fd's queue, still has that place (epoll's Reactor.heads). It
-// has not when the run watched ext_fd again, then another fd
-// (iou_register_watch): the reply it asked for there is still due, and its slot
-// stays as the tombstone that consumes it.
+// has not when the run
+//   • closed ext_fd and gave the number, a new file's by then, to a clientless
+//     watch (iou_retire): the slot went with the old file;
+//   • watched ext_fd again, then another fd (iou_register_watch): the reply it
+//     asked for there is still due, and its slot stays as the tombstone that
+//     consumes it.
 @[direct_array_access; inline]
 fn (env &IouEnv) iou_heads(ext_fd int, slot &IouParkSlot) bool {
 	return env.watches[ext_fd].queue.len > 0
 		&& env.watches[ext_fd].queue[0].conn == slot.conn
+		&& env.watches[ext_fd].queue[0].conn_id == slot.conn_id
 		&& env.watches[ext_fd].queue[0].client_fd == slot.client_fd
 		&& env.watches[ext_fd].queue[0].dead == slot.dead
 }

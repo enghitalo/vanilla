@@ -630,6 +630,11 @@ pub struct Connection {
 pub mut:
 	// Socket file descriptor
 	fd int
+	// This connection's identity (core.EventLoop.conn_id), given at accept;
+	// 0 while the slot is free. A slot and an fd number are both reused, so
+	// whoever keeps a pointer to a connection keeps this too, to tell it from
+	// the next one there.
+	conn_id u64
 	// Backpointer to owning worker (for pool management)
 	owner &Worker = unsafe { nil }
 
@@ -715,6 +720,10 @@ pub mut:
 	//     re-arming once it is non-zero, so the worker quits accepting. nil ⇒ off.
 	inflight &core.Counter = unsafe { nil }
 	draining &core.Counter = unsafe { nil }
+	// The connection identities this worker hands out: next_conn_id up to
+	// end_conn_id, a block of the process's (server's iou_take_conn_id).
+	next_conn_id u64
+	end_conn_id  u64
 	// Accept pause (#256): how long the accept stays unarmed after it ran out
 	// of fds (the op_accept_resume timer's duration; prepare_timeout needs it
 	// to outlive the SQE), and the rate limit of the pause notice.
@@ -841,6 +850,7 @@ pub fn pool_release(mut w Worker, mut c Connection) {
 	c.send_buf = unsafe { nil }
 	c.send_total = 0
 	c.awaiting_fd = -1
+	c.conn_id = 0
 	c.owner = unsafe { nil }
 	unsafe {
 		idx := int(u64(&c) - u64(&w.conns[0])) / int(sizeof(Connection))
