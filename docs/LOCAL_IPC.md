@@ -225,24 +225,14 @@ pipelining are family-agnostic. What changed:
      specific to io_uring's armed accept — `epoll_wait` on the same shut-down
      listener wakes fine (item 4) — and to listeners: `shutdown()` on
      *connected* UDS sockets (the timeout-sweep path) behaves normally.
-     **For vanilla it is harmless**, and the plan got this wrong (it predicted
-     that `Server.shutdown` would hang every io_uring worker). After
-     `shutdown()` every new `connect()` fails `ECONNREFUSED`, so the
-     still-armed accept is inert until the process exits; and
-     `Server.shutdown` drains on the per-worker in-flight *request* counters —
-     it never waits for an accept CQE or joins a worker. `Server.shutdown`
-     nevertheless shipped the plan's low-tech remedy (one dummy `connect()`
-     per worker after setting `draining`), and it is redundant: with it
-     disabled, the io_uring idle shutdown in `tests/uds_test.v` still returns
-     in 0 ms (measured 2026-10, Linux 7.1). It also could not do what it
-     promises: a multishot accept stays armed after delivering the dummy
-     connection (`F_MORE` set), and wake-order distribution (next bullet) can
-     hand every poke to the same ring. A design that *must* see the terminal
-     CQE — joining worker threads, tearing rings down with
-     `io_uring_queue_exit` — needs each ring to cancel its own accept with
-     `io_uring_prep_cancel_fd(listener, IORING_ASYNC_CANCEL_FD |
-     IORING_ASYNC_CANCEL_ALL)`, poked via `IORING_OP_MSG_RING` (under
-     `SINGLE_ISSUER` the cancel SQE must come from the ring's own thread).
+     So vanilla does not rely on it: `Server.drain` and `Server.shutdown` wake
+     every worker through an eventfd that its ring polls, each cancels its own
+     accept (`IORING_OP_ASYNC_CANCEL`; under `SINGLE_ISSUER` the SQE must come
+     from the ring's own thread) and takes its last completion, and the last
+     worker to do so closes the listener (#433,
+     [`server/server_io_uring_stop_linux.c.v`](../server/server_io_uring_stop_linux.c.v)).
+     Until then the armed accept holds the socket, and its close would refuse no
+     one.
    - **Distribution is wake-order, not hashed** — and under sequential or
      low-concurrency arrival it is total: all 2 000 test connections landed on
      ring 0 (2000/0/0/0). Balance only emerges under concurrent connection

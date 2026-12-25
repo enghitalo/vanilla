@@ -24,7 +24,7 @@ per-request allocation.
 | Platform | Backend | Accept model | Notes |
 |---|---|---|---|
 | Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, `on_worker_stop`, TLS |
-| Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state`, `on_worker_start`, `on_worker_stop` |
+| Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (`IORING_OP_POLL_ADD`), park deadlines, `make_state`, `on_worker_start`, `on_worker_stop` |
 | macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, limits + timeouts, TLS, `core.queue_file` (`sendfile(2)`, plain HTTP) |
 | Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.suspend` watches (sockets only), park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, `on_worker_stop`, limits + timeouts, TLS, `core.queue_file` (read a piece at a time) |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, never a default |
