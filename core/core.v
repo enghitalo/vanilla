@@ -284,6 +284,10 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // wait on has to be persistent. (The io_uring worker takes any other watch
 // there, watch_fd() or watch_fd_background(), for one on a new file under the
 // number, and closes the connections that wait on the old one.)
+// On the epoll and io_uring workers a request that shares the fd with others
+// keeps its turn even if its continuation suspends without watching anything.
+// Once the peer has closed, the fd is ready for good: a continuation that reads
+// 0 bytes, or gets ready_fd_error, must answer or close, or it runs in a loop.
 pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.set_deadline(fd, 0)
 	event_loop.persistent = true

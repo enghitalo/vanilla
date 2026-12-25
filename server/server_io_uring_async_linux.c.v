@@ -662,11 +662,11 @@ fn iou_register_dead_watch(mut w core.EventLoop, mut env IouEnv, ext_fd int, int
 // dropped: the worker loop re-queues pending polls right after its next submit
 // frees SQ slots. POLL_ADD reports current readiness at submit, so a late arm
 // cannot lose the wakeup. A poll armed here before is replaced: another client's
-// on a shared fd, or this one's, of a park that timed out and waits on. Kept,
-// each would run the head of the queue once more for nothing, and they would
-// pile up for as long as the queue does not empty. (Not kept in place of the
-// new one: the app may have closed the file since and opened another, which
-// got the number and which the old poll knows nothing of.)
+// on a shared fd, or this one's. Kept, each would run the head of the queue once
+// more for nothing, and they would pile up for as long as the queue does not
+// empty. (Not kept in place of the new one: the app may have closed the file
+// since and opened another, which got the number and which the old poll knows
+// nothing of.)
 @[direct_array_access]
 fn (mut env IouEnv) iou_queue_poll(ext_fd int, mask u32) {
 	if env.watches[ext_fd].armed {
