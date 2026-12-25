@@ -25,7 +25,6 @@ mut:
 
 fn C.getrlimit(resource int, rlim &C.rlimit) int
 fn C.perror(s &char)
-fn C.sleep(seconds u32) u32
 fn C.close(fd int) int
 fn C.shutdown(sockfd int, how int) int
 fn C.vanilla_recv(__fd int, __buf voidptr, __n u64, __flags int) int
@@ -283,8 +282,14 @@ fn iou_take_conn_id(worker &io_uring.Worker) u64 {
 	return id
 }
 
-fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, limits Limits, active_conns &core.Counter) {
+fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active_conns &core.Counter) {
+	mut w := unsafe { &io_uring.Worker(worker) }
 	res := cqe.res
+	// Multishot accept delivers one CQE per connection with F_MORE set while it
+	// stays armed. Single-shot accept never sets it.
+	if (cqe.flags & io_uring.ioring_cqe_f_more) == 0 {
+		w.accept_armed = false
+	}
 	if res >= 0 {
 		fd := res
 		track := limits.max_connections > 0
@@ -316,13 +321,12 @@ fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, limits Lim
 				C.close(fd) // pool exhausted
 			}
 		}
-	} else if (cqe.flags & io_uring.ioring_cqe_f_more) == 0 && socket.accept_starved(-res) {
+	} else if !w.accept_armed && !env.life.draining() && socket.accept_starved(-res) {
 		// Out of fds (or socket buffers, or memory), and the accept has ended.
 		// Re-arming it now would spin this worker: the kernel allocates the fd
 		// before it looks at the backlog, so the new accept fails the same way
 		// at once (#256). Re-arm it from a timer instead (op_accept_resume →
 		// iou_resume_accept).
-		mut w := unsafe { &io_uring.Worker(worker) }
 		w.accept_log = socket.note_accept_pause(-res, w.accept_log)
 		resume := io_uring.encode_user_data(io_uring.op_accept_resume, unsafe { nil })
 		if io_uring.prepare_timeout(&worker.ring, &worker.accept_pause_ts, resume) {
@@ -334,43 +338,40 @@ fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, limits Lim
 			return
 		}
 	} else if socket.listener_gone(-res) {
-		// The listener was shut down or closed. Server.shutdown() also sets
-		// the draining flag below, but whoever did it, a new accept would fail
-		// the same way at once: re-arming it would spin this worker (#163).
+		// The listener was shut down or closed. Whoever did it, a new accept
+		// would fail the same way at once: re-arming it would spin this worker
+		// (#163).
+		if env.life.draining() {
+			env.iou_stop_accepting()
+		}
 		return
 	}
-	// Graceful shutdown: once Server.shutdown() has set the draining flag (and
-	// shut the listener, which is what completed this accept with an error), do
-	// NOT re-arm — re-arming on a dead socket would spin. With no armed accept the
-	// worker simply stops taking new connections and lets the in-flight ones drain.
-	if unsafe { worker.draining != nil } && stdatomic.load_i64(&worker.draining.n) != 0 {
-		return
-	}
-	// Multishot accept delivers one CQE per connection with F_MORE set while it
-	// stays armed; re-arm only once F_MORE is clear (multishot ended) or on
-	// error. This branch also covers single-shot accept, where F_MORE is never
-	// set, so we re-arm after every accept.
-	if (cqe.flags & io_uring.ioring_cqe_f_more) == 0 {
-		iou_arm_accept(worker)
+	if !w.accept_armed {
+		iou_resume_accept(mut env)
 	}
 }
 
-// iou_resume_accept ends an accept pause (see handle_io_uring_accept): its
-// timer fired, so arm the accept again, unless the server is shutting down.
-fn iou_resume_accept(worker &io_uring.Worker) {
-	if unsafe { worker.draining != nil } && stdatomic.load_i64(&worker.draining.n) != 0 {
+// iou_resume_accept arms the accept again, which ended by itself or paused
+// (see handle_io_uring_accept), unless the server is draining.
+fn iou_resume_accept(mut env IouEnv) {
+	if env.life.draining() {
+		env.iou_stop_accepting()
 		return
 	}
-	iou_arm_accept(worker)
+	iou_arm_accept(env.worker)
 }
 
 // iou_arm_accept arms the listener's accept. On a full SQ it flushes the SQ
 // and retries once: nothing else would ever re-arm the accept, and this
 // worker would stop accepting for good.
 fn iou_arm_accept(worker &io_uring.Worker) {
-	if !io_uring.prepare_accept(&worker.ring, worker.socket_fd, worker.use_multishot) {
+	mut w := unsafe { &io_uring.Worker(worker) }
+	w.accept_armed = io_uring.prepare_accept(&worker.ring, worker.socket_fd, worker.use_multishot)
+	if !w.accept_armed {
 		io_uring.submit(&worker.ring)
-		if !io_uring.prepare_accept(&worker.ring, worker.socket_fd, worker.use_multishot) {
+		w.accept_armed = io_uring.prepare_accept(&worker.ring, worker.socket_fd,
+			worker.use_multishot)
+		if !w.accept_armed {
 			eprintln('io_uring worker ${worker.cpu_id}: SQ full, the accept could not be re-armed; this worker takes no new connections')
 		}
 	}
@@ -628,7 +629,7 @@ fn dispatch_io_uring_cqe(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 	op := io_uring.decode_op_type(cqe.user_data)
 	match op {
 		io_uring.op_accept {
-			handle_io_uring_accept(worker, cqe, limits, active_conns)
+			handle_io_uring_accept(worker, cqe, mut env, limits, active_conns)
 		}
 		io_uring.op_read {
 			handle_io_uring_read(worker, cqe, mut env, limits, active_conns)
@@ -644,7 +645,13 @@ fn dispatch_io_uring_cqe(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 			handle_io_uring_hangup(cqe, mut env, limits, active_conns)
 		}
 		io_uring.op_accept_resume {
-			iou_resume_accept(worker)
+			iou_resume_accept(mut env)
+		}
+		io_uring.op_wake {
+			// Server.drain(). (Server.shutdown() is seen by the loop.)
+			if env.life.draining() {
+				env.iou_stop_accepting()
+			}
 		}
 		else {}
 	}
@@ -687,15 +694,13 @@ fn iou_sweep_timeouts(worker &io_uring.Worker, now u64) {
 // up on the main thread and driving it here would make every submit_and_wait
 // fail; doing it all here keeps the ring single-owner (and matches how every
 // thread-per-core io_uring server sets up).
-fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, active_conns &core.Counter, inflight &core.Counter, draining &core.Counter) {
+fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, on_worker_stop core.WorkerStopFn, limits Limits, active_conns &core.Counter, inflight &core.Counter, life &IouLife) {
 	maybe_pin_worker(cpu_id)
 	mut worker := &io_uring.Worker{}
 	worker.cpu_id = cpu_id
 	worker.socket_fd = listener
-	// Graceful-shutdown plumbing: this worker's own in-flight counter and the
-	// shared draining flag (see Server.shutdown / handle_io_uring_accept).
+	// This worker's own in-flight counter (Server.drain).
 	worker.inflight = inflight
-	worker.draining = draining
 	// This worker can consume a borrowed buffer queued by a handler (queue_buf): a
 	// preloaded static asset is sent DIRECTLY instead of being copied through the
 	// per-connection write buffer (which otherwise grows to the asset size and is
@@ -748,6 +753,7 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 		state:   state
 		worker:  worker
 		watches: []IouWatchEntry{len: iou_watch_table_min}
+		life:    unsafe { life }
 	}
 
 	if on_worker_start != unsafe { nil } {
@@ -755,6 +761,7 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 	}
 
 	io_uring_worker_loop(worker, mut env, limits, active_conns, ring_entries)
+	iou_end_worker(mut env, limits, active_conns, on_worker_stop)
 }
 
 // iou_timed_wait is the worker's submit-and-wait when a deadline bounds it: the
@@ -774,9 +781,15 @@ fn iou_timed_wait(worker &io_uring.Worker, mut ts io_uring.KernelTimespec, wait_
 	return io_uring.submit_and_wait_timeout(&worker.ring, 1, &ts)
 }
 
+// io_uring_worker_loop serves until Server.shutdown() ends the server
+// (IouLife.stop). It may leave completions unhandled: iou_end_worker goes on
+// from there.
 @[direct_array_access]
 fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, active_conns &core.Counter, ring_entries u32) {
-	iou_arm_accept(worker) // on_worker_start may have filled the SQ
+	stop := env.life.stop
+	// on_worker_start may have filled the SQ: both flush it then.
+	env.iou_arm_wakes()
+	iou_resume_accept(mut env)
 
 	// The deadline sweep runs only when a timeout (read, write or idle) is
 	// configured; otherwise the loop blocks indefinitely — no clock read, no wake
@@ -851,6 +864,12 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 				break
 			}
 			for i in 0 .. int(n) {
+				// Looked at before every completion, not every batch: a batch of
+				// slow handlers would run long past the grace.
+				if stdatomic.load_i64(&stop.n) < 0 {
+					io_uring.cq_advance(&worker.ring, u32(i))
+					return
+				}
 				dispatch_io_uring_cqe(worker, cqes[i], mut env, limits, active_conns)
 			}
 			io_uring.cq_advance(&worker.ring, n)
@@ -861,6 +880,9 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 			// to free SQ slots before draining the rest (keeps the SQ from ever
 			// overflowing, regardless of how many completions piled up).
 			io_uring.submit(&worker.ring)
+		}
+		if stdatomic.load_i64(&stop.n) < 0 {
+			return
 		}
 		// Then the parks whose deadline has passed: a fd that became ready in
 		// this batch came first.
@@ -1066,15 +1088,14 @@ fn iou_release_supports_multishot(release string) bool {
 // mid-response) are all enforced by the per-worker sweep, which half-closes the
 // connection silently (no 408 on this backend).
 //
-// Graceful shutdown: Server.shutdown() sets the shared draining flag and
-// shutdown(2)s every listener in server.listener_fds (created up front in
-// new_server, one SO_REUSEPORT socket per worker), then waits for the per-worker
-// inflight counters to drain. The accept handler stops re-arming once draining,
-// so every worker quits accepting and the process can exit cleanly.
+// It keeps the calling thread until Server.shutdown() has ended the workers, or
+// returns at once when drain() or shutdown() came first. See
+// server_io_uring_stop_linux.c.v.
 pub fn run_io_uring_backend(srv Server, mut threads []thread) {
 	// Worker count = the thread array new_server sized from config.workers (one
 	// SO_REUSEPORT listener was created per worker, so server.listener_fds.len matches).
 	num_workers := threads.len
+	life := iou_begin(srv, num_workers) or { return }
 	// One ring size for every worker, from an even share of RLIMIT_MEMLOCK
 	// where rings are charged to it.
 	charged := iou_rings_charged()
@@ -1098,7 +1119,8 @@ pub fn run_io_uring_backend(srv Server, mut threads []thread) {
 			exit(1)
 		}
 		threads[i] = spawn io_uring_worker_main(listener, i, ring_cap, charged, srv.handler,
-			srv.make_state, srv.on_worker_start, srv.limits, srv.active_conns, srv.inflight[i], srv.draining)
+			srv.make_state, srv.on_worker_start, srv.on_worker_stop, srv.limits, srv.active_conns,
+			srv.inflight[i], life)
 	}
 
 	if srv.unix_socket_path != '' {
@@ -1112,8 +1134,5 @@ pub fn run_io_uring_backend(srv Server, mut threads []thread) {
 		srv.after_server_start()
 	}
 
-	// Keep main thread alive.
-	for {
-		C.sleep(1)
-	}
+	iou_end(srv, life, threads)
 }

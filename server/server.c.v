@@ -91,6 +91,9 @@ pub mut:
 	// life_serving, and -1 once shutdown() told them to
 	// (backend_epoll.signal_stop).
 	stop_fd &core.Counter = &core.Counter{}
+	// drain_fd holds the eventfd that tells io_uring's workers to stop
+	// accepting, once run() was called.
+	drain_fd &core.Counter = &core.Counter{}
 	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
 	// (empty on the other backends), opaque here and never freed (ConnHandles
 	// may outlive the server). Its ring exists when
@@ -181,6 +184,12 @@ pub fn (s &Server) push_stats() PushStats {
 // a byte to a pipe, and call them from an ordinary thread blocked on that pipe
 // (see shutdown).
 pub fn (s Server) drain(grace_ms int) {
+	s.drain_for(grace_ms, end_wait_ms)
+}
+
+// drain_for is drain(), which waits for the listener's close up to
+// `close_wait_ms` past the grace.
+fn (s Server) drain_for(grace_ms int, close_wait_ms int) {
 	sw := time.new_stopwatch()
 	// Once only: by a second call the listeners' numbers may name other files
 	// (a new server's listener), which it would shut down and close.
@@ -192,7 +201,7 @@ pub fn (s Server) drain(grace_ms int) {
 	for {
 		ms := sw.elapsed().milliseconds()
 		if !socket.listener_released(&s.listener_state.n) {
-			if ms >= i64(grace_ms) + end_wait_ms {
+			if ms >= i64(grace_ms) + close_wait_ms {
 				return
 			}
 		} else if ms >= grace_ms || s.in_flight() == 0 {
@@ -244,7 +253,15 @@ pub fn (s Server) drain(grace_ms int) {
 // examples/graceful_shutdown.
 pub fn (s Server) shutdown(grace_ms int) bool {
 	sw := time.new_stopwatch()
-	s.drain(grace_ms)
+	// io_uring's workers accept themselves: one that a handler holds keeps the
+	// listeners open, and must not keep the others from ending in time.
+	mut close_wait_ms := end_wait_ms
+	$if linux {
+		if s.io_multiplexing == .io_uring {
+			close_wait_ms = 0
+		}
+	}
+	s.drain_for(grace_ms, close_wait_ms)
 	if !ends_workers(s.io_multiplexing) {
 		return false
 	}
@@ -301,18 +318,11 @@ fn (s Server) stop_listening() {
 	$if linux || darwin || windows {
 		signal_push_shutdown(s.mailboxes, s.inflight)
 	}
-	// UDS + io_uring wake poke (issue #122 §5): shutdown(2) on an AF_UNIX
-	// listener produces NO CQE for armed multishot accepts (unlike TCP), so a
-	// parked worker would never observe `draining`. Wake each worker with a
-	// dummy connect BEFORE the listeners are shut (afterwards connect() fails
-	// and still generates no CQE): every armed accept completes with the dummy
-	// connection, whose handler sees the flag and stops re-arming.
+	// io_uring's workers end their own accepts. (shutdown(2) would do, on TCP
+	// only: on an AF_UNIX listener it completes no armed accept.)
 	$if linux {
-		if s.unix_socket_path != '' && s.io_multiplexing == .io_uring {
-			for _ in 0 .. s.inflight.len {
-				fd := socket.connect_to_unix_server(s.unix_socket_path) or { continue }
-				socket.close_socket(fd)
-			}
+		if s.io_multiplexing == .io_uring {
+			iou_signal_drain(s.drain_fd)
 		}
 	}
 	// The socket file outlives the process unless removed. Before the listener
@@ -321,11 +331,7 @@ fn (s Server) stop_listening() {
 	if s.unix_socket_path != '' {
 		socket.unlink_socket_path(s.unix_socket_path)
 	}
-	// io_uring's other listeners, one per worker.
-	for i in 1 .. s.listener_fds.len {
-		socket.shutdown_socket(s.listener_fds[i])
-	}
-	socket.shut_listener(s.socket_fd, &s.listener_state.n)
+	socket.shut_listeners(s.listener_fds, &s.listener_state.n)
 }
 
 // Certificates is unused: nothing reads ServerConfig.certificates (#287).
@@ -459,7 +465,7 @@ pub fn new_server(config ServerConfig) !Server {
 	// Nor does a backend whose workers shutdown() cannot end yet run
 	// on_worker_stop.
 	if config.on_worker_stop != unsafe { nil } && !ends_workers(config.io_multiplexing) {
-		return error('on_worker_stop requires the epoll backend, or IOCP on Windows')
+		return error('on_worker_stop requires the epoll or the io_uring backend, or IOCP on Windows')
 	}
 
 	if config.unix_socket_path != '' {

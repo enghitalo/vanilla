@@ -67,7 +67,7 @@ fn run_epoll(srv Server, mut threads []thread) {
 
 // ends_workers reports whether shutdown() can end the workers of `backend`.
 fn ends_workers(backend IOBackend) bool {
-	return backend == .epoll
+	return backend != .poll
 }
 
 // end_workers tells the workers to end (life has just left life_serving).

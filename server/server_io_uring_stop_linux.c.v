@@ -1,0 +1,317 @@
+module server
+
+// How an io_uring server stops accepting (Server.drain()) and ends
+// (Server.shutdown()).
+//
+// Only the thread that owns a ring may post to it, so the caller cannot end an
+// accept or a wait: it writes an eventfd that every worker polls (op_wake), one
+// for each of the two. Nobody reads them before the workers have ended, so a
+// worker that polls late is told at once.
+//
+// The workers hold the listeners together (socket.hold_listener): each ends its
+// own accept, and the last one to do so closes them, so none of their numbers
+// is freed while an accept may still be posted with it (#433).
+//
+// A worker ends on its own thread. The kernel may write to the buffer of a
+// posted recv, and an armed poll holds its file open, until their completions
+// have come: iou_end_worker cancels everything, takes those completions, and
+// only then closes and frees. No code of the application runs meanwhile, but
+// on_worker_stop, last.
+import core
+import io_uring
+import server.backend_epoll
+import socket
+import sync.stdatomic
+import time
+
+fn C.vanilla_read(fd int, buf voidptr, count u64) int
+
+// IouLife is what the workers of one server, and the thread in run(), share to
+// stop and to end.
+@[heap]
+struct IouLife {
+	drain_fd       int           // the eventfd that Server.drain() writes
+	stop_fd        int           // the eventfd that Server.shutdown() writes
+	stop           &core.Counter // Server.stop_fd: < 0 once the workers have to end
+	drain          &core.Counter // Server.draining: != 0 once they have to stop accepting
+	listeners      []int         // Server.listener_fds
+	listener_state &core.Counter
+mut:
+	accepting core.Counter // the workers that may still accept
+}
+
+@[inline]
+fn (l &IouLife) draining() bool {
+	return stdatomic.load_i64(&l.drain.n) != 0
+}
+
+// iou_begin takes the listeners for the workers, and makes the eventfds that
+// stop them. None when drain() or shutdown() came first: nothing to serve.
+fn iou_begin(srv Server, workers int) ?&IouLife {
+	// Known to drain() before the listeners are held: from then on it relies on
+	// the workers.
+	drain_fd := backend_epoll.new_stop_fd()
+	stdatomic.store_i64(&srv.drain_fd.n, drain_fd)
+	if !socket.hold_listener(&srv.listener_state.n) {
+		socket.close_socket(drain_fd)
+		return none
+	}
+	stop_fd := backend_epoll.new_stop_fd()
+	life := &IouLife{
+		drain_fd:       drain_fd
+		stop_fd:        stop_fd
+		stop:           srv.stop_fd
+		drain:          srv.draining
+		listeners:      srv.listener_fds
+		listener_state: srv.listener_state
+		accepting:      core.Counter{
+			n: workers
+		}
+	}
+	stdatomic.store_i64(&srv.stop_fd.n, stop_fd)
+	stdatomic.store_i64(&srv.life.n, life_serving)
+	return life
+}
+
+// iou_signal_drain wakes the workers for their part of drain(). If run() was
+// not called yet there is none to wake, and they will look at `draining`.
+fn iou_signal_drain(drain_fd &core.Counter) {
+	fd := int(stdatomic.load_i64(&drain_fd.n))
+	if fd > 0 {
+		one := u64(1)
+		C.vanilla_write(fd, &one, 8)
+	}
+}
+
+// iou_end is the last part of run(), on its thread: it waits for
+// Server.shutdown(), then for each worker, and closes what they shared.
+fn iou_end(srv Server, life &IouLife, workers []thread) {
+	mut taken := u64(0)
+	for C.vanilla_read(life.stop_fd, &taken, 8) < 0 {
+		// interrupted (a GC signal): read again
+	}
+	for w in workers {
+		w.wait()
+	}
+	// shutdown() drains first, but maybe on another thread than the one that
+	// ended the workers: it writes drain_fd, then has the listeners closed.
+	for !socket.listener_released(&srv.listener_state.n) {
+		time.sleep(100 * time.microsecond)
+	}
+	socket.close_socket(life.drain_fd)
+	socket.close_socket(life.stop_fd)
+	unsafe { free(life) }
+	stdatomic.store_i64(&srv.life.n, life_ended)
+}
+
+// iou_arm_wakes polls the two eventfds, for the life of the worker.
+fn (mut env IouEnv) iou_arm_wakes() {
+	ring := &env.worker.ring
+	for fd in [env.life.drain_fd, env.life.stop_fd]! {
+		if !io_uring.prepare_wake(ring, fd) {
+			io_uring.submit(ring)
+			io_uring.prepare_wake(ring, fd)
+		}
+	}
+}
+
+// iou_stop_accepting ends this worker's accepts. An armed one is cancelled, and
+// its last completion gets back here: until then it holds the listener, whose
+// close would refuse no one.
+@[noinline]
+fn (mut env IouEnv) iou_stop_accepting() {
+	if env.worker.accept_armed {
+		if !io_uring.prepare_accept_cancel(&env.worker.ring) {
+			io_uring.submit(&env.worker.ring)
+			io_uring.prepare_accept_cancel(&env.worker.ring)
+		}
+		return
+	}
+	if env.accept_over {
+		return
+	}
+	env.accept_over = true
+	if stdatomic.add_i64(&env.life.accepting.n, -1) == 0 {
+		socket.release_listeners(env.life.listeners, &env.life.listener_state.n)
+	}
+}
+
+// IouEnding counts what a worker that ends still has in its ring.
+struct IouEnding {
+mut:
+	transfers int // connections with a recv or a send posted: one each
+	polls     int // armed polls, of watches and for hangups
+	idle      int // waits in a row that no completion ended
+}
+
+fn (e &IouEnding) over(w &io_uring.Worker) bool {
+	return e.transfers <= 0 && e.polls <= 0 && !w.accept_armed
+}
+
+// iou_end_worker is a worker's last step, on its own thread: its connections
+// are closed, whatever they were doing, and its request-owned and clientless
+// watches; on_worker_stop runs; its ring and its memory go. A caller-owned fd
+// (watch_fd_persistent) stays open: on_worker_stop closes it.
+@[direct_array_access; manualfree]
+fn iou_end_worker(mut env IouEnv, limits Limits, active_conns &core.Counter, on_worker_stop core.WorkerStopFn) {
+	mut w := env.worker
+	clean := env.iou_empty_ring()
+	w.accept_armed = false
+	env.iou_stop_accepting()
+
+	// The sockets of connections, which a watch may be on too: closed once.
+	mut is_conn := []bool{len: env.watches.len}
+	for i in w.used_lo .. w.conns.len {
+		if unsafe { w.conns[i].owner != nil } && w.conns[i].fd < is_conn.len {
+			is_conn[w.conns[i].fd] = true
+		}
+	}
+	for fd in 0 .. env.watches.len {
+		if env.watches[fd].active && !env.watches[fd].persistent && !is_conn[fd] {
+			C.close(fd)
+		}
+	}
+	for i in w.used_lo .. w.conns.len {
+		if unsafe { w.conns[i].owner != nil } {
+			w.conns[i].hangup_armed = false
+			iou_release(w, mut w.conns[i], active_conns, limits.max_connections > 0)
+		}
+	}
+	if on_worker_stop != unsafe { nil } {
+		on_worker_stop(env.state)
+	}
+	// The requests that were cut are not in flight any more.
+	stdatomic.store_i64(&w.inflight.n, 0)
+
+	io_uring.queue_exit(&w.ring)
+	unsafe {
+		is_conn.free()
+		for i in 0 .. env.watches.len {
+			env.watches[i].queue.free()
+		}
+		env.watches.free()
+		env.pending_polls.free()
+		env.stranded.free()
+		env.scratch.free()
+		if clean {
+			io_uring.pool_free(mut w)
+			free(w)
+		}
+		free(env)
+	}
+}
+
+// iou_empty_ring cancels what the worker has in its ring and takes the
+// completions, none of which is acted on. It reports false if some did not
+// come, half a second after the last one: the kernel may still write to a
+// connection's buffer then.
+@[direct_array_access]
+fn (mut env IouEnv) iou_empty_ring() bool {
+	mut w := env.worker
+	ring := &w.ring
+	mut left := IouEnding{}
+	for p in env.pending_polls {
+		if env.watches[p.fd].armed && env.watches[p.fd].tag == p.tag {
+			env.watches[p.fd].armed = false // it never reached the ring
+		}
+	}
+	// Counted before anything is taken from the ring.
+	for i in w.used_lo .. w.conns.len {
+		c := unsafe { &w.conns[i] }
+		if unsafe { c.owner == nil } {
+			continue
+		}
+		if c.hangup_armed {
+			left.polls++
+		}
+		if c.awaiting_fd < 0 {
+			left.transfers++
+			C.shutdown(c.fd, C.SHUT_RDWR) // completes it (see iou_sweep_timeouts)
+		}
+	}
+	for fd in 0 .. env.watches.len {
+		if env.watches[fd].active && env.watches[fd].armed {
+			left.polls++
+		}
+	}
+	for w.accept_armed && !io_uring.prepare_accept_cancel(ring) {
+		if !env.iou_take_completions(mut left) {
+			return false
+		}
+	}
+	for fd in 0 .. env.watches.len {
+		for env.watches[fd].active && env.watches[fd].armed
+			&& !io_uring.prepare_poll_remove(ring, fd, env.watches[fd].tag) {
+			if !env.iou_take_completions(mut left) {
+				return false
+			}
+		}
+	}
+	for i in w.used_lo .. w.conns.len {
+		for unsafe { w.conns[i].owner != nil } && w.conns[i].hangup_armed
+			&& !io_uring.prepare_hangup_remove(w, &w.conns[i]) {
+			if !env.iou_take_completions(mut left) {
+				return false
+			}
+		}
+	}
+	for !left.over(w) {
+		if !env.iou_take_completions(mut left) {
+			return false
+		}
+	}
+	return true
+}
+
+// iou_take_completions submits what is queued, waits for completions and takes
+// them. It reports false after five waits of a tenth of a second without any.
+@[direct_array_access]
+fn (mut env IouEnv) iou_take_completions(mut left IouEnding) bool {
+	mut w := env.worker
+	ts := io_uring.KernelTimespec{
+		tv_nsec: 100_000_000
+	}
+	if !left.over(w) {
+		io_uring.submit_and_wait_timeout(&w.ring, 1, &ts)
+	}
+	mut cqes := unsafe { [io_uring.drain_batch]&io_uring.Cqe{} }
+	n := io_uring.peek_batch_cqe(&w.ring, &cqes[0], u32(io_uring.drain_batch))
+	for i in 0 .. int(n) {
+		cqe := cqes[i]
+		match io_uring.decode_op_type(cqe.user_data) {
+			io_uring.op_read, io_uring.op_write {
+				left.transfers--
+			}
+			io_uring.op_poll {
+				fd := io_uring.decode_ext_fd(cqe.user_data)
+				if fd < env.watches.len && env.watches[fd].active && env.watches[fd].armed
+					&& env.watches[fd].tag == io_uring.decode_poll_tag(cqe.user_data) {
+					env.watches[fd].armed = false
+					left.polls--
+					if cqe.res == -C.EBADF {
+						env.watches[fd].active = false // closed before it was polled: not ours to close
+					}
+				}
+			}
+			io_uring.op_hangup {
+				mut conn := io_uring.hangup_connection(w, cqe.user_data)
+				if unsafe { conn != nil } && conn.hangup_armed {
+					conn.hangup_armed = false
+					left.polls--
+				}
+			}
+			io_uring.op_accept {
+				if cqe.res >= 0 {
+					C.close(cqe.res)
+				}
+				if (cqe.flags & io_uring.ioring_cqe_f_more) == 0 {
+					w.accept_armed = false
+				}
+			}
+			else {}
+		}
+	}
+	io_uring.cq_advance(&w.ring, n)
+	left.idle = if n == 0 { left.idle + 1 } else { 0 }
+	return left.idle < 5
+}

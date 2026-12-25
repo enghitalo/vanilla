@@ -19,8 +19,8 @@
 //   * a post through a handle that outlived its server writes to no fd;
 //   * shutdown() with no run(), or before it, gives true, leaves no fd (Linux),
 //     and run() returns;
-//   * a backend whose workers cannot be ended (Linux: io_uring) gives false,
-//     and new_server refuses on_worker_stop there.
+// Each on the platform's default backend and, on Linux, on io_uring, but for
+// what needs a subscription.
 // Hand-rolled where the test owns the lifecycle (VTEST.md): the clients stay
 // connected while the test, or a second thread, ends the server.
 import os
@@ -68,11 +68,36 @@ mut:
 	ended bool
 }
 
-fn se_config(st &SeState) server.ServerConfig {
+// se_lanes are the backends each check runs on: the platform's default, and
+// io_uring (true).
+fn se_lanes() ![]bool {
+	$if linux {
+		if vtest.iouring_ready()! {
+			return [false, true]
+		}
+	}
+	return [false]
+}
+
+fn se_backend(uring bool) server.IOBackend {
+	$if linux {
+		if uring {
+			return .io_uring
+		}
+	}
+	return unsafe { server.IOBackend(0) }
+}
+
+fn se_config(st &SeState, uring bool) server.ServerConfig {
 	return server.ServerConfig{
+		io_multiplexing:    se_backend(uring)
+		// io_uring counts connections only where there is a limit.
+		limits:             core.Limits{
+			max_connections: 1000
+		}
 		workers:            se_workers
 		handler:            se_handler
-		push_mailbox_slots: 8
+		push_mailbox_slots: if uring { 0 } else { 8 }
 		make_state:         fn [st] () voidptr {
 			mut s := unsafe { st }
 			stdatomic.add_i64(&s.states, 1)
@@ -209,10 +234,14 @@ fn se_wait(n &i64, want i64) bool {
 }
 
 // se_clients connects two clients of each kind (one per worker: the acceptor
-// deals them out in turn): idle, silent, parked for good, subscribed.
-fn se_clients(h &vtest.Harness, st &SeState) ![]int {
+// deals them out in turn; on io_uring the kernel does, by hash): idle, silent,
+// parked for good and, but on io_uring, subscribed.
+fn se_clients(h &vtest.Harness, st &SeState, uring bool) ![]int {
 	mut fds := []int{}
 	for path in ['/', '', '/park', '/subscribe'] {
+		if uring && path == '/subscribe' {
+			break
+		}
 		for _ in 0 .. se_workers {
 			fds << se_client(h, path)!
 		}
@@ -220,22 +249,29 @@ fn se_clients(h &vtest.Harness, st &SeState) ![]int {
 	for fd in fds[..se_workers] {
 		assert testkit.fd_read_until(fd, 'ok', 5000).ends_with('ok')
 	}
-	assert se_wait(&st.entered, 2 * se_workers)
+	assert se_wait(&st.entered, if uring { se_workers } else { 2 * se_workers })
 	assert se_wait(&h.server_ref().active_conns.n, fds.len)
 	return fds
 }
 
 fn test_shutdown_ends_everything() ! {
+	for uring in se_lanes()! {
+		se_check_shutdown_ends_everything(uring)!
+	}
+}
+
+fn se_check_shutdown_ends_everything(uring bool) ! {
 	mut st := &SeState{}
-	mut h := vtest.start(se_config(st))!
-	fds := se_clients(h, st)!
+	mut h := vtest.start(se_config(st, uring))!
+	fds := se_clients(h, st, uring)!
 	assert se_wait(&st.ticks, 4)
 	assert h.server_ref().shutdown(50), 'shutdown() gave false'
 	ticks := stdatomic.load_i64(&st.ticks)
 	assert stdatomic.load_i64(&st.states) == se_workers
 	assert stdatomic.load_i64(&st.stops) == se_workers
-	assert stdatomic.load_i64(&st.shutdown) == se_workers
-	assert stdatomic.load_i64(&st.closed) == se_workers
+	subscribed := if uring { 0 } else { se_workers }
+	assert stdatomic.load_i64(&st.shutdown) == subscribed
+	assert stdatomic.load_i64(&st.closed) == subscribed
 	assert stdatomic.load_i64(&st.late) == 0
 	for i, fd in fds {
 		assert se_ended(fd), 'client ${i} was left open'
@@ -248,13 +284,19 @@ fn test_shutdown_ends_everything() ! {
 }
 
 fn test_servers_one_after_another_leave_nothing() ! {
+	for uring in se_lanes()! {
+		se_check_servers_one_after_another_leave_nothing(uring)!
+	}
+}
+
+fn se_check_servers_one_after_another_leave_nothing(uring bool) ! {
 	$if linux {
 		mut first := []int{}
 		mut last := []int{}
 		for i in 0 .. 20 {
 			mut st := &SeState{}
-			mut h := vtest.start(se_config(st))!
-			fds := se_clients(h, st)!
+			mut h := vtest.start(se_config(st, uring))!
+			fds := se_clients(h, st, uring)!
 			assert h.server_ref().shutdown(10), 'server ${i}'
 			for fd in fds {
 				C.close(fd)
@@ -283,8 +325,14 @@ fn se_fds() int {
 }
 
 fn test_drain_leaves_the_workers_serving() ! {
+	for uring in se_lanes()! {
+		se_check_drain_leaves_the_workers_serving(uring)!
+	}
+}
+
+fn se_check_drain_leaves_the_workers_serving(uring bool) ! {
 	mut st := &SeState{}
-	mut h := vtest.start(se_config(st))!
+	mut h := vtest.start(se_config(st, uring))!
 	idle := se_client(h, '/')!
 	assert testkit.fd_read_until(idle, 'ok', 5000).ends_with('ok')
 	h.server_ref().drain(1000)
@@ -300,10 +348,16 @@ fn test_drain_leaves_the_workers_serving() ! {
 }
 
 fn test_a_held_worker_gives_false() ! {
+	for uring in se_lanes()! {
+		se_check_a_held_worker_gives_false(uring)!
+	}
+}
+
+fn se_check_a_held_worker_gives_false(uring bool) ! {
 	mut st := &SeState{
 		hold: 1
 	}
-	mut h := vtest.start(se_config(st))!
+	mut h := vtest.start(se_config(st, uring))!
 	held := se_client(h, '/hold')!
 	assert se_wait(&st.entered, 1)
 	sw := time.new_stopwatch()
@@ -324,13 +378,20 @@ fn test_a_held_worker_gives_false() ! {
 // They all wait while the worker is held, so it takes them in one batch: two
 // seconds of handlers.
 fn test_a_batch_of_slow_requests_is_cut() ! {
+	for uring in se_lanes()! {
+		se_check_a_batch_of_slow_requests_is_cut(uring)!
+	}
+}
+
+fn se_check_a_batch_of_slow_requests_is_cut(uring bool) ! {
 	mut st := &SeState{
 		hold: 1
 	}
 	mut h := vtest.start(server.ServerConfig{
-		workers:    1
-		handler:    se_handler
-		make_state: fn [st] () voidptr {
+		io_multiplexing: se_backend(uring)
+		workers:         1
+		handler:         se_handler
+		make_state:      fn [st] () voidptr {
 			return voidptr(&SeWorker{
 				st: st
 			})
@@ -353,8 +414,14 @@ fn test_a_batch_of_slow_requests_is_cut() ! {
 }
 
 fn test_shutdown_from_a_handler() ! {
+	for uring in se_lanes()! {
+		se_check_shutdown_from_a_handler(uring)!
+	}
+}
+
+fn se_check_shutdown_from_a_handler(uring bool) ! {
 	mut st := &SeState{}
-	mut h := vtest.start(se_config(st))!
+	mut h := vtest.start(se_config(st, uring))!
 	st.server = h.server_ref()
 	caller := se_client(h, '/shutdown')!
 	assert se_wait(&st.inside, 1)
@@ -366,10 +433,16 @@ fn test_shutdown_from_a_handler() ! {
 }
 
 fn test_calls_at_once() ! {
+	for uring in se_lanes()! {
+		se_check_calls_at_once(uring)!
+	}
+}
+
+fn se_check_calls_at_once(uring bool) ! {
 	mut st := &SeState{
 		hold: 1
 	}
-	mut h := vtest.start(se_config(st))!
+	mut h := vtest.start(se_config(st, uring))!
 	held := se_client(h, '/hold')!
 	assert se_wait(&st.entered, 1)
 	srv := h.server_ref()
@@ -395,7 +468,7 @@ fn test_calls_at_once() ! {
 fn test_a_post_after_the_end_writes_nothing() ! {
 	for _ in 0 .. 10 {
 		mut st := &SeState{}
-		mut h := vtest.start(se_config(st))!
+		mut h := vtest.start(se_config(st, false))!
 		sub := se_client(h, '/subscribe-keep')!
 		assert se_wait(&st.entered, 1)
 		poster := spawn fn [mut st] () {
@@ -430,9 +503,15 @@ fn test_a_post_after_the_end_writes_nothing() ! {
 }
 
 fn test_shutdown_without_run() ! {
+	for uring in se_lanes()! {
+		se_check_shutdown_without_run(uring)!
+	}
+}
+
+fn se_check_shutdown_without_run(uring bool) ! {
 	st := &SeState{}
 	fds := se_fds()
-	mut srv := server.new_server(se_config(st))!
+	mut srv := server.new_server(se_config(st, uring))!
 	assert srv.shutdown(0)
 	assert se_fds() == fds
 	done := chan bool{cap: 1}
@@ -449,32 +528,4 @@ fn test_shutdown_without_run() ! {
 	}
 	assert srv.shutdown(0)
 	assert stdatomic.load_i64(&st.states) == 0
-}
-
-fn test_a_backend_that_cannot_end_its_workers() ! {
-	$if linux {
-		if !vtest.iouring_ready()! {
-			return
-		}
-		if _ := server.new_server(server.ServerConfig{
-			io_multiplexing: .io_uring
-			handler:         se_plain
-			on_worker_stop:  fn (state voidptr) {}
-		})
-		{
-			assert false, 'new_server took an on_worker_stop that never runs'
-		}
-		mut h := vtest.start(server.ServerConfig{
-			io_multiplexing: .io_uring
-			workers:         1
-			handler:         se_plain
-		})!
-		assert !h.server_ref().shutdown(100)
-		h.stop()
-	}
-}
-
-fn se_plain(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut el core.EventLoop) core.Step {
-	core.append_str(mut out, se_ok)
-	return .done
 }

@@ -258,7 +258,7 @@ pub fn (mut h Harness) stop() {
 // ends_workers reports whether Server.shutdown() ends the workers of `backend`.
 fn ends_workers(backend server.IOBackend) bool {
 	$if linux {
-		return backend == .epoll
+		return backend != .poll
 	} $else $if windows {
 		return true
 	}

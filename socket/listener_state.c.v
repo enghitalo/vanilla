@@ -8,9 +8,9 @@ import sync.stdatomic
 // listener, whose connections the stopped server's acceptor then took and
 // served with its own handler. So the thread that accepts closes it, or no
 // thread does any more.
-const listener_idle = i64(0) // no thread accepts on it: shut_listener closes it
+const listener_idle = i64(0) // no thread accepts on it: shut_listeners closes it
 const listener_held = i64(1) // an acceptor calls accept() on it
-const listener_shut = i64(2) // shut down; its acceptor, or shut_listener, is closing it
+const listener_shut = i64(2) // shut down; its acceptor, or shut_listeners, is closing it
 const listener_closed = i64(3)
 
 // move_listener moves `state` from `from` to `to`, if it still holds `from`.
@@ -26,9 +26,9 @@ pub fn hold_listener(state &i64) bool {
 	return move_listener(state, listener_idle, listener_held)
 }
 
-// release_listener is the acceptor's last step. If shut_listener shut the
+// release_listener is the acceptor's last step. If shut_listeners shut the
 // listener, it is closed here. Otherwise (its number was lost, or someone else
-// shut it down) the next shut_listener closes it.
+// shut it down) the next shut_listeners closes it.
 pub fn release_listener(fd int, state &i64) {
 	if move_listener(state, listener_held, listener_idle) {
 		return
@@ -37,22 +37,39 @@ pub fn release_listener(fd int, state &i64) {
 	stdatomic.store_i64(state, listener_closed)
 }
 
-// shut_listener makes the kernel refuse new connections on the listener, and
-// has it closed: by its acceptor, which shutdown(2) wakes (EPOLLHUP), or here
-// when no thread holds it. A second call does nothing.
-pub fn shut_listener(fd int, state &i64) {
+// release_listeners is release_listener for a server with several listeners,
+// under one state: the last step of the last of the threads that accept on
+// them.
+pub fn release_listeners(fds []int, state &i64) {
+	if move_listener(state, listener_held, listener_idle) {
+		return
+	}
+	for fd in fds {
+		close_socket(fd)
+	}
+	stdatomic.store_i64(state, listener_closed)
+}
+
+// shut_listeners makes the kernel refuse new connections on the listeners, and
+// has them closed: by their acceptor, which shutdown(2) wakes (EPOLLHUP), or
+// here when no thread holds them. A second call does nothing.
+pub fn shut_listeners(fds []int, state &i64) {
 	for stdatomic.load_i64(state) < listener_shut {
 		if stdatomic.load_i64(state) == listener_held {
 			// Before the state says so: a held listener is not closed, so the
 			// number is still its own.
-			C.shutdown(fd, 2) // SHUT_RDWR
+			for fd in fds {
+				C.shutdown(fd, 2) // SHUT_RDWR
+			}
 			if move_listener(state, listener_held, listener_shut) {
 				return
 			}
 			// The acceptor woke first and released it: closed below.
 		}
 		if move_listener(state, listener_idle, listener_shut) {
-			shutdown_socket(fd)
+			for fd in fds {
+				shutdown_socket(fd)
+			}
 			stdatomic.store_i64(state, listener_closed)
 		}
 	}
