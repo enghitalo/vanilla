@@ -128,7 +128,7 @@ differ in how connections arrive and in what is supported (full table:
 |---|---|---|
 | accept | one acceptor thread (`accept4`) hands fds round-robin to the workers | each worker has its own `SO_REUSEPORT` listener and a multishot accept |
 | TLS | yes | no (`new_server` refuses a `tls_config`) |
-| park deadlines, connection takeover, server push | yes | no |
+| connection takeover, server push | yes | no |
 | 408 on a read timeout | yes (plaintext) | no, closes silently |
 | profiling with valgrind/callgrind | yes | no (valgrind does not emulate io_uring) |
 | host requirements | none | see [§7](#7-io_uring-host-requirements) |

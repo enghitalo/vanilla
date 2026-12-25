@@ -47,13 +47,13 @@ per-request allocation.
   all in the worker's own event loop. An fd the app owns and reuses across
   requests (a pooled DB or upstream connection) parks with
   `event_loop.watch_fd_persistent(...)` instead, so a client that disconnects
-  mid-wait does not close it. On epoll, kqueue and IOCP the continuation still
+  mid-wait does not close it. The continuation still
   runs when that fd is ready, with `event_loop.orphaned()` true, to drain the
   reply (its answer is discarded). Linux epoll (plain HTTP and HTTPS) +
   io_uring, macOS/kqueue and Windows/IOCP, where the fd must be a socket: a
   thread or a process is waited for through a connected pair of sockets
   (`examples/auth`). Several requests may park on one fd (a pooled connection
-  carrying pipelined queries): on epoll, kqueue and IOCP they are resumed in
+  carrying pipelined queries): they are resumed in
   the order they parked, one readiness serving as many as have their reply.
 - **Bounding a wait** — a park lasts as long as its fd takes, unless it has a
   deadline: `Limits.park_timeout_ms` for every park, or one per watch with
@@ -162,7 +162,7 @@ alone also reaps idle keep-alive connections. With both at 0 nothing is armed.
 | `read_timeout_ms` | a request (head + body) must arrive complete within this long, else close. The **first** request's clock starts at **accept**, so it also bounds a connection that never sends a byte and the TLS handshake; a later request's clock starts at its first byte. Not refreshed on progress (the slowloris bound) — size it for your largest upload. **408** only if part of the request arrived and no earlier response is still being sent (plaintext epoll / poll / iocp / kqueue); otherwise — and always on TLS / io_uring — the connection is closed silently |
 | `write_timeout_ms` | close a connection whose parked response can't drain in time |
 | `idle_timeout_ms` | keep-alive: once a response is fully sent, how long to wait for the first byte of the next request before closing **silently** (no 408). `0` ⇒ `read_timeout_ms`; `-1` (any negative) ⇒ never. With no read timeout it also bounds a new connection's wait for its first byte (over TLS, its first decrypted byte, so the handshake too). Never applies to a request parked on a watch, a parked write, or a taken-over connection (WebSocket, h2c) |
-| `park_timeout_ms` | the default deadline of a request parked on a watch (`.suspend`): past it, the continuation runs once with `event_loop.timed_out()` true and answers (504). Per park — a re-arm gets a fresh one — and overridden per watch by `watch_fd_deadline` (< 0 exempts a watch). The only bound on a parked request: none of the above applies to one. The epoll, kqueue and IOCP workers |
+| `park_timeout_ms` | the default deadline of a request parked on a watch (`.suspend`): past it, the continuation runs once with `event_loop.timed_out()` true and answers (504). Per park — a re-arm gets a fresh one — and overridden per watch by `watch_fd_deadline` (< 0 exempts a watch). The only bound on a parked request: none of the above applies to one. Every worker but the poll backend's, which has no parks |
 
 Deadlines are enforced by each worker's sweep, which runs every
 `Limits.sweep_interval_ms()` (a quarter of the shortest timeout, clamped to

@@ -1236,9 +1236,10 @@ fn test_iocp_two_watches_the_second_refused() {
 }
 
 // --- io_uring (Linux) --------------------------------------------------------
-// The cases without a deadline or a client that leaves. This worker is not told
-// that a number names a new file, so only a watch that cannot share the slot (a
-// request-owned or a clientless one) retires what waits there.
+// Not the cases where an accept takes the number while a continuation runs:
+// this worker accepts on its own thread. And it is not told that a number names
+// a new file, so only a watch that cannot share the slot (a request-owned or a
+// clientless one) retires what waits there.
 
 fn test_iouring_head_reopening_its_fd_under_the_same_number() ! {
 	$if linux {
@@ -1273,5 +1274,50 @@ fn test_iouring_two_watches_the_second_refused() ! {
 			return
 		}
 		check_two_watches_the_second_refused(.io_uring)
+	}
+}
+
+fn test_iouring_new_watch_on_the_number_of_a_closed_fd() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_new_watch_on_the_number_of_a_closed_fd(.io_uring)
+	}
+}
+
+fn test_iouring_background_watch_on_the_number_a_timed_out_request_closed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_background_watch_on_the_number_a_timed_out_request_closed(.io_uring)
+	}
+}
+
+fn test_iouring_background_watch_on_the_number_a_tombstone_closed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_background_watch_on_the_number_a_tombstone_closed(.io_uring)
+	}
+}
+
+fn test_iouring_request_owned_fd_on_the_number_of_a_pooled_one() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_request_owned_fd_on_the_number_of_a_pooled_one(.io_uring)
+	}
+}
+
+fn test_iouring_two_watches_and_the_next_client() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_two_watches_and_the_next_client(.io_uring)
 	}
 }

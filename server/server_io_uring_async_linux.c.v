@@ -15,42 +15,25 @@ module server
 // construction (every poll SQE is queued from a continuation running inside the
 // CQE dispatch).
 //
-// Key differences from the epoll runtime, both simplifications:
+// The key difference from the epoll runtime: a PARKED connection has no recv and
+// no send in flight. Without a recv the pool slot cannot be freed under a stale
+// CQE, and responses produced before or at the park are HELD in response_buffer
+// until it ends, because an in-flight send captures a raw data pointer, which a
+// resume that appends to the buffer (and thereby reallocates it) would dangle.
+// The latency cost is bounded by the watch (one DB round-trip); epoll's
+// stream-as-you-go on .suspend (SSE over async) is left for later. The one
+// operation a parked connection does have is a poll for its client's hangup,
+// which touches no buffer: see server_io_uring_park_linux.c.v, which also has
+// the park deadlines (Limits.park_timeout_ms, watch_fd_deadline).
 //
-//   * A PARKED connection has ZERO client-side ops in flight. No recv is armed
-//     (so the pool slot cannot be freed under a stale CQE — the sync path's
-//     slot-reuse-UAF hazard cannot arise here), and no send is armed: responses
-//     produced before/at the park are HELD in response_buffer until resume,
-//     because an in-flight send captures a raw data pointer that a resume
-//     appending to (and thereby reallocating) the buffer would dangle. The
-//     latency cost is bounded by the watch (one DB round-trip); the epoll-style
-//     stream-as-you-go on .suspend (SSE over async) is deferred to a follow-up.
+// Whatever ends a park early (the client left, its deadline passed, the handler
+// rejected it) leaves the reply still due on a caller-owned fd to a tombstone,
+// as on epoll: a `dead` slot in the fd's queue, whose run consumes that reply
+// in order against a scratch buffer, with event_loop.orphaned() true.
 //
-//   * Client hangup while parked is NOT detected eagerly (no op on the client fd
-//     ⇒ no CQE). The in-flight query was already submitted; when it completes,
-//     the resume renders and flushes, the send fails on the dead peer, and the
-//     write-completion path releases the slot — the pooled DB reply is thereby
-//     always drained IN ORDER, so none of epoll's disconnect tombstoning
-//     (reactor_orphan_single / eager mark_dead) is needed for that. The `dead`
-//     tombstone on queue slots IS load-bearing for the lost-resume close: a
-//     pipelined head released because it suspended without re-arming stays
-//     queued as dead, so its in-flight reply is still consumed in order
-//     against a scratch buffer — and a new client that reuses the released
-//     slot and fd number is never resumed with the stale continuation. So
-//     here only the runtime's own tombstones run with event_loop.orphaned()
-//     (this one, a rejected park's, and the steps they take): the
-//     continuation of a client that left while parked runs as a live one.
-//
-// Parked-connection deadlines: read/write deadlines are cleared at park (no
-// client op is armed, so neither timeout applies — nor the idle one: a parked
-// request is never idle-reaped) and re-arm naturally at resume (a read deadline
-// for a buffered partial, else the idle deadline, via iou_arm_recv). Park
-// deadlines (Limits.park_timeout_ms, watch_fd_deadline, vanilla#200) are
-// enforced by the epoll worker only: here a deadline watch is a plain
-// watch and event_loop.timed_out() stays false, so a hung query pins its slot
-// until the query returns; bound it DB-side with e.g. statement_timeout. A
-// deadline here would also have to retire the oneshot poll still armed on the
-// fd (IORING_OP_POLL_REMOVE), not only the watch entry.
+// Read and write deadlines are cleared at park (neither applies, nor the idle
+// one: a parked request is never idle-reaped) and re-arm at resume (a read
+// deadline for a buffered partial, else the idle deadline, via iou_arm_recv).
 import io_uring
 import core
 import poll

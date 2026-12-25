@@ -641,7 +641,9 @@ fn check_conn_id_in_tombstone_run(backend server.IOBackend, after_queue bool) ! 
 	mut s := unsafe { ci }
 	stdatomic.store_i64(&s.pipe_r, i64(fds[0]))
 	stdatomic.store_i64(&s.pipe_w, i64(fds[1]))
-	mut h := vtest.start(ci_config(backend, 1, server.Limits{}, false))!
+	mut h := vtest.start(ci_config(backend, 1, server.Limits{
+		max_connections: 4096 // io_uring counts its connections only for a cap
+	}, false))!
 	defer {
 		h.stop()
 		C.close(int(fds[0]))
@@ -771,15 +773,14 @@ fn check_conn_id_unique_across_backends() ! {
 }
 
 // --- io_uring (Linux) --------------------------------------------------------
-// No park deadlines, no takeover, and a parked client that leaves is not
-// noticed, so nothing makes its tombstone.
+// No takeover there.
 
 fn test_iouring_conn_id_is_one_per_keep_alive_connection() ! {
 	$if linux {
 		if !vtest.iouring_ready()! {
 			return
 		}
-		check_conn_id_is_one_per_keep_alive_connection(.io_uring, false, false)!
+		check_conn_id_is_one_per_keep_alive_connection(.io_uring, true, false)!
 	}
 }
 
@@ -798,6 +799,24 @@ fn test_iouring_conn_id_in_queued_runs() ! {
 			return
 		}
 		check_conn_id_in_queued_runs(.io_uring)!
+	}
+}
+
+fn test_iouring_conn_id_in_tombstone_run() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_conn_id_in_tombstone_run(.io_uring, false)!
+	}
+}
+
+fn test_iouring_conn_id_in_tombstone_run_after_queued_ones() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_conn_id_in_tombstone_run(.io_uring, true)!
 	}
 }
 

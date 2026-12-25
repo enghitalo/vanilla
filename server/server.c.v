@@ -126,8 +126,7 @@ pub fn (s &Server) push_stats() PushStats {
 // grace_ms for the slowest parked operation (DB or upstream timeout); a
 // request parked for good (a stream that waits on a watch) holds the drain
 // for the whole grace. A parked client that disconnects stops counting at
-// once on epoll, kqueue and IOCP; io_uring notices only when its request
-// resumes.
+// once.
 //
 // A response still going out to a client that reads slowly is in flight too, on
 // epoll and io_uring (not yet on kqueue, IOCP and poll: #422), until its last

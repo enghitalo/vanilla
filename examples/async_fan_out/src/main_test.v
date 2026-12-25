@@ -390,8 +390,8 @@ fn check_overlap(backend server.IOBackend) ! {
 
 // check_disconnect: four clients park on fan-outs, then hang up. Nobody gets
 // an answer, and still every member and every aggregator is closed once the
-// members finish: on epoll by the tombstone the runtime keeps for the
-// caller-owned watch, on io_uring by the resume it runs anyway. (A
+// members finish, by the tombstone the runtime keeps for the caller-owned
+// watch. (A
 // request-owned watch_fd would have had the runtime close the aggregator on
 // the hangup, and the 32 members would stay open for good.) The worker then
 // serves on.
@@ -430,12 +430,12 @@ fn test_epoll_client_disconnect_closes_every_fd() ! {
 	check_disconnect(.epoll)!
 }
 
-// The budget on the wire (epoll enforces park deadlines): members fire at
+// The budget on the wire: members fire at
 // 1000, 2000, ... 10000 ms, the budget is 1500 ms. The 1000 ms member makes
 // it; the 504 comes at the budget; the other nine are cancelled, so their
 // fds close right away instead of when the slowest would fire (10 s).
-fn test_epoll_budget_answers_504_and_cancels_the_rest() ! {
-	mut h := vtest.start(config(.epoll))!
+fn check_budget_answers_504_and_cancels_the_rest(backend server.IOBackend) ! {
+	mut h := vtest.start(config(backend))!
 	defer {
 		h.stop()
 	}
@@ -453,8 +453,11 @@ fn test_epoll_budget_answers_504_and_cancels_the_rest() ! {
 	assert t <= base_t && p <= base_p, 'left open: ${t - base_t} timerfds, ${p - base_p} epoll fds'
 }
 
-// io_uring: no park deadlines there (the budget is not enforced), the rest is
-// the same. Self-skipping where io_uring_setup is blocked or
+fn test_epoll_budget_answers_504_and_cancels_the_rest() ! {
+	check_budget_answers_504_and_cancels_the_rest(.epoll)!
+}
+
+// io_uring: the same. Self-skipping where io_uring_setup is blocked or
 // VANILLA_NO_IOURING is set.
 
 fn test_iouring_members_and_requests_overlap() ! {
@@ -469,4 +472,11 @@ fn test_iouring_client_disconnect_closes_every_fd() ! {
 		return
 	}
 	check_disconnect(.io_uring)!
+}
+
+fn test_iouring_budget_answers_504_and_cancels_the_rest() ! {
+	if !vtest.iouring_ready()! {
+		return
+	}
+	check_budget_answers_504_and_cancels_the_rest(.io_uring)!
 }

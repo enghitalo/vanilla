@@ -35,8 +35,8 @@
 //     as often as it watches again, and its fd is closed once it is done;
 //   - one fd that every worker watches reports to every one of them.
 //
-// io_uring runs the checks of refused and second watches and of clientless ones;
-// it does not do the rest yet.
+// io_uring runs them too, but the one of a piece sent at once: there it is held
+// until the park ends.
 //
 // The raw-socket checks read until the server closes, with no deadline of
 // their own, like the rest of the suite: a hang is a failure, and the CI
@@ -495,6 +495,9 @@ fn wp_start(backend server.IOBackend) !&vtest.Harness {
 		io_multiplexing: backend
 		handler:         wp_handler
 		workers:         1
+		limits:          server.Limits{
+			max_connections: 4096 // io_uring counts its connections only for a cap
+		}
 	})
 }
 
@@ -1710,8 +1713,7 @@ fn test_iocp_no_fd_keeps_the_first_watch() ! {
 }
 
 // --- io_uring (Linux) --------------------------------------------------------
-// The rules of a watch that was refused, or that a second one ends, and
-// clientless watches.
+// Self-skipping where io_uring_setup is blocked or VANILLA_NO_IOURING is set.
 
 fn test_iouring_queued_head_whose_step_was_refused() ! {
 	$if linux {
@@ -1774,5 +1776,59 @@ fn test_iouring_fd_every_worker_watches() ! {
 			return
 		}
 		check_fd_every_worker_watches(.io_uring)!
+	}
+}
+
+fn test_iouring_parked_client_gone() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_parked_client_gone(.io_uring)!
+	}
+}
+
+fn test_iouring_parked_then_pipelined_then_fin() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_parked_then_pipelined_then_fin(.io_uring)!
+	}
+}
+
+fn test_iouring_half_close_while_parked() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_half_close_while_parked(.io_uring)!
+	}
+}
+
+fn test_iouring_persistent_watch_outlives_client() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_persistent_watch_outlives_client(.io_uring)!
+	}
+}
+
+fn test_iouring_park_on_own_writability() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_park_on_own_writability(.io_uring)!
+	}
+}
+
+fn test_iouring_upload_behind_park_on_own_socket() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_upload_behind_park_on_own_socket(.io_uring)!
 	}
 }

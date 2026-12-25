@@ -687,7 +687,7 @@ pub mut:
 
 	// >= 0 while a request on this connection is PARKED on the async runtime
 	// (Worker.watch returned .suspend awaiting this external fd). A parked
-	// connection has NO client-side op in flight — no recv (so the slot cannot be
+	// connection has no recv or send in flight — no recv (so the slot cannot be
 	// freed under a stale CQE) and no send (responses buffered before/at the park
 	// are HELD in response_buffer until resume: an in-flight send's captured data
 	// pointer would dangle if a resume appended to, and thereby reallocated, the

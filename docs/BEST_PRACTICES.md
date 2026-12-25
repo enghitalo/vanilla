@@ -326,9 +326,7 @@ reply and releases the slot, and the pooled conn (and its SCRAM handshake)
 survives client churn. An orphaned run may skip the rest of the request's
 work: a transaction's next statement and its COMMIT (`release()` rolls the
 transaction back), another query or upstream call whose answer nobody will
-read. (That is the epoll worker. io_uring notices a client that left only
-when its request resumes: that run is a live one, whose answer fails to
-send.) The draining run may also step to another fd like any continuation:
+read. The draining run may also step to another fd like any continuation:
 a `watch_fd_persistent` fd runs it the same way when ready, orphaned too.
 After a `watch_fd` step (a backoff timer), the runtime closes that fd once
 the run returns and the run is never resumed: release the pool slot before
@@ -395,9 +393,7 @@ if event_loop.timed_out() {
 
 `PgConn.cancel` sends PostgreSQL's CancelRequest on a second connection to the
 same server (over TLS when the session is), without blocking the worker: it
-runs as a background watch on the worker's loop. Park deadlines and
-background watches are the epoll, kqueue and IOCP workers': on io_uring a
-deadline watch is a plain watch, and `cancel` fails there.
+runs as a background watch on the worker's loop.
 
 To give up on the connection instead, `shutdown(2)` its socket: the
 tombstone's run then sees the hangup, and releases the connection. A
