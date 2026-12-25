@@ -223,11 +223,13 @@ fn (w &WinWorker) holds_watch(ext_fd int, fd int) bool {
 // goes to its connection only if that is still the connection the handle was
 // taken for (same id), still subscribed and not closing; otherwise it is
 // dropped and counted as stale. Each slot is freed after its delivery: the
-// wake fn's post_data() is a view into it.
+// wake fn's post_data() is a view into it. Once Server.shutdown() stopped the
+// workers what is left is not delivered: a ring of slow wake fns would run long
+// past the grace (#458).
 @[direct_array_access]
 fn (mut w WinWorker) drain_mailbox() {
 	mut m := w.mbox
-	for n := 0; n < win_mailbox_drain_max && m.ready(); n++ {
+	for n := 0; n < win_mailbox_drain_max && m.ready() && stdatomic.load_i64(&w.life.n) != life_ending; n++ {
 		pos := m.head
 		mut slot := unsafe { &m.slots[int(pos & m.mask)] }
 		fd := slot.fd

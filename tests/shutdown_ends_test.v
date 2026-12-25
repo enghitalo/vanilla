@@ -623,9 +623,6 @@ fn test_a_batch_of_slow_requests_is_cut() ! {
 
 // Two seconds of timeouts, due at about the same time.
 fn test_a_batch_of_timeouts_is_cut() ! {
-	$if windows {
-		return // #458: there all of them run first
-	}
 	for backend in se_watch_lanes()! {
 		se_check_a_batch_of_slow_requests_is_cut(backend, '/late')!
 	}
@@ -681,8 +678,8 @@ fn se_check_a_batch_of_slow_requests_is_cut(backend server.IOBackend, path strin
 
 // Two seconds of posts, all in the worker's mailbox when it looks (#460).
 fn test_a_batch_of_posts_is_cut() ! {
-	$if tinyc || windows {
-		return // no server push under tcc (core/takeover_slot.h); windows: #458
+	$if tinyc {
+		return // no server push under tcc (core/takeover_slot.h)
 	}
 	mut st := &SeState{
 		hold: 1
