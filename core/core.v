@@ -241,10 +241,10 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // calling watch_fd, return .suspend. The park is bounded by
 // Limits.park_timeout_ms when that is set (see watch_fd_deadline).
 // It also ends when the client leaves. A client that only closes its half (a
-// FIN after its last request) looks the same, so on the epoll worker the
-// request it sent last is dropped if it parks, with no answer (unless on the
-// client's own socket, to go on with one); the requests before it, parked or
-// not, are answered first.
+// FIN after its last request) looks the same, so on the epoll and io_uring
+// workers the request it sent last is dropped if it parks, with no answer
+// (unless on the client's own socket, to go on with one); the requests before
+// it, parked or not, are answered first.
 // Watch one fd per call of the handler or continuation: the request parks on
 // one. A second watch, on another fd, ends the first, as if the request had
 // left it: a request-owned fd is closed, a caller-owned one is drained by an
@@ -278,7 +278,7 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // requests (a pooled connection): if the parked client disconnects before the
 // fd is ready, the runtime drops the request but leaves the fd OPEN for reuse,
 // instead of closing it (which on a pooled DB connection would force a reconnect
-// and a fresh auth handshake), and on the epoll, kqueue and IOCP workers the
+// and a fresh auth handshake), and the
 // continuation still runs when the fd is ready, with event_loop.orphaned()
 // true, to consume the reply (see EventLoop.orphaned). Use it only for fds
 // whose lifetime you manage; per-request fds (timerfd, pipe) must use
@@ -314,8 +314,7 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInte
 // chain, a reply that arrives in pieces) gets a fresh one, so pass the time
 // left to bound a whole request.
 //
-// Enforced by the epoll, kqueue and IOCP workers. On io_uring it is a plain
-// watch_fd: the deadline is not enforced and timed_out() stays false.
+// Enforced by every worker that has watches (epoll, io_uring, kqueue, IOCP).
 // A clientless background watch (on_worker_start, watch_fd_background) has no
 // deadline.
 pub fn (mut event_loop EventLoop) watch_fd_deadline(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr, timeout_ms int) {
@@ -363,10 +362,11 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent_deadline(fd int, interest 
 //     connection, shutdown(2) its socket (the tombstone then drains on the
 //     hangup). A close(2) there leaves no draining run: a closed fd
 //     reports nothing, and the epoll, kqueue and IOCP workers drop the tombstone
-//     once the number names another file (vanilla#342). Hand the connection
-//     back in this run then.
-// Always false outside a continuation, and on backends that do not enforce
-// deadlines.
+//     once the number names another file (vanilla#342). (io_uring is not told
+//     of the new file: there the tombstone runs on the number's next readiness
+//     when that too is watched with watch_fd_persistent*. shutdown(2) first.)
+//     Hand the connection back in this run then.
+// Always false outside a continuation.
 @[inline]
 pub fn (event_loop &EventLoop) timed_out() bool {
 	return event_loop.reason == .timeout
@@ -397,13 +397,9 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 // request-owned fd it watches (watch_fd: a backoff timer) is closed once it
 // returns, and it is never resumed.
 //
-// The epoll worker runs every tombstone so. On io_uring, a client that
-// disconnects while parked is noticed only when its request resumes, so that
-// run is a live one (.ready) whose answer fails to send, and no park times out
-// (deadlines are the epoll, kqueue and IOCP workers'); a park rejected there
-// runs orphaned. The kqueue and IOCP workers run their tombstones so too: a
-// client that left while parked on a caller-owned fd or on a fd others wait on,
-// a park its handler rejected, and a park that timed out.
+// Every worker runs its tombstones so: a client that left while parked on a
+// caller-owned fd or on a fd others wait on, a park its handler rejected, and
+// a park that timed out.
 // Always false outside a continuation.
 @[inline]
 pub fn (event_loop &EventLoop) orphaned() bool {
@@ -551,7 +547,7 @@ pub:
 	// of the system clock, ~16 ms) and needs no other timeout set. Read, write
 	// and idle deadlines never apply to a parked request, so without it a park
 	// waits as long as its fd does. 0 ⇒ none.
-	// Enforced by the epoll, kqueue and IOCP workers (io_uring does not).
+	// Enforced by the epoll, io_uring, kqueue and IOCP workers.
 	park_timeout_ms int
 }
 

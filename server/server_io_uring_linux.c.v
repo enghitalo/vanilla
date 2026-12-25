@@ -121,6 +121,9 @@ fn iou_release(worker &io_uring.Worker, mut conn io_uring.Connection, active_con
 		iou_inflight_add(worker, -1) // a reply held for its upload (iou_start_body_drain)
 		conn.body_drain = 0
 	}
+	if conn.hangup_armed {
+		iou_disarm_hangup(worker, mut conn)
+	}
 	io_uring.pool_release_from_ptr(worker, mut conn)
 }
 
@@ -643,6 +646,9 @@ fn dispatch_io_uring_cqe(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 			// A watched external fd became ready: resume the parked continuation(s).
 			handle_io_uring_poll(cqe, mut env, limits, active_conns)
 		}
+		io_uring.op_hangup {
+			handle_io_uring_hangup(cqe, mut env, limits, active_conns)
+		}
 		io_uring.op_accept_resume {
 			iou_resume_accept(worker)
 		}
@@ -704,6 +710,9 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 	io_uring.pool_init(mut worker)
 	// Resolve the keep-alive idle budget once (iou_arm_recv reads it per arm).
 	worker.idle_ns = u64(limits.idle_ms()) * 1_000_000
+	if limits.park_timeout_ms > 0 {
+		worker.park_ns = u64(limits.park_timeout_ms) * 1_000_000
+	}
 	worker.accept_pause_ts = io_uring.KernelTimespec{
 		tv_sec:  i64(socket.accept_pause / time.second)
 		tv_nsec: i64(socket.accept_pause % time.second)
@@ -754,6 +763,23 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 	io_uring_worker_loop(worker, mut env, limits, active_conns, ring_entries)
 }
 
+// iou_timed_wait is the worker's submit-and-wait when a deadline bounds it: the
+// next scan, `wait_ns` from now, or the earliest park deadline. `ts` has to
+// outlive it (io_uring.submit_and_wait_timeout).
+@[noinline]
+fn iou_timed_wait(worker &io_uring.Worker, mut ts io_uring.KernelTimespec, wait_ns u64) int {
+	mut ns := wait_ns
+	if worker.timers.len > 0 {
+		park := iou_park_wait_ns(worker)
+		if park < ns {
+			ns = park
+		}
+	}
+	ts.tv_sec = i64(ns / 1_000_000_000)
+	ts.tv_nsec = i64(ns % 1_000_000_000)
+	return io_uring.submit_and_wait_timeout(&worker.ring, 1, &ts)
+}
+
 @[direct_array_access]
 fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, active_conns &core.Counter, ring_entries u32) {
 	iou_arm_accept(worker) // on_worker_start may have filled the SQ
@@ -801,12 +827,12 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 		// timeout is set and a connection is live, until the next scan is due →
 		// -ETIME). free_top counts free pool slots, so a full stack means none is
 		// live.
-		mut ret := 0
-		if sweep_on && worker.free_top < worker.conns.len {
-			ts.tv_nsec = i64(wait_ns)
-			ret = io_uring.submit_and_wait_timeout(&worker.ring, 1, &ts)
+		// An armed park deadline bounds the wait likewise.
+		scanning := sweep_on && worker.free_top < worker.conns.len
+		ret := if scanning || worker.timers.len > 0 {
+			iou_timed_wait(worker, mut ts, if scanning { wait_ns } else { max_u64 })
 		} else {
-			ret = io_uring.submit_and_wait(&worker.ring, 1)
+			io_uring.submit_and_wait(&worker.ring, 1)
 		}
 		if ret < 0 {
 			if ret == -C.EINTR || ret == -C.ETIME {
@@ -844,6 +870,11 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 			// to free SQ slots before draining the rest (keeps the SQ from ever
 			// overflowing, regardless of how many completions piled up).
 			io_uring.submit(&worker.ring)
+		}
+		// Then the parks whose deadline has passed: a fd that became ready in
+		// this batch came first.
+		if worker.timers.len > 0 {
+			iou_fire_timers(mut env, limits, active_conns)
 		}
 		// Re-queue watch polls that hit a momentarily-full SQ during the drain —
 		// the submit at the top of the next iteration flushes them. A park is

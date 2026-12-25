@@ -15,40 +15,25 @@ module server
 // construction (every poll SQE is queued from a continuation running inside the
 // CQE dispatch).
 //
-// Key differences from the epoll runtime, both simplifications:
+// The key difference from the epoll runtime: a PARKED connection has no recv and
+// no send in flight. Without a recv the pool slot cannot be freed under a stale
+// CQE, and responses produced before or at the park are HELD in response_buffer
+// until it ends, because an in-flight send captures a raw data pointer, which a
+// resume that appends to the buffer (and thereby reallocates it) would dangle.
+// The latency cost is bounded by the watch (one DB round-trip); epoll's
+// stream-as-you-go on .suspend (SSE over async) is left for later. The one
+// operation a parked connection does have is a poll for its client's hangup,
+// which touches no buffer: see server_io_uring_park_linux.c.v, which also has
+// the park deadlines (Limits.park_timeout_ms, watch_fd_deadline).
 //
-//   * A PARKED connection has ZERO client-side ops in flight. No recv is armed
-//     (so the pool slot cannot be freed under a stale CQE — the sync path's
-//     slot-reuse-UAF hazard cannot arise here), and no send is armed: responses
-//     produced before/at the park are HELD in response_buffer until resume,
-//     because an in-flight send captures a raw data pointer that a resume
-//     appending to (and thereby reallocating) the buffer would dangle. The
-//     latency cost is bounded by the watch (one DB round-trip); the epoll-style
-//     stream-as-you-go on .suspend (SSE over async) is deferred to a follow-up.
+// Whatever ends a park early (the client left, its deadline passed, the handler
+// rejected it) leaves the reply still due on a caller-owned fd to a tombstone,
+// as on epoll: a `dead` slot in the fd's queue, whose run consumes that reply
+// in order against a scratch buffer, with event_loop.orphaned() true.
 //
-//   * Client hangup while parked is NOT detected eagerly (no op on the client fd
-//     ⇒ no CQE). The in-flight query was already submitted; when it completes,
-//     the resume renders and flushes, the send fails on the dead peer, and the
-//     write-completion path releases the slot — the pooled DB reply is thereby
-//     always drained IN ORDER, so none of epoll's disconnect tombstoning
-//     (reactor_orphan_single / eager mark_dead) is needed for that. The `dead`
-//     tombstone on queue slots is for a park its handler rejected: the reply
-//     still due is consumed in order against a scratch buffer, and a new
-//     client that reuses the released slot and fd number is never resumed with
-//     the stale continuation. So here only the runtime's own tombstones run
-//     with event_loop.orphaned() (a rejected park's, and the steps they take):
-//     the continuation of a client that left while parked runs as a live one.
-//
-// Parked-connection deadlines: read/write deadlines are cleared at park (no
-// client op is armed, so neither timeout applies — nor the idle one: a parked
-// request is never idle-reaped) and re-arm naturally at resume (a read deadline
-// for a buffered partial, else the idle deadline, via iou_arm_recv). Park
-// deadlines (Limits.park_timeout_ms, watch_fd_deadline, vanilla#200) are
-// enforced by the epoll worker only: here a deadline watch is a plain
-// watch and event_loop.timed_out() stays false, so a hung query pins its slot
-// until the query returns; bound it DB-side with e.g. statement_timeout. A
-// deadline here would also have to retire the oneshot poll still armed on the
-// fd (IORING_OP_POLL_REMOVE), not only the watch entry.
+// Read and write deadlines are cleared at park (neither applies, nor the idle
+// one: a parked request is never idle-reaped) and re-arm at resume (a read
+// deadline for a buffered partial, else the idle deadline, via iou_arm_recv).
 import io_uring
 import core
 import poll
@@ -78,13 +63,21 @@ const iou_watch_table_min = 1024
 // in-flight counter otherwise counts, so the park itself holds one count
 // until the connection resumes (or is released: iou_release). Then
 // Server.shutdown() waits for parked requests too. Only the transition
-// counts, so a continuation that re-parks is not counted twice.
-@[inline]
-fn iou_park(worker &io_uring.Worker, mut conn io_uring.Connection, ext_fd int) {
+// counts, so a continuation that re-parks is not counted twice. Out of line:
+// inlined, it costs the requests that do not park.
+@[noinline]
+fn iou_park(worker &io_uring.Worker, mut conn io_uring.Connection, ext_fd int, timeout_ms int) {
 	if conn.awaiting_fd < 0 && unsafe { worker.inflight != nil } {
 		stdatomic.add_i64(&worker.inflight.n, 1)
 	}
 	conn.awaiting_fd = ext_fd
+	if !conn.hangup_armed || conn.fin {
+		iou_arm_hangup(worker, mut conn)
+	}
+	if timeout_ms != 0 || worker.park_ns != 0 {
+		mut w := unsafe { &io_uring.Worker(worker) }
+		iou_arm_park_timer(mut w, mut conn, timeout_ms)
+	}
 }
 
 @[inline]
@@ -93,6 +86,10 @@ fn iou_unpark(worker &io_uring.Worker, mut conn io_uring.Connection) {
 		conn.awaiting_fd = -1
 		if unsafe { worker.inflight != nil } {
 			stdatomic.add_i64(&worker.inflight.n, -1)
+		}
+		if conn.park_timer >= 0 {
+			mut w := unsafe { &io_uring.Worker(worker) }
+			iou_cancel_park_timer(mut w, mut conn)
 		}
 	}
 }
@@ -690,6 +687,24 @@ fn (mut env IouEnv) iou_queue_poll(ext_fd int, mask u32) {
 	env.deferred = true
 }
 
+// iou_waits_past_fin handles a completion that says only that the peer closed
+// its half, which the kernel reports to every poll: a watch for room to write
+// is not ready by that, and a new oneshot poll would complete at once again. So
+// the watch gets a poll that lasts, which completes once more when there is
+// room. False where the kernel has none: the continuation runs then.
+@[direct_array_access; noinline]
+fn (mut env IouEnv) iou_waits_past_fin(ext_fd int, flags u32) bool {
+	if flags & io_uring.ioring_cqe_f_more != 0 {
+		return true // it is that poll's first completion
+	}
+	if !env.worker.use_multishot {
+		return false
+	}
+	env.watches[ext_fd].tag++
+	return io_uring.prepare_lasting_poll(&env.worker.ring, ext_fd, env.watches[ext_fd].mask,
+		env.watches[ext_fd].tag)
+}
+
 // iou_retry_pending_polls re-queues polls that hit a full SQ (with their original
 // interest mask), keeping the ones that still don't fit. Called by the worker
 // loop right after its submit (which frees SQ slots). Out of line: inlined, it
@@ -825,7 +840,7 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 					// shut a parked connection down as a slow reader (a shutdown with
 					// no op in flight would produce no CQE either). `idle` is already
 					// false: this request's first byte cleared it.
-					iou_park(env.worker, mut conn, event_loop.last_watched)
+					iou_park(env.worker, mut conn, event_loop.last_watched, event_loop.timeout_ms)
 					conn.read_deadline = 0
 				}
 			}
@@ -985,6 +1000,13 @@ fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active
 		|| env.watches[ext_fd].tag != io_uring.decode_poll_tag(cqe.user_data) {
 		return // no watch, or a later poll than this one (IouWatchEntry.tag)
 	}
+	if cqe.res >= 0 && u32(cqe.res) & env.watches[ext_fd].mask == 0 {
+		if env.iou_waits_past_fin(ext_fd, cqe.flags) {
+			return
+		}
+	} else if cqe.flags & io_uring.ioring_cqe_f_more != 0 {
+		env.iou_cancel_poll(ext_fd) // iou_waits_past_fin's, still armed
+	}
 	env.watches[ext_fd].armed = false
 	// Hold an in-flight count across the resume, as the epoll on_watch_ready
 	// does: the resumed connection's park count is dropped before its
@@ -1033,31 +1055,40 @@ fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active
 		// tear the stray watch down before the connection moves on / is released.
 		env.iou_detach_rejected_watch(event_loop.last_watched, conn)
 	}
+	iou_resume_step(mut env, mut *conn, step, event_loop.last_watched, event_loop.timeout_ms,
+		limits, active_conns)
+}
+
+// iou_resume_step does what the continuation of conn's park returned, for one
+// that has its fd to itself or that timed out: last_watched and timeout_ms are
+// what its event loop was left with.
+@[inline]
+fn iou_resume_step(mut env IouEnv, mut conn io_uring.Connection, step core.Step, last_watched int, timeout_ms int, limits Limits, active_conns &core.Counter) {
 	match step {
 		.done {
-			iou_finish_resume(mut env, mut *conn, limits, active_conns)
+			iou_finish_resume(mut env, mut conn, limits, active_conns)
 		}
 		.suspend {
-			if event_loop.last_watched < 0 {
+			if last_watched < 0 {
 				// Suspended without re-arming a watch (watch_fd got a failed fd, or
 				// was never called): nothing would ever resume this connection — no
 				// op in flight, no poll, and a parked connection holds no deadline.
 				// Flush what was appended, then release (the epoll rule).
 				conn.close_after_send = true
-				iou_finish_resume(mut env, mut *conn, limits, active_conns)
+				iou_finish_resume(mut env, mut conn, limits, active_conns)
 			} else {
 				// Multi-step chain: register already queued a fresh oneshot poll.
 				// Stay parked; bytes (if any) stay HELD — no send while parked (see
 				// module comment; epoll's stream-as-you-go on .suspend is a
 				// follow-up here).
-				iou_park(env.worker, mut *conn, event_loop.last_watched)
+				iou_park(env.worker, mut conn, last_watched, timeout_ms)
 			}
 		}
 		.close {
 			// Flush what the continuation appended, then release (core.Step.close),
 			// as the .suspend arm above does for a resume that cannot go on.
 			conn.close_after_send = true
-			iou_finish_resume(mut env, mut *conn, limits, active_conns)
+			iou_finish_resume(mut env, mut conn, limits, active_conns)
 		}
 	}
 }
@@ -1292,7 +1323,7 @@ fn drain_pipelined_iou(mut env IouEnv, ext_fd int, ready_err bool, limits Limits
 						iou_finish_resume(mut env, mut *conn, limits, active_conns)
 						continue
 					}
-					iou_park(env.worker, mut *conn, stepped)
+					iou_park(env.worker, mut *conn, stepped, event_loop.timeout_ms)
 					continue
 				}
 				// Front query not ready yet. The continuation re-armed ext_fd in place
@@ -1303,7 +1334,7 @@ fn drain_pipelined_iou(mut env IouEnv, ext_fd int, ready_err bool, limits Limits
 				if stepped < 0 {
 					env.iou_queue_poll(ext_fd, env.watches[ext_fd].mask)
 				}
-				iou_park(env.worker, mut *conn, ext_fd)
+				iou_park(env.worker, mut *conn, ext_fd, event_loop.timeout_ms)
 				break
 			}
 			.close {

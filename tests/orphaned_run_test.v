@@ -1,8 +1,8 @@
 // suite: one-at-a-time io_uring
 // A continuation can tell that it runs as a tombstone (vanilla#349). When a
 // client leaves while its request is parked on a caller-owned fd
-// (watch_fd_persistent*), or the park times out first, the epoll, kqueue and
-// IOCP runtimes keep the watch as a tombstone: when the reply arrives, the
+// (watch_fd_persistent*), or the park times out first, the runtimes
+// keep the watch as a tombstone: when the reply arrives, the
 // continuation runs once more, against a discarded response buffer, to consume
 // it in order. That run used to get the default wake reason, .ready: it looked
 // exactly like a live run, so a multi-step continuation (a transaction's
@@ -23,12 +23,10 @@
 //   * an orphaned run that steps to another persistent fd (#231, #257), then
 //     re-arms that one: each later run is orphaned too;
 //   * a park the handler rejects (.close after the watch): the runtime keeps
-//     a tombstone, whose run is orphaned; also on io_uring, where a client
-//     that leaves while parked is not noticed (that run is a live one) and
-//     this is how a tombstone comes about.
-// Each check is a check_*(backend) function with a test_kqueue_* and a
-// test_epoll_* wrapper, as in watch_park_test.v: only socketpairs are
-// watched, so the checks are the same on both.
+//     a tombstone, whose run is orphaned.
+// Each check is a check_*(backend) function with a test_kqueue_*, a
+// test_epoll_* and a test_iouring_* wrapper, as in watch_park_test.v: only
+// socketpairs are watched, so the checks are the same on all of them.
 import os
 import server
 import core
@@ -486,7 +484,7 @@ fn check_live_run_behind_an_orphaned_one_is_ready(backend server.IOBackend) ! {
 	assert or_saw(2) == 'ready', "B's run, behind A's tombstone, saw ${or_saw(2)}"
 }
 
-// --- a rejected park, io_uring too -----------------------------------------------
+// --- a rejected park -------------------------------------------------------------
 
 // check_rejected_park: the handler parks on a pooled fd and returns .close.
 // The connection is closed unanswered, and the watch stays as a tombstone
@@ -590,6 +588,51 @@ fn test_epoll_run_of_a_rejected_park_is_orphaned() ! {
 }
 
 // Self-skipping where io_uring_setup is blocked or VANILLA_NO_IOURING is set.
+fn test_iouring_run_of_a_client_that_left_is_orphaned() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_run_of_a_client_that_left_is_orphaned(.io_uring)!
+	}
+}
+
+fn test_iouring_drain_after_a_timed_out_park_is_orphaned() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_drain_after_a_timed_out_park_is_orphaned(.io_uring)!
+	}
+}
+
+fn test_iouring_drain_after_a_timeout_run_moved_on_is_orphaned() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_drain_after_a_timeout_run_moved_on_is_orphaned(.io_uring)!
+	}
+}
+
+fn test_iouring_orphaned_run_that_steps_stays_orphaned() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_orphaned_run_that_steps_stays_orphaned(.io_uring)!
+	}
+}
+
+fn test_iouring_live_run_behind_an_orphaned_one_is_ready() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_live_run_behind_an_orphaned_one_is_ready(.io_uring)!
+	}
+}
+
 fn test_iouring_run_of_a_rejected_park_is_orphaned() ! {
 	$if linux {
 		if !vtest.iouring_ready()! {

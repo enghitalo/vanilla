@@ -24,6 +24,15 @@
 //     fd again: the request behind it keeps its place;
 //   * a watch of on_worker_start's that found no room in the ring: it runs
 //     without waiting for the first client;
+//   * a request that timed out, and put a new connection under the number of the
+//     pooled one it gave up: that one's peer hears of it, and the next request
+//     gets its own reply;
+//   * a peer that closed its half and does not read: a request that waits for
+//     room to write to it is not told of any before there is;
+//   * a client that closed its half with requests unanswered, and then resets:
+//     its parked request ends at once;
+//   * a client that closes its half while a handler runs, on a connection that
+//     has parked before: it hears of the server's close;
 //   * a pooled fd whose queue never empties: a reply runs the continuations
 //     that wait for it, however many requests went before.
 import core
@@ -43,6 +52,9 @@ fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.dup2(from int, to int) int
 fn C.dup(fd int) int
 fn C.close(fd int) int
+fn C.shutdown(fd int, how int) int
+fn C.setsockopt(fd int, level int, name int, val voidptr, len u32) int
+fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
@@ -58,6 +70,7 @@ mut:
 	old     i64 // runs of the continuation of the first watch
 	new     i64 // and of the one that followed
 	replies i64 // runs of the continuation that reads
+	redials i64 // and of the one that puts a new connection under the number
 }
 
 const wq = &Wq{}
@@ -116,6 +129,20 @@ fn wq_handler(req []u8, mut out []u8, client_fd int, _ voidptr, mut event_loop c
 			stdatomic.add_i64(&s.parked, 1)
 			return .suspend
 		}
+		`e` { // /e: closes the connection, a while later
+			stdatomic.add_i64(&s.parked, 1)
+			time.sleep(30 * time.millisecond)
+			return .close
+		}
+		`v` { // /v: parks on it, for room to write
+			event_loop.watch_fd(fd, .writable, wq_new, unsafe { nil })
+			stdatomic.add_i64(&s.parked, 1)
+			return .suspend
+		}
+		`q` { // /q: parks on it, the app's, for a tenth of a second at most
+			event_loop.watch_fd_persistent_deadline(fd, .readable, wq_redial, unsafe { nil }, 100)
+			return .suspend
+		}
 		`p` { // /p: parks on it, the app's
 			event_loop.watch_fd_persistent(fd, .readable, wq_reply, unsafe { nil })
 			stdatomic.add_i64(&s.parked, 1)
@@ -145,6 +172,20 @@ fn wq_new(mut out []u8, fd int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLo
 fn wq_ran(mut out []u8, _ int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLoop) core.Step {
 	mut s := unsafe { wq }
 	stdatomic.add_i64(&s.new, 1)
+	return .done
+}
+
+// wq_redial gives up on the connection, and puts a new one under its number.
+fn wq_redial(mut out []u8, fd int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLoop) core.Step {
+	mut s := unsafe { wq }
+	if stdatomic.load_i64(&s.redials) > 0 { // taken for one that still has a reply to come
+		b := u8(0)
+		C.vanilla_read(fd, &b, 1)
+		return .done
+	}
+	stdatomic.add_i64(&s.redials, 1)
+	C.dup2(int(stdatomic.load_i64(&s.fresh)), fd)
+	core.append_str(mut out, wq_ok)
 	return .done
 }
 
@@ -205,6 +246,7 @@ fn wq_reset() {
 	stdatomic.store_i64(&s.old, 0)
 	stdatomic.store_i64(&s.new, 0)
 	stdatomic.store_i64(&s.replies, 0)
+	stdatomic.store_i64(&s.redials, 0)
 }
 
 fn wq_start(backend server.IOBackend) !&vtest.Harness {
@@ -416,6 +458,111 @@ fn check_a_fd_handed_to_a_clientless_watch(backend server.IOBackend) ! {
 	assert C.vanilla_write(peer, &x, 1) == 1
 	assert wq_until(&s.new, 1), '${backend}: the clientless watch never ran'
 	assert wq_idle(mut h), '${backend}: the request waits for good'
+}
+
+fn check_a_timed_out_request_that_redials(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, old_peer := wq_pair()
+	fresh, new_peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	stdatomic.store_i64(&s.fresh, i64(fresh))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(fd)
+		C.close(fresh)
+		C.close(old_peer)
+		C.close(new_peer)
+	}
+	wq_get(c, 'q')!
+	assert wq_hears_close(old_peer), '${backend}: the connection it gave up is still open'
+	wq_ask(c, 'p')!
+	assert wq_until(&s.parked, 1)
+	x := u8(`x`)
+	assert C.vanilla_write(new_peer, &x, 1) == 1
+	assert testkit.fd_read_until(c, '\r\n\r\nok', 2000).ends_with('ok'), '${backend}: the reply on the new connection went to someone else'
+	assert stdatomic.load_i64(&s.redials) == 1, '${backend}: the timed out request ran again, on the new connection'
+}
+
+fn check_no_room_to_write_after_the_peers_fin(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(peer)
+	}
+	mut b := []u8{len: 65536}
+	mut full := 0
+	for {
+		n := C.vanilla_send(fd, b.data, u64(b.len), C.MSG_DONTWAIT)
+		if n <= 0 {
+			break
+		}
+		full += n
+	}
+	C.shutdown(peer, C.SHUT_WR)
+	wq_ask(c, 'v')!
+	assert wq_until(&s.parked, 1)
+	time.sleep(50 * time.millisecond)
+	assert stdatomic.load_i64(&s.new) == 0, '${backend}: told of room to write that there is not'
+	for full > 0 {
+		n := C.vanilla_recv(peer, b.data, u64(b.len), 0)
+		assert n > 0
+		full -= n
+	}
+	assert testkit.fd_read_until(c, '\r\n\r\nok', 2000).ends_with('ok'), '${backend}: not told of the room there is'
+	assert stdatomic.load_i64(&s.new) == 1
+	// The poll that waited was a lasting one: left armed, it would hold the file.
+	C.close(fd)
+	assert wq_hears_close(peer), '${backend}: a poll outlived its watch'
+}
+
+fn check_a_reset_after_the_fin(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		h.stop()
+		C.close(peer)
+	}
+	// A request that parks for good, one behind it, and a FIN: the client may
+	// still read, so both are to be answered.
+	wq_ask(c, 'w')!
+	assert wq_until(&s.parked, 1)
+	wq_ask(c, 'ok')!
+	C.shutdown(c, C.SHUT_WR)
+	time.sleep(50 * time.millisecond)
+	assert stdatomic.load_i64(&h.server_ref().inflight[0].n) == 1, '${backend}: dropped with a request behind it'
+	hard := [i32(1), 0]! // l_onoff, l_linger: close(2) resets
+	assert C.setsockopt(c, C.SOL_SOCKET, C.SO_LINGER, &hard[0], 8) == 0
+	C.close(c)
+	assert wq_idle(mut h), '${backend}: the client is gone, and its request still waits'
+}
+
+fn check_a_fin_while_the_handler_runs(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(peer)
+	}
+	wq_get(c, 'v')!
+	wq_ask(c, 'e')!
+	assert wq_until(&s.parked, 2)
+	C.shutdown(c, C.SHUT_WR)
+	assert wq_hears_close(c), '${backend}: the server closed it, and the client does not hear of it'
 }
 
 fn check_a_request_that_waits_elsewhere(backend server.IOBackend) ! {
@@ -683,5 +830,65 @@ fn test_iouring_a_request_that_waits_elsewhere() ! {
 			return
 		}
 		check_a_request_that_waits_elsewhere(.io_uring)!
+	}
+}
+
+fn test_epoll_a_timed_out_request_that_redials() ! {
+	$if linux {
+		check_a_timed_out_request_that_redials(.epoll)!
+	}
+}
+
+fn test_iouring_a_timed_out_request_that_redials() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_timed_out_request_that_redials(.io_uring)!
+	}
+}
+
+fn test_epoll_no_room_to_write_after_the_peers_fin() ! {
+	$if linux {
+		check_no_room_to_write_after_the_peers_fin(.epoll)!
+	}
+}
+
+fn test_iouring_no_room_to_write_after_the_peers_fin() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_no_room_to_write_after_the_peers_fin(.io_uring)!
+	}
+}
+
+fn test_epoll_a_reset_after_the_fin() ! {
+	$if linux {
+		check_a_reset_after_the_fin(.epoll)!
+	}
+}
+
+fn test_iouring_a_reset_after_the_fin() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_reset_after_the_fin(.io_uring)!
+	}
+}
+
+fn test_epoll_a_fin_while_the_handler_runs() ! {
+	$if linux {
+		check_a_fin_while_the_handler_runs(.epoll)!
+	}
+}
+
+fn test_iouring_a_fin_while_the_handler_runs() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_fin_while_the_handler_runs(.io_uring)!
 	}
 }

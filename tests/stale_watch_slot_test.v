@@ -110,6 +110,15 @@ mut:
 
 const ss = &Ss{}
 
+// holds reports whether a client can be given a number while the code that
+// closed it runs: not where the worker itself accepts.
+fn holds(backend server.IOBackend) bool {
+	$if linux {
+		return backend != .io_uring
+	}
+	return true
+}
+
 fn ss_reset(hold bool) {
 	mut p := unsafe { ss }
 	stdatomic.store_i64(&p.hold, if hold { 1 } else { 0 })
@@ -633,7 +642,7 @@ fn start(backend server.IOBackend, cfg server.ServerConfig) &vtest.Harness {
 // and, before it returns, the accept thread registers a client under the
 // number. The tombstone then stays on the client's number.
 fn timed_out_close_case(backend server.IOBackend, name string, limits server.Limits) {
-	ss_reset(true)
+	ss_reset(holds(backend))
 	mut h := start(backend, server.ServerConfig{
 		limits: limits
 	})
@@ -715,11 +724,7 @@ fn check_queue_whose_head_closes_the_fd(backend server.IOBackend) {
 // nothing can resume the parked request any more, so its connection is closed,
 // and the client is served.
 fn check_request_parked_on_an_fd_closed_under_it(backend server.IOBackend) {
-	mut hold := true
-	$if linux {
-		hold = backend != .io_uring
-	}
-	ss_reset(hold)
+	ss_reset(holds(backend))
 	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
@@ -1317,10 +1322,31 @@ fn test_iocp_two_watches_the_second_refused() {
 }
 
 // --- io_uring (Linux) --------------------------------------------------------
-// The cases without a deadline or a client that leaves. This worker is not told
-// that a number names a new file: it finds out when it accepts a client under
-// it, or from a watch that cannot share the slot (a request-owned or a
-// clientless one), and retires what waits there.
+// This worker accepts on its own thread, so no client gets a number while a
+// continuation runs (holds). And it is not told that a number names a new file:
+// it finds out when it accepts a client under it, or from a watch that cannot
+// share the slot (a request-owned or a clientless one), and retires what waits
+// there. Nor does a watch on a number that is closed fail at once: a queue
+// whose head closes the fd is left out, as the tombstone behind it, which
+// watches it again, is told of the error by one more run.
+
+fn test_iouring_timed_out_continuation_closing_its_persistent_fd() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_timed_out_continuation_closing_its_persistent_fd(.io_uring)
+	}
+}
+
+fn test_iouring_timed_out_continuation_closing_its_persistent_fd_births_on() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_timed_out_continuation_closing_its_persistent_fd_births_on(.io_uring)
+	}
+}
 
 fn test_iouring_request_parked_on_an_fd_closed_under_it() ! {
 	$if linux {
@@ -1364,5 +1390,50 @@ fn test_iouring_two_watches_the_second_refused() ! {
 			return
 		}
 		check_two_watches_the_second_refused(.io_uring)
+	}
+}
+
+fn test_iouring_new_watch_on_the_number_of_a_closed_fd() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_new_watch_on_the_number_of_a_closed_fd(.io_uring)
+	}
+}
+
+fn test_iouring_background_watch_on_the_number_a_timed_out_request_closed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_background_watch_on_the_number_a_timed_out_request_closed(.io_uring)
+	}
+}
+
+fn test_iouring_background_watch_on_the_number_a_tombstone_closed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_background_watch_on_the_number_a_tombstone_closed(.io_uring)
+	}
+}
+
+fn test_iouring_request_owned_fd_on_the_number_of_a_pooled_one() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_request_owned_fd_on_the_number_of_a_pooled_one(.io_uring)
+	}
+}
+
+fn test_iouring_two_watches_and_the_next_client() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_two_watches_and_the_next_client(.io_uring)
 	}
 }

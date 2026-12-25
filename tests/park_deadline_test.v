@@ -23,12 +23,12 @@
 //   * a taken-over connection parked with a deadline resumes its protocol
 //     (gcc or clang: takeover is inert under tcc);
 //   * watch_fd_background arms a clientless watch from a handler, and answers
-//     false for a fd below 0, which arms nothing (vanilla#409);
-//   * io_uring: the deadline is not enforced and nothing breaks.
+//     false for a fd below 0, which arms nothing (vanilla#409).
 // The shutdown drain bounded by a park deadline is in shutdown_drain_test.v.
 //
 // Each check is a check_*(backend) function with a test_kqueue_*, a
-// test_epoll_* and a test_iocp_* wrapper, as in watch_park_test.v: only pipes
+// test_epoll_*, a test_iouring_* (but for takeover, which is not done there)
+// and a test_iocp_* wrapper, as in watch_park_test.v: only pipes
 // and socketpairs are watched, so the checks are the same on all of them.
 import server
 import core
@@ -714,31 +714,6 @@ fn check_background_watch_from_a_handler(backend server.IOBackend) ! {
 	assert none_got.ends_with('\r\n\r\n0'), 'watch_fd_background(-1) said it armed a watch: ${none_got}'
 }
 
-// --- io_uring -------------------------------------------------------------------
-// Deadlines are not enforced there: a deadline park is a plain park (it
-// resumes on readiness).
-
-fn check_deadline_is_a_plain_watch(backend server.IOBackend) ! {
-	pd_open()
-	mut h := vtest.start(pd_config(backend, server.Limits{
-		park_timeout_ms: 100
-	}))!
-	defer {
-		h.stop()
-		pd_close()
-	}
-	fd := pd_send(h.port(), 'GET /never300 HTTP/1.1\r\nHost: x\r\n\r\n')!
-	defer {
-		transport.close_fd(fd)
-	}
-	assert testkit.fd_read_until(fd, '\r\n\r\n', 600) == ''
-	p := unsafe { pd }
-	pd_write(&p.never_w, 'u')
-	got := testkit.fd_read_until(fd, '\r\n\r\nu', 2000)
-	assert got.ends_with('\r\n\r\nu'), 'io_uring: the park did not resume: ${got}'
-	assert pd_load(&p.timeouts) == 0
-}
-
 // --- kqueue (macOS) ----------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
 // this file compiling on every OS (tests/watch_park_test.v does the same).
@@ -901,12 +876,93 @@ fn test_iouring_background_watch_from_a_handler() ! {
 	}
 }
 
-fn test_iouring_deadline_is_a_plain_watch() ! {
+fn test_iouring_park_timeout_answers_hung_park() ! {
 	$if linux {
 		if !vtest.iouring_ready()! {
 			return
 		}
-		check_deadline_is_a_plain_watch(.io_uring)!
+		check_park_timeout_answers_hung_park(.io_uring)!
+	}
+}
+
+fn test_iouring_watch_deadline_fires_with_default_limits() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_watch_deadline_fires_with_default_limits(.io_uring)!
+	}
+}
+
+fn test_iouring_park_timeout_zero_keeps_parks_unbounded() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_park_timeout_zero_keeps_parks_unbounded(.io_uring)!
+	}
+}
+
+fn test_iouring_negative_watch_deadline_exempts_park() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_negative_watch_deadline_exempts_park(.io_uring)!
+	}
+}
+
+fn test_iouring_late_readiness_wakes_nothing() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_late_readiness_wakes_nothing(.io_uring)!
+	}
+}
+
+fn test_iouring_persistent_late_reply_is_drained_in_order() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_persistent_late_reply_is_drained_in_order(.io_uring)!
+	}
+}
+
+fn test_iouring_background_watch_from_a_tombstone_run() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_background_watch_from_a_tombstone_run(.io_uring)!
+	}
+}
+
+fn test_iouring_pipelined_slot_times_out_behind_the_head() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_pipelined_slot_times_out_behind_the_head(.io_uring)!
+	}
+}
+
+fn test_iouring_rearm_on_timeout_keeps_waiting() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_rearm_on_timeout_keeps_waiting(.io_uring)!
+	}
+}
+
+fn test_iouring_rearm_on_timeout_gets_the_reply() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_rearm_on_timeout_gets_the_reply(.io_uring)!
 	}
 }
 

@@ -144,6 +144,7 @@ fn test_abi_offsets_match_the_kernel_header() {
 
 fn test_abi_constants_match_the_kernel_header() {
 	assert ioring_op_poll_add == u8(C.IORING_OP_POLL_ADD)
+	assert ioring_op_async_cancel == u8(C.IORING_OP_ASYNC_CANCEL)
 	assert ioring_op_timeout == u8(C.IORING_OP_TIMEOUT)
 	assert ioring_op_accept == u8(C.IORING_OP_ACCEPT)
 	assert ioring_op_send == u8(C.IORING_OP_SEND)
@@ -252,6 +253,42 @@ fn test_poll_completes_only_once_the_fd_is_ready() {
 		cq_advance(&r, n)
 		assert peek_batch_cqe(&r, &cqes[0], 2) == 0
 		C.close(p.read_fd)
+		C.close(p.write_fd)
+		queue_exit(&r)
+	}
+}
+
+// Nor does an event that the ring has not reported yet keep a removed poll
+// armed: POLL_REMOVE gives such a one up (-EALREADY), and a lasting poll would
+// then hold its file for good.
+fn test_poll_remove_ends_a_lasting_poll_with_an_event_to_report() {
+	for flags in setup_flag_sets {
+		mut r := new_test_ring(flags, false) or { continue }
+		p := os.pipe()!
+		assert prepare_lasting_poll(&r, p.read_fd, pollin, 1)
+		assert submit(&r) == 1
+		assert C.vanilla_write(p.write_fd, c'x', 1) == 1
+		assert prepare_poll_remove(&r, p.read_fd, 1)
+		mut cqes := unsafe { [4]&Cqe{} }
+		mut ended := false
+		mut removed := false
+		for !ended || !removed {
+			assert submit_and_wait(&r, 1) >= 0
+			n := peek_batch_cqe(&r, &cqes[0], 4)
+			for i in 0 .. int(n) {
+				if decode_op_type(cqes[i].user_data) == op_ignored {
+					removed = true
+					assert cqes[i].res != -C.EALREADY
+				} else if cqes[i].flags & ioring_cqe_f_more == 0 {
+					ended = true
+				}
+			}
+			cq_advance(&r, n)
+		}
+		C.close(p.read_fd)
+		old := unsafe { C.signal(C.SIGPIPE, C.SIG_IGN) }
+		assert C.vanilla_write(p.write_fd, c'x', 1) == -1
+		unsafe { C.signal(C.SIGPIPE, old) }
 		C.close(p.write_fd)
 		queue_exit(&r)
 	}
