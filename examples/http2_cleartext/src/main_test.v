@@ -453,7 +453,7 @@ fn test_shutdown_finishes_the_parked_stream() ! {
 			reason: .shutdown
 		}
 		out.clear()
-		assert bridge_event(mut out, -1, false, voidptr(bridge), unsafe { nil }, mut bye) == .done
+		assert bridge_event(mut out, -1, false, voidptr(bridge), unsafe { nil }, mut bye) == .suspend
 		goaway := split_frames(out)
 		assert goaway.len == 1 && goaway[0].fh.type_ == .goaway
 		assert goaway[0].payload[..4] == [u8(0), 0, 0, 1]
@@ -559,7 +559,7 @@ fn test_shutdown_waits_for_a_half_received_header_block() {
 		reason: .shutdown
 	}
 	mut out := []u8{}
-	assert bridge_event(mut out, -1, false, voidptr(bridge), unsafe { nil }, mut bye) == .done
+	assert bridge_event(mut out, -1, false, voidptr(bridge), unsafe { nil }, mut bye) == .suspend
 	assert split_frames(out)[0].payload[..4] == [u8(0), 0, 0, 1]
 	mut rest := []u8{}
 	http2.write_frame_header(mut rest, .continuation, http2.flag_end_headers, 1, block.len - 1)

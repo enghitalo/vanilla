@@ -24,18 +24,22 @@ import epoll
 import sync.stdatomic
 import time
 
-// The heap holds two kinds of timers, each a connection's own: the deadline of
-// its park (timer_park), and the wake_after timer of its subscription
-// (timer_wake, vanilla#230: its wake fn runs with .timeout). A connection
-// keeps one index per kind (ConnState.park_timer, wake_timer).
+// The heap holds three kinds of timers, each a connection's own: the deadline
+// of its park (timer_park), the wake_after timer of its subscription
+// (timer_wake, vanilla#230: its wake fn runs with .timeout), and the deadlines
+// of its watch_fd_stream waits (timer_wait, vanilla#141). A connection keeps
+// the index of each (ConnState.park_timer, wake_timer, StreamWait.timer).
 const timer_park = u8(0)
 const timer_wake = u8(1)
+const timer_wait = u8(2)
 
 // ParkTimer is one armed timer: when it is due, whose it is, and of which kind.
 struct ParkTimer {
 	at   u64 // monotonic ns
 	fd   int // the client connection; its ConnState index of this kind is this entry's slot
-	kind u8  // timer_park or timer_wake
+	kind u8  // timer_park, timer_wake or timer_wait
+mut:
+	wait u16 // timer_wait: which one of ConnState.streams
 }
 
 // arm_park_timer is park_conn's slow path: arm (or move) cs's park deadline,
@@ -44,25 +48,30 @@ struct ParkTimer {
 // deadline is armed.
 @[direct_array_access; noinline]
 fn (mut st PlainState) arm_park_timer(mut cs ConnState, fd int, timeout_ms int) {
-	ns := if timeout_ms > 0 {
-		u64(timeout_ms) * 1_000_000
-	} else if timeout_ms == 0 {
-		st.park_ns
-	} else {
-		u64(0)
-	}
 	if cs.park_timer >= 0 {
 		st.cancel_park_timer(mut cs)
 	}
-	if ns == 0 {
+	if timeout_ms < 0 || (timeout_ms == 0 && st.park_ns == 0) {
 		return
 	}
-	t := ParkTimer{
-		at: time.sys_mono_now() + ns
+	st.push_timer(ParkTimer{
+		at: st.park_deadline(timeout_ms)
 		fd: fd
-	}
-	// Grows to the worker's high-water mark of parked requests, then reused
-	// (len only shrinks): no allocation per park once warm.
+	})
+}
+
+// park_deadline is when a wait of timeout_ms from now is over (0 =
+// Limits.park_timeout_ms).
+@[inline]
+fn (st &PlainState) park_deadline(timeout_ms int) u64 {
+	return time.sys_mono_now() +
+		if timeout_ms > 0 { u64(timeout_ms) * 1_000_000 } else { st.park_ns }
+}
+
+// push_timer puts t in the heap. It grows to the worker's high-water mark of
+// timers, then is reused (len only shrinks): no allocation per park once warm.
+@[inline]
+fn (mut st PlainState) push_timer(t ParkTimer) {
 	st.timers << t
 	st.timer_up(st.timers.len - 1, t)
 }
@@ -131,15 +140,17 @@ fn (mut st PlainState) timer_down(start int, t ParkTimer) {
 }
 
 // timer_set stores t at slot i and tells its connection where it is. Every
-// armed entry's connection exists: close_conn cancels both kinds (the park's
-// through unpark_conn) before it clears the slot.
+// armed entry's connection exists: close_conn cancels every kind (the park's
+// through unpark_conn, the waits' through end_waits) before it clears the slot.
 @[direct_array_access; inline]
 fn (mut st PlainState) timer_set(i int, t ParkTimer) {
 	st.timers[i] = t
 	if t.kind == timer_park {
 		st.conns[t.fd].park_timer = i
-	} else {
+	} else if t.kind == timer_wake {
 		st.conns[t.fd].wake_timer = i
+	} else {
+		st.conns[t.fd].streams[t.wait].timer = i
 	}
 }
 
@@ -149,13 +160,11 @@ fn (mut st PlainState) arm_wake_timer(mut cs ConnState, fd int, ms int) {
 	if cs.wake_timer >= 0 {
 		st.cancel_wake_timer(mut cs)
 	}
-	t := ParkTimer{
-		at:   time.sys_mono_now() + u64(ms) * 1_000_000
+	st.push_timer(ParkTimer{
+		at:   st.park_deadline(ms)
 		fd:   fd
 		kind: timer_wake
-	}
-	st.timers << t
-	st.timer_up(st.timers.len - 1, t)
+	})
 }
 
 // cancel_wake_timer drops cs's wake_after timer.
@@ -180,9 +189,9 @@ fn (st &PlainState) park_wait_ms() int {
 }
 
 // fire_timers runs every timer due by the batch clock, earliest first: a park
-// times out (on_park_timeout), a wake_after timer wakes its subscription with
-// .timeout (deliver_wake). Whatever they re-arm is due later than st.now, so
-// the loop ends.
+// times out (on_park_timeout), so does a stream's wait (on_wait_timeout), a
+// wake_after timer wakes its subscription with .timeout (deliver_wake).
+// Whatever they re-arm is due later than st.now, so the loop ends.
 @[direct_array_access]
 fn fire_timers(h core.Handler, mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr) {
 	for st.timers.len > 0 && st.timers[0].at <= st.now {
@@ -194,6 +203,12 @@ fn fire_timers(h core.Handler, mut reactor Reactor, epoll_fd int, limits core.Li
 			st.timer_remove(0)
 			on_park_timeout(h, mut reactor, epoll_fd, fd, limits, counter, active_conns, mut st, mut
 				cs, state)
+		} else if kind == timer_wait {
+			i := int(st.timers[0].wait)
+			cs.streams[i].timer = -1
+			st.timer_remove(0)
+			on_wait_timeout(mut reactor, epoll_fd, fd, i, limits, counter, active_conns, mut st,
+				state)
 		} else {
 			cs.wake_timer = -1
 			st.timer_remove(0)
@@ -238,6 +253,7 @@ fn on_park_timeout(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, li
 		} else {
 			for i in 0 .. reactor.watches[ext_fd].queue.len {
 				if !reactor.watches[ext_fd].queue[i].dead
+					&& !reactor.watches[ext_fd].queue[i].stream
 					&& reactor.watches[ext_fd].queue[i].client_fd == fd {
 					cont = reactor.watches[ext_fd].queue[i].cont
 					udata = reactor.watches[ext_fd].queue[i].udata

@@ -63,7 +63,7 @@ fn (mut w WinWorker) init_push(mbox voidptr, push_watermark int) {
 }
 
 // win_subscribe_conn is core.EventLoop.subscribe on this worker
-// (subscribe_hook).
+// (core.ConnHooks).
 @[direct_array_access]
 fn win_subscribe_conn(mut el core.EventLoop, wake_fn core.WakeFn, sub_state voidptr) core.ConnHandle {
 	mut w := unsafe { &WinWorker(el.reactor) }
@@ -107,7 +107,7 @@ fn win_subscribe_conn(mut el core.EventLoop, wake_fn core.WakeFn, sub_state void
 }
 
 // win_wake_after_conn is core.EventLoop.wake_after on this worker
-// (wake_after_hook).
+// (core.ConnHooks).
 @[direct_array_access]
 fn win_wake_after_conn(mut el core.EventLoop, ms int) bool {
 	mut w := unsafe { &WinWorker(el.reactor) }

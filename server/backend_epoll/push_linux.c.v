@@ -30,11 +30,14 @@ fn C.vanilla_write(fd int, buf voidptr, count u64) int
 const push_default_watermark = 1024 * 1024
 
 // ClosedNote is a .closed notification due: the subscription that ended, and
-// its connection's id (core.EventLoop.conn_id).
+// its connection's id (core.EventLoop.conn_id). Or, with `cancelled`, a
+// .cancelled one: a watch_fd_stream wait's last call (stream_watch_linux.c.v).
 struct ClosedNote {
 	wake_fn   core.WakeFn = unsafe { nil }
 	sub_state voidptr
 	conn_id   u64
+	stranded  int = -1 // .cancelled: the connection to close after it (strand_wait), if it is still conn_id's
+	cancelled bool
 }
 
 // LateShutdown is a connection that subscribed after its worker delivered
@@ -45,18 +48,23 @@ struct LateShutdown {
 	epoch u64
 }
 
+const conn_hooks = core.ConnHooks{
+	subscribe:  subscribe_conn
+	wake_after: wake_after_conn
+	watch:      watch_stream
+}
+
 // conn_loop is the EventLoop a handler, ConnHandler, continuation or wake fn
 // of connection fd runs with; conn_id is the connection's (ConnState).
 @[inline]
 fn conn_loop(mut reactor Reactor, epoll_fd int, fd int, conn_id u64) core.EventLoop {
 	return core.EventLoop{
-		client_fd:       fd
-		loop_fd:         epoll_fd
-		reactor:         unsafe { voidptr(&reactor) }
-		register:        register_watch
-		subscribe_hook:  subscribe_conn
-		wake_after_hook: wake_after_conn
-		conn_id:         conn_id
+		client_fd:  fd
+		loop_fd:    epoll_fd
+		reactor:    unsafe { voidptr(&reactor) }
+		register:   register_watch
+		conn_hooks: unsafe { &conn_hooks }
+		conn_id:    conn_id
 	}
 }
 
@@ -66,7 +74,7 @@ fn (st &PlainState) stamp_of(fd int) u64 {
 	return if fd < st.closed_at.len { st.closed_at[fd] } else { u64(0) }
 }
 
-// subscribe_conn is core.EventLoop.subscribe on this worker (subscribe_hook).
+// subscribe_conn is core.EventLoop.subscribe on this worker (core.ConnHooks).
 fn subscribe_conn(mut el core.EventLoop, wake_fn core.WakeFn, sub_state voidptr) core.ConnHandle {
 	mut r := unsafe { &Reactor(el.reactor) }
 	fd := el.client_fd
@@ -146,6 +154,8 @@ fn wake_after_conn(mut el core.EventLoop, ms int) bool {
 // post's tag and data view, .timeout, .shutdown) and carries out its step:
 //   .close  — what it appended goes out, then the connection closes
 //             (flush_then_close, as for any other .close);
+//   .suspend, to .shutdown — the connection counts as in flight until it closes
+//             (ConnState.drain_waits), and the rest as for .done;
 //   else    — over the push watermark (pending_own) the connection is closed
 //             (a subscriber that does not read); otherwise what was appended
 //             is flushed, unless a flush is already parked on EPOLLOUT, which
@@ -196,6 +206,10 @@ fn deliver_wake(mut reactor Reactor, epoll_fd int, fd int, reason core.WakeReaso
 		detach_rejected_watch(mut reactor, epoll_fd, el.last_watched, fd)
 	}
 	mut ending := step == .close
+	if step == .suspend && reason == .shutdown && !cs.drain_waits {
+		cs.drain_waits = true
+		stdatomic.add_i64(&st.inflight.n, 1)
+	}
 	if cs.awaiting_fd >= 0 && !reactor.holds_watch(cs.awaiting_fd, fd) {
 		// Unparked first, so that the close leaves the number alone: it may be
 		// another watch's by now.
@@ -216,6 +230,9 @@ fn deliver_wake(mut reactor Reactor, epoll_fd int, fd int, reason core.WakeReaso
 		return true // else the parked flush sends it
 	}
 	if ending {
+		if cs.streams.len > 0 {
+			end_waits(mut reactor, epoll_fd, fd, mut cs)
+		}
 		begin_close(mut st, mut cs) // what was appended goes out, then the close
 	} else if pending_own(cs) > st.push_watermark {
 		close_conn(epoll_fd, fd, active_conns, mut st)
@@ -367,7 +384,9 @@ fn (mut st PlainState) queue_closed(mut cs ConnState) {
 // notify_closed runs the .closed notifications queued this iteration, after
 // every close of it: each wake fn exactly once, with a scratch response, no
 // connection (ready_fd -1, but the closed connection's conn_id) and no
-// watches. Called before the worker waits again.
+// watches. The last calls of the waits that ended (.cancelled) are in the same
+// queue: one that ended with its connection comes before that .closed. Called
+// before the worker waits again.
 @[direct_array_access]
 fn notify_closed(mut reactor Reactor, epoll_fd int, mut st PlainState, state voidptr) {
 	for i := 0; i < st.closed_q.len; i++ {
@@ -379,13 +398,23 @@ fn notify_closed(mut reactor Reactor, epoll_fd int, mut st PlainState, state voi
 			loop_fd:  epoll_fd
 			reactor:  unsafe { voidptr(&reactor) }
 			register: core.reject_register
-			reason:   .closed
+			reason:   if note.cancelled {
+				core.WakeReason.cancelled
+			} else {
+				core.WakeReason.closed
+			}
 			conn_id:  note.conn_id
 		}
 		core.set_queue_file_allowed(false)
 		call_wake(note.wake_fn, mut reactor.scratch, -1, false, note.sub_state, state, mut el)
 		core.set_queue_file_allowed(true)
 		if _ := core.take_queued_takeover() {
+		}
+		if note.stranded >= 0 {
+			cs := st.conns[note.stranded]
+			if unsafe { cs != nil } && cs.conn_id == note.conn_id {
+				close_client(mut reactor, epoll_fd, note.stranded, st.active_conns, mut st)
+			}
 		}
 	}
 	unsafe {
