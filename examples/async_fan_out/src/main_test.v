@@ -458,16 +458,14 @@ fn test_epoll_budget_answers_504_and_cancels_the_rest() ! {
 // VANILLA_NO_IOURING is set.
 
 fn test_iouring_members_and_requests_overlap() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
+	if !vtest.iouring_ready()! {
 		return
 	}
 	check_overlap(.io_uring)!
 }
 
 fn test_iouring_client_disconnect_closes_every_fd() ! {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring unavailable; skipping')
+	if !vtest.iouring_ready()! {
 		return
 	}
 	check_disconnect(.io_uring)!

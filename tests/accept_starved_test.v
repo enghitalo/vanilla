@@ -206,8 +206,7 @@ fn check_accept_pauses_when_out_of_fds(backend server.IOBackend) ! {
 
 fn test_iouring_accept_pauses_when_out_of_fds() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_accept_pauses_when_out_of_fds(.io_uring)!

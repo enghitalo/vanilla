@@ -88,10 +88,9 @@ fn test_uds_iocp() {
 	}
 }
 
-fn test_uds_io_uring() {
+fn test_uds_io_uring() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('io_uring unavailable in this sandbox — skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_uds_serve_shutdown_rebind(.io_uring) or { assert false, err.msg() }

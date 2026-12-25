@@ -747,8 +747,7 @@ fn check_conn_id_unique_across_servers(backend server.IOBackend) ! {
 // io_uring does not track connections: the id is 0, unknown, don't cache.
 fn test_iouring_conn_id_is_unknown() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		ci_reset()
