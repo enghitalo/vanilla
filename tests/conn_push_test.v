@@ -1444,6 +1444,51 @@ fn check_parked_takeover_sees_fin_behind_a_frame(backend server.IOBackend) ! {
 	assert wrote < 0 && C.errno == C.EPIPE, 'the parked watch fd is still open'
 }
 
+// The client of a parked, taken-over connection half-closes while pushes still
+// wait to go out to it: it gets all of them, then the close, and the
+// continuation never runs. The FIN comes on an event of its own, or with
+// `one_event` on the one that brings the frame that parks (#429).
+fn check_parked_takeover_fin_sends_what_is_owed(backend server.IOBackend, one_event bool) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	defer {
+		cp_close_park()
+	}
+	mut h := vtest.start(cp_config(backend, 1, 1024, 8 * 1024 * 1024))!
+	defer {
+		h.stop()
+	}
+	mut a, idx, _ := cp_sub(h.port(), '/sub?small')!
+	defer {
+		a.close()
+	}
+	cp_fill(h.server_ref(), cp_reg_get(idx), 2000)
+	if one_event {
+		mut busy := cp_dial(h.port(), 'GET /busy HTTP/1.1\r\nHost: x\r\n\r\n')!
+		time.sleep(50 * time.millisecond) // the worker is in /busy
+		a.send('park\n')!
+		C.shutdown(a.fd, C.SHUT_WR)
+		assert busy.until('busy', 3000)
+		busy.close()
+	} else {
+		a.send('park\n')!
+		time.sleep(50 * time.millisecond) // parked
+		C.shutdown(a.fd, C.SHUT_WR)
+	}
+	time.sleep(50 * time.millisecond)
+	c := unsafe { cp }
+	one := u8(1)
+	wrote := C.vanilla_write(int(stdatomic.load_i64(&c.park_w)), &one, 1)
+	assert wrote < 0 && C.errno == C.EPIPE, 'the parked watch outlived its client'
+	assert a.eof(10_000), 'the connection did not close'
+	got := a.acc.bytestr()
+	assert got.count('push:') == 2000, '${got.count('push:')} of 2000 pushes'
+	assert cp_until(&c.closed, 1, 2000) == 1
+	assert stdatomic.load_i64(&c.park_runs) == 0, 'the continuation of a closed park ran'
+}
+
 // While parked the connection keeps taking its client's bytes into its
 // buffer, and its ConnHandler gets them, in order, once the park ends.
 fn check_parked_takeover_buffers_frames_for_the_resume(backend server.IOBackend) ! {
@@ -2187,6 +2232,13 @@ fn test_epoll_push_wake_fn_leaves_no_park() ! {
 fn test_epoll_push_while_a_file_is_going_out() ! {
 	$if linux {
 		check_push_while_a_file_is_going_out(.epoll)!
+	}
+}
+
+fn test_epoll_parked_takeover_fin_sends_what_is_owed() ! {
+	$if linux {
+		check_parked_takeover_fin_sends_what_is_owed(.epoll, false)!
+		check_parked_takeover_fin_sends_what_is_owed(.epoll, true)!
 	}
 }
 

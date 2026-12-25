@@ -808,6 +808,39 @@ fn check_tls_parked_client_close_is_noticed(backend server.IOBackend) ! {
 	}
 }
 
+// A client's end of stream that comes with the request that parks, in one
+// event (ta_with_end), or while a response is still going out to it: the
+// request is dropped at once, its fd closed, and what is owed goes out before
+// the close, as on plain HTTP (watch_park_test.v, #429).
+fn check_tls_half_close_while_parked(backend server.IOBackend) ! {
+	ta_file()!
+	for ktls in ta_ktls_runs() {
+		for bare in [false, true] {
+			what := 'ktls=${ktls}, bare FIN=${bare}'
+			mut h := ta_start(backend, ktls, 1, server.Limits{})!
+			alone := ta_with_end(h.port(), 'GET /wait HTTP/1.1\r\nHost: x\r\n\r\n', bare)!
+			left := ta_until_none(mut h)
+			ta_close_wait()
+			mut c := ta_dial(h.port())!
+			c.write_string('GET /part HTTP/1.1\r\nHost: x\r\n\r\nGET /wait HTTP/1.1\r\nHost: x\r\n\r\n')!
+			time.sleep(100 * time.millisecond) // the file fills the sockets
+			if !bare {
+				C.SSL_shutdown(voidptr(c.ssl))
+			}
+			C.shutdown(c.handle, C.SHUT_WR)
+			time.sleep(50 * time.millisecond)
+			got := ta_read_until_close(mut c)
+			gone := ta_until_none(mut h)
+			h.stop()
+			ta_close_wait()
+			assert alone == '', '${what}: got ${alone}'
+			assert left == 0, '${what}: the parked connection outlived its client'
+			assert got.len == ta_part_head.len + ta_part_len, '${what}: ${got.len} bytes of ${ta_part_head.len + ta_part_len}'
+			assert gone == 0, '${what}: the connection is still open'
+		}
+	}
+}
+
 // A client that pipelines a request behind a parked one, in a later write,
 // then half-closes (a bare FIN) gets both answers, in order, then the close:
 // what it sent before its FIN is kept for when the park ends, as the plain
@@ -1425,6 +1458,12 @@ fn test_epoll_tls_file_body_behind_a_resumed_request() ! {
 fn test_epoll_tls_parked_client_close_is_noticed() ! {
 	$if linux {
 		check_tls_parked_client_close_is_noticed(.epoll)!
+	}
+}
+
+fn test_epoll_tls_half_close_while_parked() ! {
+	$if linux {
+		check_tls_half_close_while_parked(.epoll)!
 	}
 }
 
