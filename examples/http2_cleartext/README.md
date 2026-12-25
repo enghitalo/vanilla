@@ -90,8 +90,8 @@ Connection: keep-alive
 slow done
 ```
 
-There is no `Upgrade: h2c` handshake: `curl --http2` (which tries that
-upgrade) gets a plain HTTP/1.1 answer. A request with a version other than
+There is no `Upgrade: h2c` handshake, which RFC 9113 §3.1 deprecates:
+`curl --http2` (which tries that upgrade) gets a plain HTTP/1.1 answer. A request with a version other than
 `HTTP/1.0`/`HTTP/1.1` that is not the preface (`GET / HTTP/2.0`, say) gets a
 GOAWAY frame with `PROTOCOL_ERROR`, then the connection closes.
 
@@ -170,6 +170,13 @@ from a handler that takes the preface over, as this one does.
   (`ServerConn.reset` included) and gives it back (`bridge_event`). Once a
   worker has seen its peak of concurrent connections, a new one allocates
   nothing. A buffer that a large body grew past 16 KiB is freed, not pooled.
+- **Bounds on a client that does not take its responses.** DATA that waits for
+  the client's flow-control window is capped at 8 MiB per connection
+  (`core.max_pending_write_bytes`): the stream that would pass it gets
+  `RST_STREAM` (`ENHANCE_YOUR_CALM`). Behind a full socket, a request that
+  finds 4 MiB unsent (`refuse_above_bytes`) gets `REFUSED_STREAM`, so the
+  client may ask again: the worker closes a connection with 8 MiB unsent, and
+  one burst can complete 128 requests.
 - **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
   naming the last stream the server will answer (RFC 9113 §6.8). The open
   streams finish, a parked one included, and the connection closes after them;

@@ -639,3 +639,60 @@ fn test_a_timed_out_park_on_a_shared_fd_is_not_pooled() {
 		assert (voidptr(again) == voidptr(b)) == !timed_out
 	}
 }
+
+// One burst can complete as many requests as there are streams: once
+// refuse_above_bytes is unsent, the rest are refused instead of served, so the
+// connection stays below what makes the worker close it.
+fn test_a_burst_of_large_responses_is_bounded() {
+	mut bridge := &BridgeState{
+		conn: http2.new_server_conn()
+	}
+	mut input := []u8{}
+	input << http2.preface_tail
+	http2.write_settings(mut input, [
+		http2.Setting{
+			id:  4 // INITIAL_WINDOW_SIZE
+			val: 0x7fffffff
+		},
+	])
+	http2.write_window_update(mut input, 0, 0x7fffffff - 65535)
+	mut block := []u8{}
+	http2.encode_indexed(mut block, 3) // :method POST
+	http2.encode_indexed(mut block, 6) // :scheme http
+	http2.encode_literal_name_idx(mut block, 4, '/echo') // :path
+	streams := 128
+	chunk := []u8{len: 16384, init: `x`}
+	for i in 0 .. streams {
+		id := u32(1 + 2 * i)
+		http2.write_frame_header(mut input, .headers, http2.flag_end_headers, id, block.len)
+		input << block
+		for _ in 0 .. 8 {
+			http2.write_frame_header(mut input, .data, 0, id, chunk.len)
+			input << chunk
+		}
+	}
+	for i in 0 .. streams {
+		http2.write_frame_header(mut input, .data, http2.flag_end_stream, u32(1 + 2 * i),
+			0)
+	}
+	consumed, step, out := bridge_step(mut bridge, input)
+	assert consumed == input.len
+	assert step == .done
+	assert out.len < core.max_pending_write_bytes
+	mut served := map[u32]int{}
+	mut refused := 0
+	for f in split_frames(out) {
+		if f.fh.type_ == .data {
+			served[f.fh.stream_id] += f.payload.len
+		} else if f.fh.type_ == .rst_stream {
+			assert f.payload == [u8(0), 0, 0, u8(http2.ErrorCode.refused_stream)]
+			refused++
+		}
+	}
+	assert served.len > 0 && refused > 0
+	assert served.len + refused == streams
+	for id, n in served {
+		assert n == 8 * chunk.len, 'stream ${id} was cut'
+	}
+	assert bridge.conn.open_streams() == 0
+}
