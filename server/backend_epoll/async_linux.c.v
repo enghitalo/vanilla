@@ -65,7 +65,9 @@ struct WatchEntry {
 mut:
 	active bool
 	// events is what the watch waits for, EPOLLIN or EPOLLOUT: an event without
-	// it (and without an error) is not the watch's (on_watch_ready).
+	// it (and without an error) is not the watch's (on_watch_ready). With a
+	// queue it is what the fd is registered for: what the head waits for, until
+	// another takes its place (drain_pipelined).
 	events    u32
 	client_fd int
 	// added: the batch (Reactor.batch) in which register_watch last ADDed this
@@ -94,6 +96,8 @@ mut:
 // and the freed client_fd could be reused by a new connection — ABA), but its
 // continuation is run against a throwaway buffer so its query result is still
 // consumed in order and the response discarded.
+// `events` is what this one waits for. The fd has one registration, and it is the
+// head's: a slot behind it only says here what it will wait for (#445).
 struct ParkSlot {
 mut:
 	client_fd int
@@ -103,6 +107,7 @@ mut:
 	// stream: a wait of watch_fd_stream, which did not park its connection. The
 	// connection may have several, here too (stream_watch_linux.c.v).
 	stream bool
+	events u32
 }
 
 // Reactor is the per-worker watch registry: a flat array indexed by the
@@ -239,11 +244,16 @@ fn (mut r Reactor) close_watch_fd(epoll_fd int, fd int) {
 // step away, never on a re-arm of the same fd.
 @[noinline]
 fn (mut r Reactor) detach_watch_fd(epoll_fd int, fd int) {
-	if r.st != unsafe { nil } && (!r.st.leftover_fd(fd)
-		|| (r.st.mbox_armed && fd == r.st.mbox.wake_fd)) {
-		return
+	if r.app_fd(fd) {
+		epoll.detach_fd_from_epoll(epoll_fd, fd)
 	}
-	epoll.detach_fd_from_epoll(epoll_fd, fd)
+}
+
+// app_fd reports whether the number fd, which a watch has or had, is still a
+// file of the app's (see detach_watch_fd).
+fn (r &Reactor) app_fd(fd int) bool {
+	return r.st == unsafe { nil }
+		|| (r.st.leftover_fd(fd) && !(r.st.mbox_armed && fd == r.st.mbox.wake_fd))
 }
 
 // reactor_clear_if_drained deactivates ext_fd's watch when its pipelined queue
@@ -286,9 +296,10 @@ fn (mut r Reactor) pop_head(ext_fd int, slot &ParkSlot) {
 
 // reactor_watch records (or rearms) the watch for ext_fd, growing the flat table
 // by doubling if the fd is past the current bound — mirroring state_for's growth
-// so high fd numbers stay O(1)-indexed with no hashing.
+// so high fd numbers stay O(1)-indexed with no hashing. WatchEntry.events takes
+// `events` only from a watch that is alone or the head.
 @[direct_array_access]
-fn (mut r Reactor) reactor_watch(ext_fd int, client_fd int, cont core.WakeFn, udata voidptr) {
+fn (mut r Reactor) reactor_watch(ext_fd int, client_fd int, cont core.WakeFn, udata voidptr, events u32) {
 	if ext_fd >= r.watches.len {
 		r.grow_watches(ext_fd)
 	}
@@ -305,6 +316,7 @@ fn (mut r Reactor) reactor_watch(ext_fd int, client_fd int, cont core.WakeFn, ud
 		r.watches[ext_fd].cont = cont
 		r.watches[ext_fd].udata = udata
 		r.watches[ext_fd].persistent = false
+		r.watches[ext_fd].events = events
 		unsafe {
 			r.watches[ext_fd].queue.len = 0
 		}
@@ -319,6 +331,7 @@ fn (mut r Reactor) reactor_watch(ext_fd int, client_fd int, cont core.WakeFn, ud
 		if r.watches[ext_fd].client_fd == client_fd {
 			r.watches[ext_fd].cont = cont
 			r.watches[ext_fd].udata = udata
+			r.watches[ext_fd].events = events
 			return
 		}
 		// Promote: move the existing head into the queue (len is 0 here), then the
@@ -331,6 +344,7 @@ fn (mut r Reactor) reactor_watch(ext_fd int, client_fd int, cont core.WakeFn, ud
 			client_fd: r.watches[ext_fd].client_fd
 			cont:      r.watches[ext_fd].cont
 			udata:     r.watches[ext_fd].udata
+			events:    r.watches[ext_fd].events
 		}
 	}
 	for i in 0 .. r.watches[ext_fd].queue.len {
@@ -344,6 +358,10 @@ fn (mut r Reactor) reactor_watch(ext_fd int, client_fd int, cont core.WakeFn, ud
 			&& r.watches[ext_fd].queue[i].client_fd == client_fd {
 			r.watches[ext_fd].queue[i].cont = cont
 			r.watches[ext_fd].queue[i].udata = udata
+			r.watches[ext_fd].queue[i].events = events
+			if i == 0 {
+				r.watches[ext_fd].events = events
+			}
 			return
 		}
 	}
@@ -351,7 +369,36 @@ fn (mut r Reactor) reactor_watch(ext_fd int, client_fd int, cont core.WakeFn, ud
 		client_fd: client_fd
 		cont:      cont
 		udata:     udata
+		events:    events
 	}
+}
+
+// mask_for is what ext_fd is to be registered for when a watch that waits for
+// `events` is made on it, or made again: the watch's own interest if it is alone
+// there or the head of the queue, and otherwise the one the fd has. Only the
+// head decides (#445): with one interest for all, the last one registered, a head
+// that waits to write its query was not run once another waited to read, and the
+// reply they both waited for never came.
+@[direct_array_access; inline]
+fn (r &Reactor) mask_for(ext_fd int, at_head bool, events u32) u32 {
+	if at_head || ext_fd >= r.watches.len || !r.watches[ext_fd].active {
+		return events
+	}
+	return r.watches[ext_fd].events
+}
+
+// leads reports whether client_fd's own request is the one that ext_fd's active
+// slot runs next: alone there, or the live head of the queue.
+@[direct_array_access; inline]
+fn (r &Reactor) leads(ext_fd int, client_fd int) bool {
+	if ext_fd >= r.watches.len {
+		return true
+	}
+	if r.watches[ext_fd].queue.len == 0 {
+		return r.watches[ext_fd].client_fd == client_fd
+	}
+	head := &r.watches[ext_fd].queue[0]
+	return head.client_fd == client_fd && !head.dead && !head.stream
 }
 
 // grow_watches doubles the table until ext_fd fits. Out of line: the table
@@ -379,7 +426,7 @@ fn (mut r Reactor) grow_watches(ext_fd int) {
 // tombstone: its continuation runs, against the scratch buffer, when ext_fd
 // is ready.
 @[direct_array_access]
-fn (mut r Reactor) reactor_tombstone(ext_fd int, client_fd int, cont core.WakeFn, udata voidptr) {
+fn (mut r Reactor) reactor_tombstone(ext_fd int, client_fd int, cont core.WakeFn, udata voidptr, events u32) {
 	if ext_fd >= r.watches.len {
 		r.grow_watches(ext_fd)
 	}
@@ -388,6 +435,7 @@ fn (mut r Reactor) reactor_tombstone(ext_fd int, client_fd int, cont core.WakeFn
 		r.watches[ext_fd].client_fd = client_fd
 		r.watches[ext_fd].cont = cont
 		r.watches[ext_fd].udata = udata
+		r.watches[ext_fd].events = events
 		unsafe {
 			r.watches[ext_fd].queue.len = 0
 		}
@@ -396,6 +444,7 @@ fn (mut r Reactor) reactor_tombstone(ext_fd int, client_fd int, cont core.WakeFn
 			client_fd: r.watches[ext_fd].client_fd
 			cont:      r.watches[ext_fd].cont
 			udata:     r.watches[ext_fd].udata
+			events:    r.watches[ext_fd].events
 		}
 	}
 	r.watches[ext_fd].persistent = true
@@ -404,6 +453,7 @@ fn (mut r Reactor) reactor_tombstone(ext_fd int, client_fd int, cont core.WakeFn
 		cont:      cont
 		udata:     udata
 		dead:      true
+		events:    events
 	}
 }
 
@@ -573,6 +623,7 @@ fn (mut r Reactor) reactor_orphan_single(ext_fd int, client_fd int) bool {
 		cont:      e.cont
 		udata:     e.udata
 		dead:      true
+		events:    e.events
 	}
 	return true
 }
@@ -616,7 +667,13 @@ fn register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInterest,
 	// re-watched across queries), otherwise add it (a fresh request-owned fd).
 	// Trying MOD first avoids an EEXIST perror on every pool-fd reuse and needs no
 	// extra bookkeeping: a fresh fd's MOD fails with ENOENT and falls through to ADD.
-	fresh := epoll.mod_fd_in_epoll(w.loop_fd, ext_fd, events) != 0
+	// Behind other requests it leaves the interest as it is (mask_for).
+	mut mask := events
+	if ext_fd < r.watches.len && r.watches[ext_fd].active && r.watches[ext_fd].events != events
+		&& !r.leads(ext_fd, w.client_fd) {
+		mask = r.watches[ext_fd].events
+	}
+	fresh := epoll.mod_fd_in_epoll(w.loop_fd, ext_fd, mask) != 0
 	if fresh && ext_fd < r.watches.len && r.watches[ext_fd].active
 		&& !r.waits_on(ext_fd, w.client_fd) {
 		// An active slot's fd is in this epoll until the app closes it under
@@ -625,8 +682,7 @@ fn register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInterest,
 		// continuations would run on its readiness first.
 		r.retire_stale(w.loop_fd, ext_fd)
 	}
-	r.reactor_watch(ext_fd, w.client_fd, cont, udata)
-	r.watches[ext_fd].events = events
+	r.reactor_watch(ext_fd, w.client_fd, cont, udata, events)
 	if w.persistent {
 		// Pool-owned fd (watch_persistent): mark the slot so a client disconnect won't
 		// close it. Sticky — reactor_watch zeroes the entry on a fresh single watch, so
@@ -634,7 +690,7 @@ fn register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInterest,
 		r.watches[ext_fd].persistent = true
 	}
 	if fresh {
-		if epoll.add_fd_to_epoll(w.loop_fd, ext_fd, events) < 0 {
+		if epoll.add_fd_to_epoll(w.loop_fd, ext_fd, r.watches[ext_fd].events) < 0 {
 			// The fd could not be armed (bad fd, epoll limits): don't leave a slot
 			// marked active that the loop would never actually fire — clear it so the
 			// watch is genuinely absent rather than silently dead.
@@ -687,7 +743,9 @@ fn register_dead_watch(mut w core.EventLoop, mut r Reactor, ext_fd int, interest
 		if r.watches[ext_fd].queue.len > 0 {
 			r.watches[ext_fd].queue[0].cont = cont
 			r.watches[ext_fd].queue[0].udata = udata
+			r.watches[ext_fd].queue[0].events = events
 		}
+		r.watches[ext_fd].events = events // it is the head
 		if epoll.mod_fd_in_epoll(w.loop_fd, ext_fd, events) != 0 {
 			epoll.add_fd_to_epoll(w.loop_fd, ext_fd, events)
 			r.watches[ext_fd].added = r.batch // a fresh registration: see register_watch
@@ -720,8 +778,10 @@ fn register_dead_watch(mut w core.EventLoop, mut r Reactor, ext_fd int, interest
 	if !w.persistent {
 		return
 	}
-	fresh := epoll.mod_fd_in_epoll(w.loop_fd, ext_fd, events) != 0
-	if ext_fd == int(r.dead_step_fd) {
+	repeat := ext_fd == int(r.dead_step_fd)
+	fresh := epoll.mod_fd_in_epoll(w.loop_fd, ext_fd, r.mask_for(ext_fd, repeat
+		&& r.watches[ext_fd].queue.len == 1, events)) != 0
+	if repeat {
 		// A repeat on the fd this run already stepped to (#257): its dead slot
 		// is the tail of that queue. It takes the new continuation and
 		// payload, as a live re-arm does; a second slot would take the next
@@ -729,15 +789,19 @@ fn register_dead_watch(mut w core.EventLoop, mut r Reactor, ext_fd int, interest
 		last := r.watches[ext_fd].queue.len - 1
 		r.watches[ext_fd].queue[last].cont = cont
 		r.watches[ext_fd].queue[last].udata = udata
+		r.watches[ext_fd].queue[last].events = events
+		if last == 0 {
+			r.watches[ext_fd].events = events
+		}
 	} else {
 		if fresh && ext_fd < r.watches.len && r.watches[ext_fd].active
 			&& !r.waits_on(ext_fd, w.client_fd) {
 			r.retire_stale(w.loop_fd, ext_fd) // a closed fd's slot: see register_watch (#342)
 		}
-		r.reactor_tombstone(ext_fd, w.client_fd, cont, udata)
+		r.reactor_tombstone(ext_fd, w.client_fd, cont, udata, events)
 	}
 	if fresh {
-		if epoll.add_fd_to_epoll(w.loop_fd, ext_fd, events) < 0 {
+		if epoll.add_fd_to_epoll(w.loop_fd, ext_fd, r.watches[ext_fd].events) < 0 {
 			// Not armable: drop the run's dead slot (the tail), and let
 			// run_tombstone know the step was refused (#257).
 			unsafe {
@@ -2052,11 +2116,24 @@ fn (mut r Reactor) close_dead_step(epoll_fd int, stepped int, client_fd int) {
 // query's result. We run heads until one cannot complete yet (.suspend): by FIFO,
 // if the front query is not ready no later one is either, so we stop. Each .done
 // is sent (and HTTP pipelined behind it on that client drained) before the next.
+//
+// A head runs when the fd is ready for what IT waits for (#445). The next one
+// mostly waits for the same, and runs at once: its reply may have come with this
+// one. If it waits for something else, the fd is registered for that, and it runs
+// when the fd reports it.
 @[direct_array_access; manualfree]
 fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, ev u32, limits core.Limits, active_conns &core.Counter, mut st PlainState, state voidptr) {
 	ready_err := ev & (u32(C.EPOLLHUP) | u32(C.EPOLLERR)) != 0
+	mut ready := ev | if ready_err { u32(C.EPOLLIN) | u32(C.EPOLLOUT) } else { 0 }
 	for reactor.watches[ext_fd].queue.len > 0 {
 		slot := reactor.watches[ext_fd].queue[0]
+		if slot.events != reactor.watches[ext_fd].events
+			&& !reactor.register_head(epoll_fd, ext_fd, slot.events) {
+			ready |= slot.events
+		}
+		if ready & slot.events == 0 {
+			break
+		}
 		if slot.stream {
 			if !run_wait(mut reactor, epoll_fd, ext_fd, ready_err, limits, active_conns, mut st, state) {
 				break
@@ -2203,6 +2280,16 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 	// re-activates the slot. The drained queue's buffer is retained either way
 	// (len 0 from the delete(0)s) — never reassigned, so the next pipeline cycle
 	// refills it without reallocating (a fresh array per drain leaks under -gc none).
+}
+
+// register_head registers ext_fd for what the new head of its queue waits for.
+// False: it cannot be, because the app closed the fd under its waits (the number
+// may be a connection's by now, or the mailbox's: detach_watch_fd). Nothing will
+// come for them then, so the caller runs them now, and they find out.
+@[direct_array_access; noinline]
+fn (mut r Reactor) register_head(epoll_fd int, ext_fd int, events u32) bool {
+	r.watches[ext_fd].events = events
+	return r.app_fd(ext_fd) && epoll.mod_fd_in_epoll(epoll_fd, ext_fd, events) == 0
 }
 
 // close_client tears down a connection, first removing any watch it is parked on
