@@ -640,10 +640,11 @@ fn test_a_timed_out_park_on_a_shared_fd_is_not_pooled() {
 	}
 }
 
-// One burst can complete as many requests as there are streams: once
-// refuse_above_bytes is unsent, the rest are refused instead of served, so the
-// connection stays below what makes the worker close it.
-fn test_a_burst_of_large_responses_is_bounded() {
+// echo_burst completes `streams` POST /echo of `size` bytes in one burst, from
+// a client with open windows, on a connection whose write buffer already holds
+// `before` bytes. It returns how many were served and refused, and what the
+// burst added.
+fn echo_burst(streams int, size int, before int) (int, int, int) {
 	mut bridge := &BridgeState{
 		conn: http2.new_server_conn()
 	}
@@ -660,28 +661,32 @@ fn test_a_burst_of_large_responses_is_bounded() {
 	http2.encode_indexed(mut block, 3) // :method POST
 	http2.encode_indexed(mut block, 6) // :scheme http
 	http2.encode_literal_name_idx(mut block, 4, '/echo') // :path
-	streams := 128
 	chunk := []u8{len: 16384, init: `x`}
+	assert size % chunk.len == 0
 	for i in 0 .. streams {
 		id := u32(1 + 2 * i)
 		http2.write_frame_header(mut input, .headers, http2.flag_end_headers, id, block.len)
 		input << block
-		for _ in 0 .. 8 {
+		for _ in 0 .. size / chunk.len {
 			http2.write_frame_header(mut input, .data, 0, id, chunk.len)
 			input << chunk
 		}
 	}
+	consumed, step, _ := bridge_step(mut bridge, input)
+	assert consumed == input.len && step == .done
+	input.clear()
 	for i in 0 .. streams {
 		http2.write_frame_header(mut input, .data, http2.flag_end_stream, u32(1 + 2 * i),
 			0)
 	}
-	consumed, step, out := bridge_step(mut bridge, input)
-	assert consumed == input.len
-	assert step == .done
-	assert out.len < core.max_pending_write_bytes
+	mut out := []u8{len: before}
+	mut event_loop := core.EventLoop{}
+	_, step2 := http2_takeover_conn(input, mut out, -1, voidptr(bridge), unsafe { nil }, mut
+		event_loop)
+	assert step2 == .done
 	mut served := map[u32]int{}
 	mut refused := 0
-	for f in split_frames(out) {
+	for f in split_frames(out[before..]) {
 		if f.fh.type_ == .data {
 			served[f.fh.stream_id] += f.payload.len
 		} else if f.fh.type_ == .rst_stream {
@@ -689,10 +694,23 @@ fn test_a_burst_of_large_responses_is_bounded() {
 			refused++
 		}
 	}
-	assert served.len > 0 && refused > 0
-	assert served.len + refused == streams
 	for id, n in served {
-		assert n == 8 * chunk.len, 'stream ${id} was cut'
+		assert n == size, 'stream ${id} was cut'
 	}
 	assert bridge.conn.open_streams() == 0
+	return served.len, refused, out.len - before
+}
+
+// One burst can complete as many requests as there are streams. What does not
+// fit in the worker's bound is refused instead of served, so the worker does
+// not close the connection for it; what fits is served.
+fn test_a_burst_of_large_responses_is_bounded() {
+	mut served, mut refused, mut grown := echo_burst(128, 128 * 1024, 0)
+	assert served == 63 && refused == 65
+	assert grown <= core.max_pending_write_bytes
+	served, refused, grown = echo_burst(7, 1024 * 1024, 0)
+	assert served == 7 && refused == 0
+	// What the write buffer held before may be sent already: it does not count.
+	served, refused, grown = echo_burst(40, 64 * 1024, 7 * 1024 * 1024)
+	assert served == 40 && refused == 0
 }

@@ -1269,6 +1269,83 @@ fn test_a_negative_window_parks_the_whole_body() {
 	assert frames[0].fh.flags & flag_end_stream != 0
 }
 
+// One response is kept whole whatever its size: a client with small windows
+// that opens them as it reads gets all of it.
+fn test_one_large_response_reaches_a_client_with_small_windows() {
+	mut c := open_request_stream(0)
+	body := []u8{len: max_parked_bytes + 300_000, init: u8(index % 251)}
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	c.write_response_data(mut out, 1, body)
+	mut got := []u8{cap: body.len}
+	for got.len < body.len {
+		mut n := 0
+		for f in frames_of(out) {
+			assert f.fh.type_ == .data
+			got << f.payload
+			n += f.payload.len
+		}
+		assert n > 0
+		out.clear()
+		mut wu := []u8{}
+		write_window_update(mut wu, 0, u32(n))
+		write_window_update(mut wu, 1, u32(n))
+		c.consume(wu, mut out, mut reqs)
+	}
+	assert got == body
+	assert c.streams.len == 0
+}
+
+// held_bytes is what the pending buffers of a connection take, those of the
+// retired streams included.
+fn (c &ServerConn) held_bytes() int {
+	mut n := 0
+	for i in 0 .. stream_slots {
+		if c.streams.ids[i] != 0 {
+			n += c.streams.vals[i].pending.cap
+		}
+	}
+	for s in c.free_streams {
+		n += s.pending.cap
+	}
+	return n
+}
+
+// The cap is on the memory, not only on the bytes that wait: a client that
+// gives a response up, or takes all but the end of it, frees its room.
+fn test_parked_buffers_are_given_back() {
+	streams := 16
+	body := []u8{len: 4 * 1024 * 1024}
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	mut c := open_request_stream(1)
+	open_more_streams(mut c, 1, streams - 1)
+	for i in 0 .. streams {
+		id := u32(1 + 2 * i)
+		out.clear()
+		c.write_response_data(mut out, id, body)
+		assert c.streams.has(id)
+		mut rst := []u8{}
+		write_rst_stream(mut rst, id, .cancel)
+		c.consume(rst, mut out, mut reqs)
+	}
+	assert c.held_bytes() <= streams * kept_buffer_bytes
+	c = open_request_stream(1)
+	open_more_streams(mut c, 1, streams - 1)
+	for i in 0 .. streams {
+		id := u32(1 + 2 * i)
+		out.clear()
+		c.write_response_data(mut out, id, body)
+		assert c.streams.has(id)
+		mut wu := []u8{}
+		write_window_update(mut wu, 0, u32(body.len))
+		write_window_update(mut wu, id, u32(body.len - 2))
+		c.consume(wu, mut out, mut reqs)
+	}
+	assert c.streams.len == streams
+	assert c.held_bytes() <= streams * kept_buffer_bytes
+}
+
 // An open body written in pieces to a client that is always a little behind
 // keeps what is unsent, not everything it ever parked.
 fn test_an_open_body_keeps_only_what_is_unsent() {

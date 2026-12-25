@@ -172,11 +172,12 @@ from a handler that takes the preface over, as this one does.
   nothing. A buffer that a large body grew past 16 KiB is freed, not pooled.
 - **Bounds on a client that does not take its responses.** DATA that waits for
   the client's flow-control window is capped at 8 MiB per connection
-  (`core.max_pending_write_bytes`): the stream that would pass it gets
-  `RST_STREAM` (`ENHANCE_YOUR_CALM`). Behind a full socket, a request that
-  finds 4 MiB unsent (`refuse_above_bytes`) gets `REFUSED_STREAM`, so the
-  client may ask again: the worker closes a connection with 8 MiB unsent, and
-  one burst can complete 128 requests.
+  (`core.max_pending_write_bytes`): the response that would pass it gets
+  `RST_STREAM` (`ENHANCE_YOUR_CALM`), unless it is the only one that waits. The
+  worker closes a connection with 8 MiB unsent, and one burst can complete 128
+  requests: once their answers near that, the rest of the burst gets
+  `REFUSED_STREAM`, so the client may ask again
+  ([#435](https://github.com/enghitalo/vanilla/issues/435)).
 - **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
   naming the last stream the server will answer (RFC 9113 §6.8). The open
   streams finish, a parked one included, and the connection closes after them;

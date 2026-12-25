@@ -174,14 +174,6 @@ fn capture_register(mut el core.EventLoop, ext_fd int, interest core.WatchIntere
 	el.last_watched = ext_fd
 }
 
-// refuse_above_bytes is how much unsent output makes the bridge refuse further
-// requests. The worker closes a connection with core.max_pending_write_bytes
-// unsent, whether its client reads or not, and one burst can complete 128
-// requests: their answers must not all pile up behind a full socket. Refused
-// (REFUSED_STREAM: not processed), the client may ask again. Half of the
-// worker's bound leaves room for the response that passes this one.
-const refuse_above_bytes = core.max_pending_write_bytes / 2
-
 // http2_takeover_conn is the core.ConnHandler for a flipped connection: the
 // ServerConn consumes frames (answering acks/pings/window updates itself)
 // and surfaces complete requests, which are served through `handle`. A
@@ -191,8 +183,15 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 	mut bridge := unsafe { &BridgeState(takeover_state) }
 	mut conn := bridge.conn
 	bridge.reqs.clear()
+	burst_start := out.len
 	consumed, closing := conn.consume(buf, mut out, mut bridge.reqs)
 	mut must_close := closing
+	// One burst can complete 128 requests, and the worker closes a connection
+	// that has core.max_pending_write_bytes unsent after this call, whether its
+	// client reads or not. So a request is refused (REFUSED_STREAM: not
+	// processed, the client may ask again) when an answer as large as this
+	// burst's largest would pass that.
+	mut largest := 0
 	// Index, not `for x in bridge.reqs`: serve_http2_request takes `mut bridge`,
 	// and V forbids passing a container as mut while ranging over it. consume
 	// already finished appending, so the length is fixed here.
@@ -204,12 +203,16 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 			conn.abort_stream(mut out, req.stream_id, .refused_stream)
 			continue
 		}
-		if out.len > refuse_above_bytes {
+		answer_start := out.len
+		if answer_start - burst_start + largest > core.max_pending_write_bytes {
 			conn.abort_stream(mut out, req.stream_id, .refused_stream)
 			continue
 		}
 		if !serve_http2_request(mut bridge, req, mut out, client_fd, worker_state, mut event_loop) {
 			must_close = true
+		}
+		if out.len - answer_start > largest {
+			largest = out.len - answer_start
 		}
 	}
 	if must_close || bridge.finished() {

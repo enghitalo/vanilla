@@ -54,9 +54,11 @@ const max_body_bytes = core.default_max_request_bytes
 
 // max_parked_bytes caps the response DATA one connection holds back while its
 // client's flow-control windows are shut, over all its streams: a client that
-// asks for responses and never opens a window would otherwise have all of them
-// kept for it. The same bound as an HTTP/1.1 client that does not read, but
-// only the stream that would pass it ends (RST_STREAM ENHANCE_YOUR_CALM).
+// asks for responses faster than it opens its windows would otherwise have all
+// of them kept for it. The response that would pass it is reset (RST_STREAM
+// ENHANCE_YOUR_CALM), unless it is the only one that waits: one response is
+// kept whole whatever its size, so a large one reaches a client whose windows
+// are small.
 const max_parked_bytes = core.max_pending_write_bytes
 
 @[heap]
@@ -250,14 +252,15 @@ pub fn (c &ServerConn) open_streams() int {
 	return n
 }
 
-// parked_bytes is how much response DATA waits for a window, over all the
-// streams. Walks the stream table: only a response that has to wait asks.
-fn (c &ServerConn) parked_bytes() int {
-	mut n := 0
+// parked_bytes is how much memory the response DATA that waits for a window
+// takes, over all the streams: what is unsent, and what was sent but not
+// dropped yet (drop_sent), at most as much again. Walks the stream table: only
+// a response that has to wait asks.
+fn (c &ServerConn) parked_bytes() i64 {
+	mut n := i64(0)
 	for i in 0 .. stream_slots {
 		if c.streams.ids[i] != 0 {
-			s := c.streams.vals[i]
-			n += s.pending.len - s.pending_off
+			n += c.streams.vals[i].pending.len
 		}
 	}
 	return n
@@ -554,7 +557,7 @@ fn (mut c ServerConn) new_stream(stream_id u32) &StreamState {
 	s.trailers_pending = false
 	s.headers.clear()
 	s.body.clear()
-	s.pending.clear()
+	clear_buffer(mut s.pending)
 	s.trailers.clear()
 	s.hdr_bytes.clear()
 	c.streams.put(stream_id, s)
@@ -570,7 +573,7 @@ fn (mut c ServerConn) release_stream(stream_id u32) {
 	if mut s := c.streams.get(stream_id) {
 		s.headers.clear()
 		s.body.clear()
-		s.pending.clear()
+		clear_buffer(mut s.pending) // a large one is freed, not kept for the next stream
 		s.trailers.clear()
 		c.free_streams << s
 		c.retired = true
@@ -1005,9 +1008,9 @@ pub fn (mut c ServerConn) write_response_headers(mut out []u8, stream_id u32, bl
 // the connection and stream send windows and the peer's max frame size.
 // Whatever the windows cannot take is parked in the stream's pending buffer
 // and flushed as the peer's WINDOW_UPDATEs arrive (through consume). The
-// last DATA frame carries END_STREAM and releases the stream state. A body
-// whose unsent rest would bring the connection's parked DATA above
-// max_parked_bytes (8 MiB) is not sent at all: the stream is reset with
+// last DATA frame carries END_STREAM and releases the stream state. If other
+// responses are parked already and the rest of this one would bring them all
+// above max_parked_bytes (8 MiB), none of it is sent: the stream is reset with
 // ENHANCE_YOUR_CALM.
 pub fn (mut c ServerConn) write_response_data(mut out []u8, stream_id u32, body []u8) {
 	c.write_response_body(mut out, stream_id, body, true)
@@ -1039,7 +1042,8 @@ pub fn (mut c ServerConn) write_response_body(mut out []u8, stream_id u32, body 
 	mut sendable := body.len
 	if i64(sendable) > allow {
 		sendable = if allow > 0 { int(allow) } else { 0 }
-		if c.parked_bytes() + body.len - sendable > max_parked_bytes {
+		parked := c.parked_bytes()
+		if parked > 0 && parked + i64(body.len - sendable) > max_parked_bytes {
 			c.abort_stream(mut out, stream_id, .enhance_your_calm)
 			return
 		}
@@ -1066,20 +1070,27 @@ pub fn (mut c ServerConn) write_response_body(mut out []u8, stream_id u32, body 
 	}
 }
 
-// drop_sent makes room in pending before more is parked behind what already
-// waits there: an open body written in pieces to a slow client would otherwise
-// keep every byte it ever parked. It moves the unsent rest only when that is
-// at most half of the buffer, so a byte is moved once on average.
+// drop_sent gives back what was sent of pending, once that is at least half of
+// it, so a byte is moved once on average: a stream whose client leaves its last
+// bytes waiting, or whose open body is written in pieces, would otherwise keep
+// all it ever parked. A large buffer is replaced by one of the size left.
 fn (mut s StreamState) drop_sent() {
 	rest := s.pending.len - s.pending_off
 	if s.pending_off < rest || s.pending_off == 0 {
 		return
 	}
 	unsafe {
-		if rest > 0 {
-			vmemcpy(s.pending.data, &u8(s.pending.data) + s.pending_off, rest)
+		left := &u8(s.pending.data) + s.pending_off
+		if s.pending.cap > kept_buffer_bytes {
+			mut fresh := []u8{cap: rest}
+			fresh.flags.set(.noslices)
+			fresh.push_many(left, rest)
+			s.pending.free()
+			s.pending = fresh
+		} else {
+			vmemcpy(s.pending.data, left, rest)
+			s.pending.len = rest
 		}
-		s.pending.len = rest
 	}
 	s.pending_off = 0
 }
@@ -1108,6 +1119,7 @@ fn (mut c ServerConn) flush_pending(mut out []u8, stream_id u32) {
 		}
 		if allow <= 0 {
 			// parked until a WINDOW_UPDATE reopens a window
+			s.drop_sent()
 			return
 		}
 		mut chunk := s.pending.len - s.pending_off
