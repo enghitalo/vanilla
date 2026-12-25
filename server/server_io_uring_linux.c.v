@@ -52,7 +52,7 @@ fn iou_probe_linux() IouProbe {
 	// probe and then kill worker N mid-startup — probing the real fan-out
 	// skips instead of aborting.
 	mut rings, mut errno := io_uring.probe_rings(max_thread_pool_size)
-	for errno == C.ENOMEM && iou_ring_memory_due() {
+	for errno == C.ENOMEM && iou_ring_memory_due(1_000_000_000) {
 		rings, errno = io_uring.probe_rings(max_thread_pool_size)
 	}
 	iou_note_ring_closed()
@@ -1047,7 +1047,12 @@ fn iou_init_ring(ring &io_uring.Ring, cap u32, charged bool) !u32 {
 					return entries
 				}
 			}
-			if last != -C.ENOMEM || !iou_ring_memory_due() {
+			wait_ns := if entries == iou_ring_ladder.last() {
+				i64(1_000_000_000)
+			} else {
+				250_000_000
+			}
+			if last != -C.ENOMEM || !iou_ring_memory_due(wait_ns) {
 				break
 			}
 		}
@@ -1061,10 +1066,6 @@ fn iou_init_ring(ring &io_uring.Ring, cap u32, charged bool) !u32 {
 // iou_ring_closed_at is when this process last closed a ring (monotonic ns).
 const iou_ring_closed_at = &core.Counter{}
 
-// iou_ring_memory_wait_ns bounds the wait for a closed ring's memory: the
-// kernel gives it back about 20 ms after the close.
-const iou_ring_memory_wait_ns = 250_000_000
-
 fn iou_note_ring_closed() {
 	stdatomic.store_i64(&iou_ring_closed_at.n, i64(time.sys_mono_now()))
 }
@@ -1072,10 +1073,11 @@ fn iou_note_ring_closed() {
 // iou_ring_memory_due reports, 2 ms later, whether a set-up that failed with
 // ENOMEM may do better now: the memory of a ring this process closed a moment
 // ago, an earlier server's or the availability probe's, still counts against
-// RLIMIT_MEMLOCK.
-fn iou_ring_memory_due() bool {
+// RLIMIT_MEMLOCK. The kernel gives it back about 20 ms after the close, later on
+// a busy machine; `wait_ns` after it, this says no.
+fn iou_ring_memory_due(wait_ns i64) bool {
 	closed := stdatomic.load_i64(&iou_ring_closed_at.n)
-	if closed == 0 || i64(time.sys_mono_now()) - closed > iou_ring_memory_wait_ns {
+	if closed == 0 || i64(time.sys_mono_now()) - closed > wait_ns {
 		return false
 	}
 	time.sleep(2 * time.millisecond)
