@@ -951,7 +951,7 @@ fn test_iocp_conn_id_differs_on_a_reused_fd() ! {
 
 fn test_iocp_conn_id_is_one_per_keep_alive_connection() ! {
 	$if windows {
-		check_conn_id_is_one_per_keep_alive_connection(.iocp,
+		check_conn_id_is_one_per_keep_alive_connection(.iocp, true,
 			true)!
 	}
 }
