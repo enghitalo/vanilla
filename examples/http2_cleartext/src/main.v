@@ -20,7 +20,8 @@ module main
 // http1-specific about the contract), then re-frames the h1 response as
 // HEADERS + DATA with the http1_1.client response codec doing the parsing.
 // The translation and the re-framing run in per-connection buffers that are
-// reused for every request, a parked stream included (BridgeState). The
+// reused for every request (BridgeState), and what a stream that waits has
+// written so far in its pooled StreamWait. The
 // http2 library decodes into buffers it reuses too, so a warm connection
 // allocates nothing per request; the h1 hot path is untouched either way.
 //
@@ -31,9 +32,9 @@ module main
 // CAPTURE event loop — the watch the app arms is recorded, re-armed on the
 // real loop with a bridge continuation, and the app's resumed h1 response is
 // re-framed for exactly the stream that parked. Other streams in the same
-// burst are served while the parked one waits (v1 limit: one parked stream
-// per connection — the engine's one-armed-watch contract; extra parkers are
-// refused with RST_STREAM so the client retries).
+// burst, and later ones, are served while it waits: as many streams wait at
+// once as a connection may have open (stream_wait.v, which also says what an
+// application served over both protocols has to know).
 //
 // Try it (prior knowledge, no upgrade dance):
 //   curl --http2-prior-knowledge http://localhost:3000/
