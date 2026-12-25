@@ -98,6 +98,7 @@ fn se_backend(uring bool) server.IOBackend {
 fn se_config(st &SeState, uring bool) server.ServerConfig {
 	return server.ServerConfig{
 		io_multiplexing:    se_backend(uring)
+		port:               0
 		// io_uring counts connections only where there is a limit.
 		limits:             core.Limits{
 			max_connections: 1000
@@ -278,6 +279,10 @@ fn se_clients(h &vtest.Harness, st &SeState, uring bool) ![]int {
 }
 
 fn test_shutdown_ends_everything() ! {
+	$if tinyc {
+		eprintln('[test] no server push under tcc; skipping') // core/takeover_slot.h
+		return
+	}
 	for uring in se_lanes()! {
 		se_check_shutdown_ends_everything(uring)!
 	}
@@ -348,6 +353,10 @@ fn se_check_work_in_every_state_is_cut(uring bool) ! {
 }
 
 fn test_servers_one_after_another_leave_nothing() ! {
+	$if tinyc {
+		eprintln('[test] no server push under tcc; skipping') // core/takeover_slot.h
+		return
+	}
 	for uring in se_lanes()! {
 		se_check_servers_one_after_another_leave_nothing(uring)!
 	}
@@ -530,6 +539,10 @@ fn se_check_calls_at_once(uring bool) ! {
 
 // Another thread posts all along: before, while and after the server ends.
 fn test_a_post_after_the_end_writes_nothing() ! {
+	$if tinyc {
+		eprintln('[test] no server push under tcc; skipping') // core/takeover_slot.h
+		return
+	}
 	for _ in 0 .. 10 {
 		mut st := &SeState{}
 		mut h := vtest.start(se_config(st, false))!

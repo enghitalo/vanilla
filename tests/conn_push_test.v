@@ -299,16 +299,6 @@ fn cp_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		core.append_str(mut out, '4\r\n\r\nbusy')
 		return .done
 	}
-	if cp_prefix(req, 'GET /hold ') {
-		// Parked until the check writes to park_w. A parked request is in
-		// flight, so a shutdown's drain waits for it.
-		mut fds := [2]i32{}
-		C.pipe(&fds[0])
-		mut c := unsafe { cp }
-		event_loop.watch_fd(int(fds[0]), .readable, cp_hold_cont, unsafe { nil })
-		stdatomic.store_i64(&c.park_w, i64(fds[1]))
-		return .suspend
-	}
 	if cp_prefix(req, 'GET /h1sub ') {
 		// No takeover: an HTTP/1.1 connection cannot subscribe.
 		h := event_loop.subscribe(cp_wake, unsafe { nil })
@@ -373,14 +363,6 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 		}
 	}
 	return consumed, core.Step.done
-}
-
-// cp_hold_cont ends a GET /hold.
-fn cp_hold_cont(mut out []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
-	C.close(ready_fd) // the request owns the read end
-	core.append_str(mut out, cp_ok_head)
-	core.append_str(mut out, '4\r\n\r\nheld')
-	return .done
 }
 
 // cp_file sends file_len bytes of the check's file after what was appended:
@@ -1213,17 +1195,14 @@ fn check_push_shutdown_leaves_a_stalled_subscriber(backend server.IOBackend, cli
 	assert held == 0, '${client}: a subscriber that stopped reading holds ${held} in-flight count(s)'
 	waited := cp_shutdown_ms(srv, 5000)
 	assert waited < 2000, '${client}: a subscriber that stopped reading held drain(5000) for ${waited} ms'
-	$if !windows {
-		// (On Windows the workers end with the drain, and its connection with them.)
-		assert a.eof(10_000), '${client}: the connection did not close'
-		got := a.acc.bytestr()
-		assert got.count('push:') == 1000, '${client}: pushes lost before the close: ${got.count('push:')}'
-		assert got.ends_with('shutdown\n') || client == 'half-closes', '${client}: the goodbye was cut: ...${got#[-40..]}'
-	}
+	assert a.eof(10_000), '${client}: the connection did not close'
+	got := a.acc.bytestr()
+	assert got.count('push:') == 1000, '${client}: pushes lost before the close: ${got.count('push:')}'
+	assert got.ends_with('shutdown\n') || client == 'half-closes', '${client}: the goodbye was cut: ...${got#[-40..]}'
 	left := cp_until_is(&srv.inflight[0].n, 0, 2000)
 	assert left == 0, '${client}: the stalled subscriber left ${left} in-flight count(s)'
 	c := unsafe { cp }
-	assert cp_until(&c.closed, 1, 5000) == 1 // (on Windows, as its worker ends)
+	assert cp_until(&c.closed, 1, 5000) == 1
 }
 
 // What a subscriber's ConnHandler answered it is a response like any other (an
@@ -1290,37 +1269,9 @@ fn cp_shutdown_ms(srv &server.Server, grace_ms int) i64 {
 }
 
 // cp_shutdown_then_sub calls drain(grace_ms), then has x ask to subscribe.
-// On Windows the workers end with the drain, so there it all happens during
-// one: a parked request holds it open until x has its answers.
 fn cp_shutdown_then_sub(mut h vtest.Harness, mut x CpClient, grace_ms int) ! {
-	sub := 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n'
-	$if windows {
-		mut hold := cp_dial(h.port(), 'GET /hold HTTP/1.1\r\nHost: x\r\n\r\n')!
-		defer {
-			hold.close()
-		}
-		c := unsafe { cp }
-		for _ in 0 .. 2000 {
-			if stdatomic.load_i64(&c.park_w) >= 0 {
-				break
-			}
-			time.sleep(time.millisecond)
-		}
-		srv := h.server_ref()
-		drain := spawn srv.drain(5000)
-		time.sleep(100 * time.millisecond) // the worker has delivered .shutdown
-		x.send(sub)!
-		answered := x.until('shutdown\n', 2000)
-		one := u8(1)
-		C.vanilla_write(int(stdatomic.load_i64(&c.park_w)), &one, 1)
-		assert hold.until('held', 2000), 'the request that held the drain got no answer'
-		drain.wait()
-		cp_close_park()
-		assert answered, x.acc.bytestr()
-		return
-	}
 	h.server_ref().drain(grace_ms)
-	x.send(sub)!
+	x.send('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
 }
 
 // A connection that subscribes after drain() was called, on a worker where

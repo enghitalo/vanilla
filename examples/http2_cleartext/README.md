@@ -180,6 +180,15 @@ from a handler that takes the preface over, as this one does.
   burst that takes several reads (more than the read buffer holds, 8 KiB at
   first) can still pass it, and the worker then closes the connection
   ([#435](https://github.com/enghitalo/vanilla/issues/435)).
+- **Bounds on the request bodies.** One body is capped at 8 MiB, as over
+  HTTP/1.1: a larger one closes the connection. Above 8 MiB of bodies together
+  on one connection, only the stream with the most of its body here gets its
+  flow-control window back, until its request ends; then the next one does.
+  The client waits with the others and is refused nothing, but if it pauses
+  that one upload, the others wait as long. What counts is the bodies still
+  arriving and those of requests not answered yet. Each stream may still send
+  what is left of its window, so 8 MiB is where the waiting starts, not a
+  ceiling: a client that tries can bring it to about 32 MiB.
 - **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
   naming the last stream the server will answer (RFC 9113 §6.8). The open
   streams finish, a parked one included, and the connection closes after them;

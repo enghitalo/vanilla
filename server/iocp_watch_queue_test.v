@@ -876,7 +876,8 @@ fn test_stop_gets_back_what_was_taken_early() {
 	w.take_early()
 	assert w.early.len == 2 && w.free_ops.len == 0 && w.free_conns.len == 0
 	sw := time.new_stopwatch()
-	w.stop()
+	mut none_left := []iocp.Completion{}
+	w.stop(mut none_left, true)
 	assert w.free_ops.len == 1 && w.free_conns.len == 1
 	assert sw.elapsed() < time.second, 'stop() waited for completions it already had'
 	C.close(r)

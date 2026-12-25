@@ -120,7 +120,7 @@ pub fn run_iocp_backend(srv Server, mut threads []thread) {
 		mbox := if i < srv.mailboxes.len { srv.mailboxes[i] } else { unsafe { nil } }
 		t := spawn process_iocp_worker(i, ports[i], srv.handler, srv.make_state,
 			srv.on_worker_start, srv.limits, counter, srv.active_conns, srv.tls_config, mbox,
-			srv.push_watermark, srv.on_worker_stop)
+			srv.push_watermark, srv.on_worker_stop, srv.life)
 		threads[i] = t // caller-visible handle (same contract as the other backends)
 		workers[i] = t
 	}
@@ -149,8 +149,9 @@ pub fn run_iocp_backend(srv Server, mut threads []thread) {
 	}
 	// End every worker (win_key_exit), join them, and release the ports — so a
 	// process that starts and stops servers in-process (the test binaries do)
-	// leaks neither threads nor port handles. Whatever was queued BEFORE the
-	// message is still served first (the port is FIFO).
+	// leaks neither threads nor port handles. The message is the last on its
+	// port. After Server.shutdown a worker serves nothing more of what is before
+	// it; after a teardown it still does (the port is FIFO).
 	for i in 0 .. n_workers {
 		iocp.post(ports[i], win_key_exit)
 	}

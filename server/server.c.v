@@ -74,9 +74,9 @@ pub mut:
 	// front in new_server so drain() can stop them ALL (not just worker 0's).
 	listener_fds []int
 	// Shared drain flag: the first drain() sets it, so an io_uring worker does
-	// not arm its accept again, and an IOCP acceptor stops. Unused by the epoll backend, whose acceptor stops once its
-	// listener reports the shutdown (EPOLLHUP) or accept() says the listener is
-	// gone (socket.listener_gone).
+	// not arm its accept again, and an IOCP acceptor stops. Unused by the epoll
+	// backend, whose acceptor stops once its listener reports the shutdown
+	// (EPOLLHUP) or accept() says the listener is gone (socket.listener_gone).
 	draining &core.Counter = &core.Counter{}
 	// listener_state says which thread may close the listeners
 	// (socket.hold_listener): on epoll the acceptor, and on io_uring the last
