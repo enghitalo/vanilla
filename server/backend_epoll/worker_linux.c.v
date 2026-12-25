@@ -58,7 +58,7 @@ fn release_conn(epoll_fd int, fd int, active_conns &core.Counter) {
 // Accept loop for the main epoll thread. Distributes new client connections to worker threads (round-robin).
 // `conn_events` is the mask each new fd is registered with (see
 // accept_events).
-fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits core.Limits, active_conns &core.Counter, conn_events u32, queues []&BirthQueue) {
+fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits core.Limits, active_conns &core.Counter, conn_events u32, queues []&BirthQueue, listener &core.Counter) {
 	mut next_worker := 0
 	mut event := C.epoll_event{}
 	// With accept-time births (EPOLLOUT in conn_events) the registration is
@@ -77,6 +77,7 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 				continue
 			}
 			C.perror(c'epoll_wait')
+			socket.release_listener(socket_fd, &listener.n)
 			break
 		}
 
@@ -88,10 +89,10 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 		// A live listener never reports EPOLLHUP or EPOLLERR. Once it is shut
 		// down (Server.shutdown), it reports EPOLLHUP on every wait: a TCP
 		// listener stops listening, and an AF_UNIX one also reports EPOLLIN
-		// while accept() fails with EAGAIN. Waiting again would spin until the
-		// close takes it out of this epoll set (#163): stop.
+		// while accept() fails with EAGAIN. Waiting again would spin (#163):
+		// stop.
 		if event.events & (u32(C.EPOLLHUP) | u32(C.EPOLLERR)) != 0 {
-			stop_accepting(main_epoll_fd)
+			stop_accepting(socket_fd, main_epoll_fd, listener)
 		}
 
 		if event.events & u32(C.EPOLLIN) != 0 {
@@ -124,10 +125,11 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 						break
 					}
 					if socket.listener_gone(err) {
-						// Closed after epoll_wait returned (Server.shutdown closes
-						// it from another thread): the number is free, or already
-						// names another file. Stop.
-						stop_accepting(main_epoll_fd)
+						// Shut down after epoll_wait returned (EINVAL: a TCP
+						// listener, by Server.shutdown), or closed behind the
+						// server's back: the number is free, or already names
+						// another file. Stop.
+						stop_accepting(socket_fd, main_epoll_fd, listener)
 					}
 					eprintln(@LOCATION)
 					C.perror(c'Accept failed')
@@ -195,10 +197,12 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 // blocks, as it always has: the documented way out is Server.shutdown() and
 // then exit() from another thread, and run() returning on the main thread
 // would end the process before that drain. So it closes the acceptor's epoll
-// fd and parks the thread, with no wake-ups.
+// fd, releases the listener (socket.release_listener) and parks the thread,
+// with no wake-ups.
 @[noreturn]
-fn stop_accepting(main_epoll_fd int) {
+fn stop_accepting(socket_fd int, main_epoll_fd int, listener &core.Counter) {
 	socket.close_socket(main_epoll_fd)
+	socket.release_listener(socket_fd, &listener.n)
 	for {
 		C.pause()
 	}
@@ -601,10 +605,17 @@ fn on_writable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev u32
 // to one epoll loop per worker thread (threads.len), serving plain HTTP or,
 // with tls_config, HTTPS. It prints the listening line and calls
 // after_server_start, then blocks for good: after Server.shutdown the
-// acceptor parks. It returns only if epoll_wait fails, or at once for a
-// negative socket_fd; exit(1) when the epoll or eventfd setup fails.
-pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, mut threads []thread) {
+// acceptor closes the listener and parks. It returns only if epoll_wait
+// fails, or at once for a negative socket_fd or a listener that is not idle
+// (`listener`: shut down already, or another run() holds it); exit(1) when
+// the epoll or eventfd setup fails.
+pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, listener &core.Counter, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, mut threads []thread) {
 	if socket_fd < 0 {
+		return
+	}
+	// From here on only this thread closes the listener. A shutdown() that
+	// came first closed it already: there is nothing to serve.
+	if !socket.hold_listener(&listener.n) {
 		return
 	}
 
@@ -686,7 +697,7 @@ pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () v
 		after_server_start()
 	}
 	handle_accept_loop(socket_fd, main_epoll_fd, epoll_fds, limits, active_conns, accept_events(limits),
-		queues)
+		queues, listener)
 }
 
 // accept_events is the epoll mask a freshly accepted fd is registered with.
