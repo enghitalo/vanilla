@@ -240,6 +240,9 @@ fn iou_file_id(fd int) IouFileId {
 // connection leaves. Out of line: once per connection that parks, and again for
 // each park after the client's FIN, which a new poll reports at once. If the SQ
 // stays full there is none, and the next park tries again.
+//
+// The new one has the user_data of the one it replaces, which may still be on
+// its way out when both are cancelled: the kernel finds the newer first.
 @[noinline]
 fn iou_arm_hangup(worker &io_uring.Worker, mut conn io_uring.Connection) {
 	if conn.hangup_armed {
