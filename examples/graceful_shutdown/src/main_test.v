@@ -6,16 +6,14 @@ import server
 import vtest
 
 // The lifecycle this example demos, asserted for real on vtest (docs/VTEST.md).
-// This file predates Server.shutdown() — it was a self-skipping curl probe with
-// the wanted behaviour written out as a comment. The API exists now, so the
-// comment became the test:
 //   1. the example's handler serves while the server is up;
 //   2. shutdown() returns promptly on an idle server (the drain is PRECISE —
 //      per-worker in-flight counters, not the full grace);
-//   3. after shutdown, new connections are refused.
+//   3. after shutdown, new connections are refused, and where the workers can
+//      be ended (epoll, IOCP) it gives true.
 // The signal wiring in main() is the one part not covered here: the
 // `os.signal_opt(.term / .int, ...)` handler only writes a byte to a pipe, and
-// a spawned thread reading it calls `srv.shutdown(2000)` then `exit(0)`.
+// a spawned thread reading it calls `srv.shutdown(2000)`.
 // Driving a real SIGTERM needs a spawned process, so the process-level oracle
 // stays in the example's README narrative.
 
@@ -64,9 +62,12 @@ fn test_graceful_drain() ! {
 	// 2. Idle shutdown returns in ~ms; the 2s grace is only the cap. The
 	// stopwatch MEASURES the drain after it completed — it is not a deadline.
 	sw := time.new_stopwatch()
-	h.server_ref().shutdown(2000)
+	ended := h.server_ref().shutdown(2000)
 	elapsed := sw.elapsed().milliseconds()
 	assert elapsed < 1000, 'idle shutdown should be prompt (precise drain), took ${elapsed}ms'
+	$if linux || windows {
+		assert ended
+	}
 
 	// 3. Every listener is closed: fresh connects must be refused — a connect
 	// error, or an immediate close with no response ever arriving.

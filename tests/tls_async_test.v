@@ -31,7 +31,7 @@
 //     the response pipelined before it;
 //   * a client that dies in the middle of something it was sending (its last
 //     bytes and a bare FIN arrive together) is noticed, with no timeout set,
-//     and leaves nothing for Server.shutdown() to wait for;
+//     and leaves nothing for Server.drain() to wait for;
 //   * event_loop.conn_id (vanilla#350): one id per connection, in its
 //     requests and their continuations, and another for the next one.
 // Each case runs over userspace Mbed TLS (set_ktls(false)) and, when the
@@ -1156,7 +1156,7 @@ fn ta_until_none(mut h vtest.Harness) i64 {
 // kernel sends for it (no close_notify) are in the socket when the worker
 // looks. A read that takes those bytes says nothing about a FIN behind them,
 // and nothing else is coming: the connection stayed open for good, with no
-// timeout set, and a streamed upload held Server.shutdown() for the whole
+// timeout set, and a streamed upload held Server.drain() for the whole
 // grace, its reply waiting for the rest of the body. It dies in the middle of
 // a request's head, of a streamed body, and of its ClientHello.
 fn check_tls_dead_client_is_noticed(backend server.IOBackend) ! {
@@ -1174,11 +1174,11 @@ fn check_tls_dead_client_is_noticed(backend server.IOBackend) ! {
 			}
 			left := ta_until_none(mut h)
 			sw := time.new_stopwatch()
-			h.server_ref().shutdown(3000)
+			h.server_ref().drain(3000)
 			waited := sw.elapsed().milliseconds()
 			h.stop()
 			assert left == 0, '${what}: ${left} connections left open'
-			assert waited < 1500, '${what}: held shutdown(3000) for ${waited} ms'
+			assert waited < 1500, '${what}: held drain(3000) for ${waited} ms'
 		}
 	}
 }

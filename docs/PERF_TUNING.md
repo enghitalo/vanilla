@@ -252,7 +252,7 @@ opened with `SO_REUSEPORT`, epoll's single listener too. A second process of
 the same user can therefore bind the same port and take a share of new
 connections. A forgotten old instance does exactly that, so check
 `ss -ltnp 'sport = :3000'` when numbers look odd. The same property allows a
-rolling restart: start the new process, then call `shutdown(grace_ms)` on the
+rolling restart: start the new process, then call `shutdown(grace_ms)` in the
 old one. Connections still waiting in the old listeners' queues are reset
 when they close, unless `net.ipv4.tcp_migrate_req=1` moves them to another
 listener in the group. On macOS the listener uses `SO_REUSEADDR` only: one

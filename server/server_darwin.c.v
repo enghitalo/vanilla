@@ -120,10 +120,10 @@ fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limit
 }
 
 // stop_accepting ends the accept loop once the listener is gone. run() still
-// blocks, as it always has: the documented way out is Server.shutdown() and
-// then exit() from another thread, and run() returning on the main thread
-// would end the process before that drain. So it closes the acceptor's kqueue
-// and parks the thread, with no wake-ups.
+// blocks: the workers cannot be ended here yet, so the documented way out is
+// exit() from the thread whose Server.shutdown() gave false, and run()
+// returning on the main thread would end the process before the drain. So it
+// closes the acceptor's kqueue and parks the thread, with no wake-ups.
 @[noreturn]
 fn stop_accepting(main_kq int) {
 	C.close(main_kq)
@@ -210,10 +210,22 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 }
 
 // run starts the kqueue workers and serves on the calling thread: it prints
-// the listening line, calls after_server_start, then accepts, and does not
-// return after shutdown(): once shutdown() has drained, end the process with
-// exit() (see examples/graceful_shutdown). It ends the process itself, with
-// exit(1) after reporting why, when a kqueue cannot be created.
+// the listening line, calls after_server_start, then accepts, and never
+// returns: shutdown() gives false here, so end the process with exit() then
+// (see Server.shutdown). It ends the process itself, with exit(1) after
+// reporting why, when a kqueue cannot be created.
 pub fn (mut srv Server) run() {
 	run_selected_backend(srv, mut srv.threads)
 }
+
+// ends_workers reports whether shutdown() can end the workers of `_backend`:
+// not yet on kqueue.
+fn ends_workers(_backend IOBackend) bool {
+	return false
+}
+
+// end_workers is never called here (ends_workers).
+fn (s Server) end_workers() {}
+
+// never_ran is never called here either.
+fn (s Server) never_ran() {}

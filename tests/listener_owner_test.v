@@ -7,20 +7,20 @@
 // always fd 3) the next server's listener got it, and the stopped server's
 // acceptor accepted that server's connections, which its workers served with
 // the stopped server's handler (tests/uds_test.v failed with `expected 5
-// responses, got 1`). Now shutdown() only shuts an epoll listener down while
+// responses, got 1`). Now drain() only shuts an epoll listener down while
 // the acceptor holds it; the acceptor, woken by that, closes it, and
-// shutdown() waits for the close (socket/listener_state.c.v).
+// drain() waits for the close (socket/listener_state.c.v).
 //
 // The checks, over TCP and AF_UNIX:
-//   * shutdown() leaves the listener open while its acceptor holds it (held
+//   * drain() leaves the listener open while its acceptor holds it (held
 //     in after_server_start, so it cannot have seen the shutdown yet), and
 //     the acceptor closes it once let go;
-//   * when shutdown() returns, the listener's number is free;
-//   * a second shutdown() leaves alone what took that number since, and one
+//   * when drain() returns, the listener's number is free;
+//   * a second drain() leaves alone what took that number since, and one
 //     made while the first still drains waits as well;
 //   * a server that takes the AF_UNIX path while the first still drains keeps
 //     its socket file;
-//   * shutdown() before run() closes the listener itself, and run() then
+//   * drain() before run() closes the listener itself, and run() then
 //     returns at once;
 //   * the issue's sequence: server A stopped, then server B on the same path,
 //     and every connection reaches B's handler.
@@ -173,15 +173,15 @@ fn check_listener_left_to_acceptor(uds bool) ! {
 	}
 	// The wait for the acceptor's close runs out: the acceptor is held.
 	sw := time.new_stopwatch()
-	srv.shutdown(0)
+	srv.drain(0)
 	waited := sw.elapsed().milliseconds()
 	kept := lo_target(lfd)
 	release <- true
 	freed := lo_wait_free(lfd, 2000)
 	assert started, 'uds ${uds}: after_server_start did not run within 2 s'
 	assert listener.starts_with('socket:'), 'uds ${uds}: ${listener}'
-	assert kept == listener, 'uds ${uds}: shutdown() closed the listener while its acceptor held it (the number now names "${kept}")'
-	assert waited >= 900 && waited < 3000, 'uds ${uds}: shutdown(0) waited ${waited} ms for a held acceptor, not one second'
+	assert kept == listener, 'uds ${uds}: drain() closed the listener while its acceptor held it (the number now names "${kept}")'
+	assert waited >= 900 && waited < 3000, 'uds ${uds}: drain(0) waited ${waited} ms for a held acceptor, not one second'
 	assert freed, 'uds ${uds}: the acceptor did not close the listener once let go'
 }
 
@@ -194,11 +194,11 @@ fn check_listener_number_free_on_return(uds bool, grace_ms int) ! {
 	})!
 	lfd := h.server_ref().socket_fd
 	served := lo_answers(mut h, 1, lo_a)!
-	h.server_ref().shutdown(grace_ms)
+	h.server_ref().drain(grace_ms)
 	left := lo_target(lfd)
 	assert served == 1, 'uds ${uds}: the server did not answer'
 	h.stop()
-	assert left == '', 'uds ${uds}: the listener was still open when shutdown(${grace_ms}) returned (${left})'
+	assert left == '', 'uds ${uds}: the listener was still open when drain(${grace_ms}) returned (${left})'
 }
 
 // Two calls at once: neither returns while the request is still running, and
@@ -210,21 +210,21 @@ fn check_calls_meanwhile(uds bool) ! {
 	done := chan i64{cap: 2}
 	for _ in 0 .. 2 {
 		spawn fn [srv, done, inflight] () {
-			srv.shutdown(5000)
+			srv.drain(5000)
 			done <- stdatomic.load_i64(&inflight.n)
 		}()
 	}
 	sw := time.new_stopwatch()
-	srv.shutdown(0)
+	srv.drain(0)
 	at_once := sw.elapsed().milliseconds()
 	stdatomic.store_i64(&lo_busy.hold, 0)
 	left := [<-done, <-done]
 	h.stop()
-	assert at_once < 3000, 'uds ${uds}: shutdown(0) waited ${at_once} ms'
-	assert left == [i64(0), 0], 'uds ${uds}: a shutdown(5000) returned with the request still running'
+	assert at_once < 3000, 'uds ${uds}: drain(0) waited ${at_once} ms'
+	assert left == [i64(0), 0], 'uds ${uds}: a drain(5000) returned with the request still running'
 }
 
-fn check_second_shutdown_leaves_number_alone(uds bool) ! {
+fn check_second_drain_leaves_number_alone(uds bool) ! {
 	mut h := vtest.start(server.ServerConfig{
 		unix_socket_path: lo_path('twice', uds)
 		workers:          1
@@ -234,13 +234,13 @@ fn check_second_shutdown_leaves_number_alone(uds bool) ! {
 	// Made while the listener holds its number, so neither end can take it.
 	mut sv := [i32(-1), -1]! // C ints
 	paired := C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
-	h.server_ref().shutdown(500)
+	h.server_ref().drain(500)
 	// What takes the number now: in the issue, the next server's listener.
 	moved := paired && C.dup2(sv[0], lfd) == lfd
 	if paired {
 		C.close(sv[0])
 	}
-	h.stop() // shutdown() again
+	h.stop() // drain() again, and shutdown()
 	// Still open, and not shut down: a byte written on the other end reads.
 	sent := moved && C.vanilla_write(sv[1], c'x', 1) == 1
 	mut got := u8(0)
@@ -253,22 +253,22 @@ fn check_second_shutdown_leaves_number_alone(uds bool) ! {
 	}
 	assert paired, 'uds ${uds}: socketpair failed'
 	assert moved, 'uds ${uds}: dup2 onto the freed listener number failed'
-	assert read, 'uds ${uds}: a second shutdown() shut down or closed what took the listener number'
+	assert read, 'uds ${uds}: a second drain() shut down or closed what took the listener number'
 }
 
-fn test_epoll_shutdown_leaves_listener_to_its_acceptor() ! {
+fn test_epoll_drain_leaves_listener_to_its_acceptor() ! {
 	check_listener_left_to_acceptor(false)!
 	check_listener_left_to_acceptor(true)!
 }
 
-fn test_epoll_listener_number_free_when_shutdown_returns() ! {
+fn test_epoll_listener_number_free_when_drain_returns() ! {
 	for grace_ms in [0, 500] {
 		check_listener_number_free_on_return(false, grace_ms)!
 		check_listener_number_free_on_return(true, grace_ms)!
 	}
 }
 
-fn test_epoll_shutdown_calls_meanwhile_wait_too() ! {
+fn test_epoll_drain_calls_meanwhile_wait_too() ! {
 	check_calls_meanwhile(false)!
 	check_calls_meanwhile(true)!
 }
@@ -282,7 +282,7 @@ fn test_epoll_drain_leaves_the_next_servers_path() ! {
 	srv := a.server_ref()
 	done := chan bool{cap: 1}
 	spawn fn [srv, done] () {
-		srv.shutdown(5000)
+		srv.drain(5000)
 		done <- true
 	}()
 	freed := lo_wait_free(lfd, 2000)
@@ -302,22 +302,22 @@ fn test_epoll_drain_leaves_the_next_servers_path() ! {
 	assert served == 4, 'server B answered ${served} of 4 after server A had drained'
 }
 
-fn test_epoll_second_shutdown_leaves_number_alone() ! {
-	check_second_shutdown_leaves_number_alone(false)!
-	check_second_shutdown_leaves_number_alone(true)!
+fn test_epoll_second_drain_leaves_number_alone() ! {
+	check_second_drain_leaves_number_alone(false)!
+	check_second_drain_leaves_number_alone(true)!
 }
 
-// No acceptor holds the listener: shutdown() closes it. A run() after it has
+// No acceptor holds the listener: drain() closes it. A run() after it has
 // nothing to serve, and returns (it used to register the closed number with
 // epoll, which then failed, and end the process with exit(1)).
-fn test_epoll_shutdown_before_run_closes_listener() ! {
+fn test_epoll_drain_before_run_closes_listener() ! {
 	mut srv := server.new_server(server.ServerConfig{
 		port:    0
 		workers: 1
 		handler: lo_handler_a
 	})!
 	lfd := srv.socket_fd
-	srv.shutdown(0)
+	srv.drain(0)
 	left := lo_target(lfd)
 	done := chan bool{cap: 1}
 	spawn fn [mut srv, done] () {
@@ -332,8 +332,8 @@ fn test_epoll_shutdown_before_run_closes_listener() ! {
 		2000 * time.millisecond {
 		}
 	}
-	assert left == '', 'shutdown() before run() left the listener open (${left})'
-	assert returned, 'run() after shutdown() did not return within 2 s'
+	assert left == '', 'drain() before run() left the listener open (${left})'
+	assert returned, 'run() after drain() did not return within 2 s'
 }
 
 // The issue's sequence, many times over: each server B gets the number of the

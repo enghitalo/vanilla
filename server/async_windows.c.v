@@ -300,7 +300,7 @@ fn win_would_block() bool {
 // completion port the accept loop hands this worker's connections to. Returns
 // once the server has stopped (win_key_exit).
 @[direct_array_access]
-fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int) {
+fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int, on_worker_stop core.WorkerStopFn) {
 	iocp.init_thread()
 	maybe_pin_worker(worker_id)
 	mut state := voidptr(unsafe { nil })
@@ -484,14 +484,17 @@ fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_s
 		}
 	}
 	w.stop()
+	if on_worker_stop != unsafe { nil } {
+		on_worker_stop(state)
+	}
 }
 
 // stop ends the worker: the server has stopped (Server.shutdown has drained
 // what was in flight), and its thread is about to be joined. A connection that
 // subscribed since .shutdown was delivered gets it now, the connections that
-// are left are closed, subscriptions get their .closed, and the worker waits
-// for the kernel to give back every operation, whose memory it would otherwise
-// write to after the worker is gone.
+// are left are closed, subscriptions get their .closed, clientless watches end,
+// and the worker waits for the kernel to give back every operation, whose
+// memory it would otherwise write to after the worker is gone.
 fn (mut w WinWorker) stop() {
 	if w.mbox != unsafe { nil } {
 		w.on_mailbox_wake() // the wake it was sent may be behind win_key_exit
@@ -504,6 +507,14 @@ fn (mut w WinWorker) stop() {
 	}
 	if w.closed_q.len > 0 {
 		w.notify_closed()
+	}
+	// A clientless watch's fd is the runtime's to close; a caller-owned one
+	// (watch_fd_persistent) is on_worker_stop's.
+	for i in 0 .. w.watches.len {
+		if w.watches[i].client_fd == win_watch_background && !w.watches[i].persistent
+			&& w.watches[i].queue.len == 0 {
+			w.close_watched(i << 2) // the socket at slot i (win_slot)
+		}
 	}
 	if w.afd != unsafe { nil } {
 		iocp.cancel(w.afd, unsafe { nil })

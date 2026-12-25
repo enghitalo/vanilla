@@ -319,7 +319,7 @@ fn test_departed_subscriber_reaches_nobody() ! {
 	}
 }
 
-// Server.shutdown(grace) does not wait for the streams: every subscriber gets
+// Server.drain(grace) does not wait for the streams: every subscriber gets
 // .shutdown and its stream ends at once, and the hub empties as they go.
 fn test_shutdown_ends_the_streams() ! {
 	$if tinyc {
@@ -339,9 +339,9 @@ fn test_shutdown_ends_the_streams() ! {
 	}
 	assert a.until(sse_head, 2000) && b.until(sse_head, 2000)
 	sw := time.new_stopwatch()
-	h.server_ref().shutdown(5000)
+	h.server_ref().drain(5000)
 	waited := sw.elapsed().milliseconds()
-	assert waited < 2000, 'the streams held shutdown(5000) for ${waited} ms'
+	assert waited < 2000, 'the streams held drain(5000) for ${waited} ms'
 	assert a.eof(2000) && b.eof(2000), 'a stream outlived the shutdown'
 	assert a.acc.bytestr() == sse_head && b.acc.bytestr() == sse_head
 	assert wait_hub(mut hub, 0, 2000) == 0

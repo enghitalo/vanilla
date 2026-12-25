@@ -457,9 +457,25 @@ pub fn reject_register(mut event_loop EventLoop, ext_fd int, interest WatchInter
 //     or .close (do NOT re-arm) — a re-armed watch on a dead level-triggered
 //     fd busy-spins. (A timerfd never hangs up, so a refresh watch can ignore it.)
 //
+// One worker per fd. This runs in every worker, and each of them closes the fds
+// it watches with watch_fd: when it ends (Server.shutdown), or on .done. An fd
+// that the workers share, a broadcast eventfd say, takes
+// event_loop.watch_fd_persistent and is closed by the application, after run().
+//
 // The background watch shares the worker's event loop with normal request
 // handling. The epoll, kqueue and IOCP workers only.
 pub type WorkerStartFn = fn (worker_state voidptr, mut event_loop EventLoop)
+
+// WorkerStopFn is the counterpart of make_state: it runs ONCE per worker, on
+// the worker's thread, as the last thing the worker does when
+// Server.shutdown() ends it (never for Server.drain()). Every connection of
+// the worker is closed by then, and no continuation runs any more: release
+// here what make_state made, and close what was only lent to the event loop
+// (a pool, whose connections are watched with watch_fd_persistent). The fd of
+// a clientless watch_fd watch is closed already, and so is a request's, except
+// one that several requests waited on at once: the runtime takes that for a
+// pool's connection, and leaves it open. The epoll and IOCP workers only.
+pub type WorkerStopFn = fn (worker_state voidptr)
 
 // AfterStartFn runs ONCE, on the main thread, the moment the server is accepting
 // connections — every listener is bound + listening and the worker threads are
