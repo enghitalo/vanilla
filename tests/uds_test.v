@@ -2,8 +2,8 @@
 // and the transport/ dial helpers (step 2): serve HTTP/1.1 over
 // `unix_socket_path` on epoll and io_uring (io_uring self-skips where
 // io_uring_setup is sandboxed, e.g. GitHub's hosted runners), assert prompt
-// idle shutdown (the io_uring path exercises the dummy-connect wake poke —
-// shutdown(2) on an AF_UNIX listener yields NO CQE), assert the socket file
+// idle shutdown (on io_uring shutdown(2) on an AF_UNIX listener ends no
+// accept: each worker is woken to cancel its own), assert the socket file
 // is unlinked on shutdown, and prove the path is immediately rebindable.
 // Client plumbing is transport.dial_* + testkit's fd_* deadline loops; the
 // scripted protocol behaviour over UDS is vtest's job (test_uds_vtest_scripts
@@ -63,8 +63,8 @@ fn serve_once_over_uds(backend server.IOBackend, tag string) !(server.Server, st
 fn check_uds_serve_shutdown_rebind(backend server.IOBackend) ! {
 	srv, path := serve_once_over_uds(backend, 'a')!
 	// Idle shutdown must return in ~ms (precise drain), not eat the grace: on
-	// io_uring this passes only because the dummy-connect poke wakes workers
-	// parked on an AF_UNIX accept that listener shutdown alone never completes.
+	// io_uring no accept armed on an AF_UNIX listener ends when that is shut
+	// down, so its workers are woken to cancel theirs.
 	sw := time.new_stopwatch()
 	srv.shutdown(2000)
 	elapsed := sw.elapsed().milliseconds()
