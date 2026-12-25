@@ -1,7 +1,8 @@
 // vtest build: linux
 // suite: one-at-a-time io_uring
 // A listener is closed by the thread that uses it last (#163, #433): on epoll
-// the server's acceptor, on io_uring the last worker to end its accept.
+// the server's acceptor, on io_uring and poll the last worker to end its
+// accept. (The poll checks need -d vanilla_poll.)
 // Server.shutdown() used to shut the listener down and close it from the
 // calling thread, while the server's acceptor could still call accept() on
 // its number. The next socket() in the process took that number at once: in
@@ -157,7 +158,7 @@ fn check_listener_left_to_acceptor(backend server.IOBackend, uds bool) ! {
 	entered := chan bool{cap: 1}
 	release := chan bool{cap: 1}
 	// The acceptor holds the listener, and waits on it only once this returns:
-	// on epoll the thread in run(), on io_uring the worker.
+	// on epoll the thread in run(), elsewhere the worker.
 	hold := fn [entered, release] () {
 		entered <- true
 		_ := <-release
@@ -172,8 +173,8 @@ fn check_listener_left_to_acceptor(backend server.IOBackend, uds bool) ! {
 		unix_socket_path:   lo_path('held', uds)
 		workers:            1
 		handler:            lo_handler_a
-		make_state:         if backend == .io_uring { hold_worker } else { unsafe { nil } }
-		after_server_start: if backend == .io_uring { unsafe { nil } } else { hold }
+		make_state:         if backend == .epoll { unsafe { nil } } else { hold_worker }
+		after_server_start: if backend == .epoll { hold } else { unsafe { nil } }
 	})!
 	lfd := srv.socket_fd
 	listener := lo_target(lfd)
@@ -293,6 +294,12 @@ fn test_iouring_drain_leaves_listener_to_its_acceptor() ! {
 	}
 }
 
+fn test_poll_drain_leaves_listener_to_its_acceptor() ! {
+	$if vanilla_poll ? {
+		check_drain_leaves_listener_to_its_acceptor(.poll)!
+	}
+}
+
 fn check_listener_number_free_when_drain_returns(backend server.IOBackend) ! {
 	for grace_ms in [0, 500] {
 		check_listener_number_free_on_return(backend, false, grace_ms)!
@@ -310,6 +317,12 @@ fn test_iouring_listener_number_free_when_drain_returns() ! {
 	}
 }
 
+fn test_poll_listener_number_free_when_drain_returns() ! {
+	$if vanilla_poll ? {
+		check_listener_number_free_when_drain_returns(.poll)!
+	}
+}
+
 fn check_drain_calls_meanwhile_wait_too(backend server.IOBackend) ! {
 	check_calls_meanwhile(backend, false)!
 	check_calls_meanwhile(backend, true)!
@@ -322,6 +335,12 @@ fn test_epoll_drain_calls_meanwhile_wait_too() ! {
 fn test_iouring_drain_calls_meanwhile_wait_too() ! {
 	if vtest.iouring_ready()! {
 		check_drain_calls_meanwhile_wait_too(.io_uring)!
+	}
+}
+
+fn test_poll_drain_calls_meanwhile_wait_too() ! {
+	$if vanilla_poll ? {
+		check_drain_calls_meanwhile_wait_too(.poll)!
 	}
 }
 
@@ -369,6 +388,12 @@ fn test_iouring_second_drain_leaves_number_alone() ! {
 	}
 }
 
+fn test_poll_second_drain_leaves_number_alone() ! {
+	$if vanilla_poll ? {
+		check_second_drain_leaves_number_alone(.poll)!
+	}
+}
+
 // No acceptor holds the listener: drain() closes it. A run() after it has
 // nothing to serve, and returns (it used to register the closed number with
 // epoll, which then failed, and end the process with exit(1)).
@@ -406,6 +431,12 @@ fn test_epoll_drain_before_run_closes_listener() ! {
 fn test_iouring_drain_before_run_closes_listener() ! {
 	if vtest.iouring_ready()! {
 		check_drain_before_run_closes_listener(.io_uring)!
+	}
+}
+
+fn test_poll_drain_before_run_closes_listener() ! {
+	$if vanilla_poll ? {
+		check_drain_before_run_closes_listener(.poll)!
 	}
 }
 
@@ -454,5 +485,11 @@ fn test_epoll_stopped_server_takes_no_connection_of_the_next() ! {
 fn test_iouring_stopped_server_takes_no_connection_of_the_next() ! {
 	if vtest.iouring_ready()! {
 		check_stopped_server_takes_no_connection_of_the_next(.io_uring)!
+	}
+}
+
+fn test_poll_stopped_server_takes_no_connection_of_the_next() ! {
+	$if vanilla_poll ? {
+		check_stopped_server_takes_no_connection_of_the_next(.poll)!
 	}
 }
