@@ -45,10 +45,11 @@ pub fn accept_starved(err int) bool {
 // socket (ENOTSOCK) or a socket that is not listening (EINVAL: a TCP listener
 // that was shut down, or whatever reused the number). A live listener never
 // fails this way, so no retry can succeed: the acceptor stops instead.
-// Server.shutdown() closes the listener from another thread, so an acceptor
-// woken just before can call accept() after the close, and retrying at once
-// spun it at full CPU for the rest of the process (#163). Only the error path
-// calls this.
+// Server.shutdown() closes the poll and kqueue listeners from another thread,
+// so an acceptor woken just before can call accept() after the close (on
+// epoll, a TCP listener shut down under it fails with EINVAL), and retrying at
+// once spun it at full CPU for the rest of the process (#163). Only the error
+// path calls this.
 @[inline]
 pub fn listener_gone(err int) bool {
 	return err == C.EBADF || err == C.ENOTSOCK || err == C.EINVAL
