@@ -109,3 +109,43 @@ fn test_iou_has_ipc_lock() {
 		assert !iou_has_ipc_lock(all_caps, '')
 	}
 }
+
+// The probe names what is wrong (#153): a skipped io_uring test, or a server
+// that chose epoll, used to report a sandbox whatever the cause.
+fn test_iou_status_says_why() {
+	$if linux {
+		assert iou_status_of(0) == .available
+		assert iou_status_of(C.ENOSYS) == .unsupported
+		assert iou_status_of(C.EPERM) == .blocked
+		assert iou_status_of(C.ENOMEM) == .ring_init_failed
+		assert iou_status_of(C.EMFILE) == .ring_init_failed
+
+		assert IouProbe{
+			status: .available
+		}.reason() == ''
+		assert IouProbe{
+			status: .ring_init_failed
+			error:  iou_errno_name(C.ENOMEM)
+			rings:  4
+			wanted: 16
+		}.reason() == 'ring init failed: ENOMEM at ring 5 of 16'
+		assert IouProbe{
+			status: .blocked
+			error:  iou_errno_name(C.EPERM)
+			sysctl: 2
+		}.reason() == 'blocked: EPERM, kernel.io_uring_disabled=2'
+		assert IouProbe{
+			status: .blocked
+			error:  iou_errno_name(C.EPERM)
+		}.reason().contains('seccomp')
+		assert IouProbe{
+			status: .unsupported
+			error:  iou_errno_name(C.ENOSYS)
+		}.reason().contains('ENOSYS')
+		assert iou_errno_name(C.EIO).starts_with('errno 5, ')
+	} $else {
+		assert iou_backend_status() == .unsupported
+		assert !iou_backend_available()
+		assert iou_unavailable_reason() == 'not a Linux system'
+	}
+}

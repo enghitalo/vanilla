@@ -148,7 +148,12 @@ io_multiplexing: if server.iou_backend_available() { .io_uring } else { .epoll }
 ```
 
 `iou_backend_available()` opens one small ring per worker and returns false
-if any of them fails, or if `VANILLA_NO_IOURING` is set. The server never
+if any of them fails, or if `VANILLA_NO_IOURING` is set.
+`iou_backend_status()` is the same check as an enum (`.disabled_by_env`,
+`.unsupported`, `.blocked`, `.ring_init_failed`), and
+`iou_unavailable_reason()` puts it in words for the log: `ring init failed:
+ENOMEM at ring 5 of 16` calls for a higher `ulimit -l`, `blocked: EPERM,
+kernel.io_uring_disabled=2` for a sysctl. The server never
 reads `VANILLA_NO_IOURING` itself: the kill switch only works through this
 call.
 
@@ -375,6 +380,9 @@ huge pages are `always`, RSS moves in 2 MiB steps with no allocation at all
   return false. The test suites skip their io_uring cases on it, and CI sets
   it on hosted runners. It does nothing unless your `main` chooses the
   backend through that call.
+- **`VANILLA_REQUIRE_IOURING`** (any value) is the opposite switch, for the
+  test suites only: an io_uring case that cannot run fails, with the reason,
+  instead of skipping (`vtest.iouring_ready()`).
 
 ## 8. TLS and kTLS
 
@@ -482,7 +490,7 @@ Names as of this writing; grep for them if the code has moved.
 | per-connection buffers (epoll) | `read_buf_cap`, `write_buf_cap`, `sm_stream_body_above`, `sm_sendfile_chunk` (`server/backend_epoll/conn_state_linux.c.v`) |
 | per-connection buffers (io_uring) | `io_uring.read_buf_cap`, `io_uring.write_buf_cap` (`io_uring/io_uring_linux.c.v`); `iou_stream_body_above` (`server/server_io_uring_linux.c.v`) |
 | io_uring ring and pool | `io_uring.default_ring_entries`, `io_uring.max_conn_per_worker` (`io_uring/io_uring_linux.c.v`); `iou_init_ring` (`server/server_io_uring_linux.c.v`) |
-| io_uring availability | `server.iou_backend_available()`, `VANILLA_NO_IOURING` (`server/server_io_uring_linux.c.v`) |
+| io_uring availability | `server.iou_backend_available()`, `server.iou_backend_status()`, `VANILLA_NO_IOURING` (`server/iou_status.v`) |
 | limits and timeouts | `core.Limits` (`core/core.v`) |
 | kTLS | `tls.Config.set_ktls`, `set_ktls_rx_no_pad` (`tls/tls_mbedtls_d_vanilla_tls.c.v`); `enable_ktls` (`tls/vanilla_tls.c`) |
 | TLS file chunk (userspace TLS) | `tls_file_chunk_bytes` (`server/backend_epoll/tls_conn_linux.c.v`) |

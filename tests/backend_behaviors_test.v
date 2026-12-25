@@ -1449,8 +1449,7 @@ fn check_graceful_shutdown(backend server.IOBackend) ! {
 
 fn test_iouring_large_upload_drain() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_large_upload_drain(.io_uring)!
@@ -1459,8 +1458,7 @@ fn test_iouring_large_upload_drain() ! {
 
 fn test_iouring_streamed_body_over_max_body_bytes() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_streamed_body_over_max_body_bytes(.io_uring)!
@@ -1469,8 +1467,7 @@ fn test_iouring_streamed_body_over_max_body_bytes() ! {
 
 fn test_iouring_pipelining_and_framing() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_pipelining_and_framing(.io_uring)!
@@ -1479,8 +1476,7 @@ fn test_iouring_pipelining_and_framing() ! {
 
 fn test_iouring_max_connections() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_max_connections(.io_uring)!
@@ -1489,8 +1485,7 @@ fn test_iouring_max_connections() ! {
 
 fn test_iouring_read_timeout() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_read_timeout(.io_uring)!
@@ -1499,8 +1494,7 @@ fn test_iouring_read_timeout() ! {
 
 fn test_iouring_silent_conn_timeout() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_silent_conn_timeout(.io_uring, server.Limits{
@@ -1514,8 +1508,7 @@ fn test_iouring_silent_conn_timeout() ! {
 
 fn test_iouring_idle_keepalive_timeout() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_idle_keepalive_timeout(.io_uring, server.Limits{
@@ -1529,8 +1522,7 @@ fn test_iouring_idle_keepalive_timeout() ! {
 
 fn test_iouring_idle_opt_out() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_idle_opt_out(.io_uring)!
@@ -1539,8 +1531,7 @@ fn test_iouring_idle_opt_out() ! {
 
 fn test_iouring_reaped_slots_free_max_connections() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_reaped_slots_free_max_connections(.io_uring)!
@@ -1549,8 +1540,7 @@ fn test_iouring_reaped_slots_free_max_connections() ! {
 
 fn test_iouring_keepalive_under_timeouts() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_keepalive_under_timeouts(.io_uring)!
@@ -1559,8 +1549,7 @@ fn test_iouring_keepalive_under_timeouts() ! {
 
 fn test_iouring_first_byte_clears_idle() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_first_byte_clears_idle(.io_uring)!
@@ -1569,8 +1558,7 @@ fn test_iouring_first_byte_clears_idle() ! {
 
 fn test_iouring_graceful_shutdown() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_graceful_shutdown(.io_uring)!
@@ -1579,8 +1567,7 @@ fn test_iouring_graceful_shutdown() ! {
 
 fn test_iouring_half_close_after_request() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_half_close_after_request(.io_uring)!

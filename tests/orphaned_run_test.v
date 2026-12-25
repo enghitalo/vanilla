@@ -591,8 +591,7 @@ fn test_epoll_run_of_a_rejected_park_is_orphaned() ! {
 // Self-skipping where io_uring_setup is blocked or VANILLA_NO_IOURING is set.
 fn test_iouring_run_of_a_rejected_park_is_orphaned() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_rejected_park(.io_uring)!

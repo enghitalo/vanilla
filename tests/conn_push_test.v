@@ -1971,8 +1971,7 @@ fn check_push_unsupported_paths(backend server.IOBackend) ! {
 // and nothing breaks.
 fn test_iouring_push_unsupported() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		cp_reset()

@@ -903,8 +903,7 @@ fn test_epoll_background_watch_from_a_handler() ! {
 
 fn test_iouring_deadline_is_a_plain_watch() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_deadline_is_a_plain_watch(.io_uring)!

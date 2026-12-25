@@ -834,17 +834,9 @@ fn test_epoll_takeover_close_backpressure() ! {
 
 // --- io_uring ----------------------------------------------------------------------
 
-fn iou_skip() bool {
-	if !server.iou_backend_available() {
-		eprintln('[test] io_uring_setup blocked (sandboxed runner or leaked rings, #153); skipping')
-		return true
-	}
-	return false
-}
-
 fn test_iouring_resume_close() ! {
 	$if linux {
-		if iou_skip() {
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_resume_close(.io_uring)!
@@ -853,7 +845,7 @@ fn test_iouring_resume_close() ! {
 
 fn test_iouring_resume_close_backpressure() ! {
 	$if linux {
-		if iou_skip() {
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_resume_close_backpressure(.io_uring)!
@@ -862,7 +854,7 @@ fn test_iouring_resume_close_backpressure() ! {
 
 fn test_iouring_pipelined_resume_close() ! {
 	$if linux {
-		if iou_skip() {
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_pipelined_resume_close(.io_uring)!
@@ -871,7 +863,7 @@ fn test_iouring_pipelined_resume_close() ! {
 
 fn test_iouring_resume_close_after_request_during_park() ! {
 	$if linux {
-		if iou_skip() {
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_resume_close_after_request_during_park(.io_uring)!
@@ -880,7 +872,7 @@ fn test_iouring_resume_close_after_request_during_park() ! {
 
 fn test_iouring_close_serves_nothing_more() ! {
 	$if linux {
-		if iou_skip() {
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_close_serves_nothing_more(.io_uring)!

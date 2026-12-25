@@ -7,7 +7,7 @@
 // server per process, so this must not share a binary with another io_uring
 // server test. Migrated from http_server/io_uring_queue_buf_test.v onto vtest
 // (docs/VTEST.md). Compile-time `$if linux` (the .io_uring enum value is
-// Linux-only) + runtime server.iou_backend_available() self-skip on
+// Linux-only) + runtime vtest.iouring_ready() self-skip on
 // sandboxed runners.
 import server
 import core
@@ -55,8 +55,7 @@ fn test_io_uring_queue_buf_borrowed_send() ! {
 		return
 	}
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		out := vtest.drive(server.ServerConfig{

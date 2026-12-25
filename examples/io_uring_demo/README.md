@@ -55,7 +55,7 @@ such as Docker's default or GitHub's hosted runners, or
 bytes:
 
 ```
-io_uring is not available to this process; serving on epoll
+io_uring is not available to this process (blocked: EPERM, kernel.io_uring_disabled=2); serving on epoll
 listening on http://localhost:3000/
 ```
 
@@ -89,9 +89,11 @@ itself decides by kernel release.
   own `SO_REUSEPORT` listener; on epoll one acceptor feeds the worker loops
   (see [examples/per_server_workers](../per_server_workers/)).
 - **Pick io_uring only where it runs.** `pick_backend` asks
-  `server.iou_backend_available()`, which sets up one small ring per worker
+  `server.iou_unavailable_reason()`, which sets up one small ring per worker
   the server will spawn (and closes them), so a host that refuses io_uring,
-  or cannot fit even the smallest rings, serves on epoll instead. It is a
+  or cannot fit even the smallest rings, serves on epoll instead, and the
+  log says why. (`server.iou_backend_available()` is the same check as a
+  bool, `server.iou_backend_status()` as an enum.) It is a
   check, not a reservation: rings the user's other processes take between
   the check and the workers' setup still count. `VANILLA_NO_IOURING` forces
   the epoll path.
