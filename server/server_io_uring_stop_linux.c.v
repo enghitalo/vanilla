@@ -25,6 +25,7 @@ import sync.stdatomic
 import time
 
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
+fn C.getsockname(fd int, addr voidptr, addrlen &u32) int
 
 // IouLife is what the workers of one server, and the thread in run(), share to
 // stop and to end.
@@ -36,6 +37,8 @@ struct IouLife {
 	drain          &core.Counter // Server.draining: != 0 once they have to stop accepting
 	listeners      []int         // Server.listener_fds
 	listener_state &core.Counter
+	listen_name    [128]u8 // the listeners' local address, or what of it tells their clients (accepted)
+	listen_len     u32
 mut:
 	accepting core.Counter // the workers that may still accept
 }
@@ -45,19 +48,39 @@ fn (l &IouLife) draining() bool {
 	return stdatomic.load_i64(&l.drain.n) != 0
 }
 
+// accepted reports whether fd is a client of this server's, by its local
+// address, or is not open: nothing of a watch's to close.
+fn (l &IouLife) accepted(fd int) bool {
+	mut name := [128]u8{}
+	mut len := u32(128)
+	if C.getsockname(fd, voidptr(&name[0]), &len) != 0 {
+		return C.errno == C.EBADF
+	}
+	return (len == l.listen_len || l.listen_len == 4)
+		&& unsafe { C.memcmp(&name[0], &l.listen_name[0], l.listen_len) } == 0
+}
+
 // iou_begin takes the listeners for the workers, and makes the eventfds that
 // stop them. None when drain() or shutdown() came first: nothing to serve.
 fn iou_begin(srv Server, workers int) ?&IouLife {
 	// Known to drain() before the listeners are held: from then on it relies on
 	// the workers.
 	drain_fd := backend_epoll.new_stop_fd()
-	stdatomic.store_i64(&srv.drain_fd.n, drain_fd)
+	stdatomic.store_i64(&srv.drain_fd.n, drain_fd + 1) // 0 is a fd, and no fd yet
 	if !socket.hold_listener(&srv.listener_state.n) {
 		socket.close_socket(drain_fd)
 		return none
 	}
 	stop_fd := backend_epoll.new_stop_fd()
+	mut name := [128]u8{} // sizeof(struct sockaddr_storage)
+	mut len := u32(128)
+	C.getsockname(srv.socket_fd, voidptr(&name[0]), &len)
+	if srv.unix_socket_path == '' {
+		len = 4 // the family and the port: a client's address is not 0.0.0.0
+	}
 	life := &IouLife{
+		listen_name:    name
+		listen_len:     len
 		drain_fd:       drain_fd
 		stop_fd:        stop_fd
 		stop:           srv.stop_fd
@@ -76,8 +99,8 @@ fn iou_begin(srv Server, workers int) ?&IouLife {
 // iou_signal_drain wakes the workers for their part of drain(). If run() was
 // not called yet there is none to wake, and they will look at `draining`.
 fn iou_signal_drain(drain_fd &core.Counter) {
-	fd := int(stdatomic.load_i64(&drain_fd.n))
-	if fd > 0 {
+	fd := int(stdatomic.load_i64(&drain_fd.n)) - 1
+	if fd >= 0 {
 		one := u64(1)
 		C.vanilla_write(fd, &one, 8)
 	}
@@ -167,7 +190,10 @@ fn iou_end_worker(mut env IouEnv, limits Limits, active_conns &core.Counter, on_
 		}
 	}
 	for fd in 0 .. env.watches.len {
-		if env.watches[fd].active && !env.watches[fd].persistent && !is_conn[fd] {
+		// Not a number that the application closed under the watch, and that
+		// another worker's client has now (#342).
+		if env.watches[fd].active && !env.watches[fd].persistent && !is_conn[fd]
+			&& !env.life.accepted(fd) {
 			C.close(fd)
 		}
 	}

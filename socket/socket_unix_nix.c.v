@@ -76,7 +76,7 @@ pub fn create_unix_server_socket(path string) !int {
 }
 
 // connect_to_unix_server opens a BLOCKING client connection to a UDS listener
-// — the test/shutdown-poke helper, mirroring connect_to_server (TCP). The
+// — a test helper, mirroring connect_to_server (TCP). The
 // non-blocking client dial for handlers lives in `transport.dial_unix`.
 pub fn connect_to_unix_server(path string) !int {
 	mut addr := C.sockaddr_un{}

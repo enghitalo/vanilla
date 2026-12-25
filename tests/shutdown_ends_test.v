@@ -8,7 +8,11 @@
 //     .shutdown, then .closed, and then on_worker_stop runs, last and once per
 //     worker, with the worker's own fd still open; run() returns;
 //   * a response nobody reads, an upload that stalls, half a request, a request
-//     parked on its own socket and one on a fd of its own are cut (Linux);
+//     parked on its own socket and one on a fd of its own are cut, and a client
+//     whose parked request was answered does not hold its worker (Linux);
+//   * parks that all time out at once are cut like a batch of requests;
+//   * a fd that the application closed under a clientless watch, whose number
+//     another worker's client has now: that client's worker closes it (Linux);
 //   * 20 servers, one after another, with such clients: the process has as many
 //     threads and fds after the last as after the first (Linux: /proc);
 //   * drain() alone leaves the workers serving, and shutdown() after it ends
@@ -156,6 +160,19 @@ fn se_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			stdatomic.add_i64(&st.entered, 1)
 			return .suspend
 		}
+		'/nap' {
+			el.watch_fd(testkit.timer_fd(5, 0, true), .readable, se_answer, unsafe { nil })
+			return .suspend
+		}
+		'/late' { // its park times out after a quarter of a second
+			el.watch_fd_deadline(testkit.signal_fd(false), .readable, se_late, unsafe { nil },
+				250)
+			stdatomic.add_i64(&st.entered, 1)
+			return .suspend
+		}
+		'/watch' {
+			el.watch_fd_background(int(stdatomic.load_i64(&st.pair)), .readable, se_never, unsafe { nil })
+		}
 		'/own' {
 			el.watch_fd(client_fd, .readable, se_never, unsafe { nil })
 			stdatomic.add_i64(&st.entered, 1)
@@ -191,6 +208,20 @@ fn se_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 
 fn se_never(mut out []u8, fd int, failed bool, payload voidptr, worker_state voidptr, mut el core.EventLoop) core.Step {
 	return .close
+}
+
+fn se_answer(mut out []u8, fd int, failed bool, payload voidptr, worker_state voidptr, mut el core.EventLoop) core.Step {
+	C.close(fd)
+	core.append_str(mut out, se_ok)
+	return .done
+}
+
+fn se_late(mut out []u8, fd int, failed bool, payload voidptr, worker_state voidptr, mut el core.EventLoop) core.Step {
+	mut w := unsafe { &SeWorker(worker_state) }
+	mut st := unsafe { w.st }
+	stdatomic.add_i64(&st.ticks, 1)
+	time.sleep(20 * time.millisecond)
+	return se_answer(mut out, fd, failed, payload, worker_state, mut el)
 }
 
 fn se_tick(mut out []u8, fd int, failed bool, payload voidptr, worker_state voidptr, mut el core.EventLoop) core.Step {
@@ -332,6 +363,8 @@ fn se_check_work_in_every_state_is_cut(uring bool) ! {
 	upload := se_client(h, '')! // an upload that has not all come
 	assert testkit.fd_write_all(upload, 'POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\nabc'.bytes(),
 		5000)
+	napped := se_client(h, '/nap')! // idle, after a request that parked
+	assert testkit.fd_read_until(napped, 'ok', 5000).ends_with('ok')
 	partial := se_client(h, '')! // half a request
 	assert testkit.fd_write_all(partial, 'GET / HT'.bytes(), 5000)
 	assert se_wait(&st.entered, 3)
@@ -344,11 +377,60 @@ fn se_check_work_in_every_state_is_cut(uring bool) ! {
 	told := C.vanilla_recv(sv[1], &b[0], 1, C.MSG_DONTWAIT)
 	assert told == 0, 'uring ${uring}: the fd of a parked request is still open'
 	C.close(sv[1])
-	for i, fd in [unread, own, pair, upload, partial] {
+	for i, fd in [unread, own, pair, upload, napped, partial] {
 		assert se_ended(fd), 'uring ${uring}: client ${i} was left open'
 	}
 	assert took < 450, 'uring ${uring}: ${took} ms to end the workers'
 	assert stdatomic.load_i64(&st.stops) == se_workers
+	h.stop()
+}
+
+fn test_a_watch_on_another_workers_client() ! {
+	$if linux {
+		for uring in se_lanes()! {
+			se_check_a_watch_on_another_workers_client(uring)!
+		}
+	}
+}
+
+fn se_check_a_watch_on_another_workers_client(uring bool) ! {
+	mut st := &SeState{}
+	mut h := vtest.start(se_config(st, uring))!
+	mut peers := []int{}
+	mut clients := []int{}
+	mut taken := 0
+	for _ in 0 .. 8 {
+		asker := se_client(h, '/')!
+		assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
+		clients << asker
+		hole := testkit.signal_fd(false) // the lowest free number, and then the pair's
+		mut sv := [i32(-1), -1]! // C ints
+		assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+		peers << sv[1]
+		stdatomic.store_i64(&st.pair, sv[0])
+		assert testkit.fd_write_all(asker, 'GET /watch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+		assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
+		C.close(sv[0])
+		C.close(hole)
+		next := se_client(h, '/')! // takes the hole, and its accept the pair's
+		assert testkit.fd_read_until(next, 'ok', 5000).ends_with('ok')
+		clients << next
+		target := os.readlink('/proc/self/fd/${sv[0]}') or { '' }
+		if next == hole && target.starts_with('socket:') {
+			taken++
+		}
+	}
+	sw := time.new_stopwatch()
+	assert h.server_ref().shutdown(50), 'uring ${uring}: shutdown() gave false'
+	took := sw.elapsed().milliseconds()
+	assert taken > 0, 'uring ${uring}: no client got a closed number'
+	assert took < 450, 'uring ${uring}: ${took} ms to end the workers'
+	for fd in clients {
+		assert se_ended(fd), 'uring ${uring}: a client was left open'
+	}
+	for fd in peers {
+		C.close(fd)
+	}
 	h.stop()
 }
 
@@ -452,11 +534,18 @@ fn se_check_a_held_worker_gives_false(uring bool) ! {
 // seconds of handlers.
 fn test_a_batch_of_slow_requests_is_cut() ! {
 	for uring in se_lanes()! {
-		se_check_a_batch_of_slow_requests_is_cut(uring)!
+		se_check_a_batch_of_slow_requests_is_cut(uring, '/slow')!
 	}
 }
 
-fn se_check_a_batch_of_slow_requests_is_cut(uring bool) ! {
+// Two seconds of timeouts, due at about the same time.
+fn test_a_batch_of_timeouts_is_cut() ! {
+	for uring in se_lanes()! {
+		se_check_a_batch_of_slow_requests_is_cut(uring, '/late')!
+	}
+}
+
+fn se_check_a_batch_of_slow_requests_is_cut(uring bool, path string) ! {
 	mut st := &SeState{
 		hold: 1
 	}
@@ -473,9 +562,13 @@ fn se_check_a_batch_of_slow_requests_is_cut(uring bool) ! {
 	mut fds := [se_client(h, '/hold')!]
 	assert se_wait(&st.entered, 1)
 	for _ in 0 .. 100 {
-		fds << se_client(h, '/slow')!
+		fds << se_client(h, path)!
 	}
 	stdatomic.store_i64(&st.hold, 0)
+	if path == '/late' {
+		assert se_wait(&st.entered, 101)
+		assert se_wait(&st.ticks, 1)
+	}
 	gave := h.server_ref().shutdown(100)
 	served := stdatomic.load_i64(&st.ticks)
 	assert gave, 'false, with no handler stuck: ${served} requests were served'

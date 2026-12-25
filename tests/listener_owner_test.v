@@ -90,6 +90,13 @@ fn lo_target(fd int) string {
 	return os.readlink('/proc/self/fd/${fd}') or { '' }
 }
 
+// lo_open reports whether the AF_UNIX socket `inode` still exists: an armed
+// accept holds it after its number is closed. (A TCP listener that was shut
+// down is in no list.)
+fn lo_open(inode string) bool {
+	return (os.read_lines('/proc/net/unix') or { []string{} }).any(it.split(' ').contains(inode))
+}
+
 // lo_wait_free waits up to `ms` for the number `fd` to be free.
 fn lo_wait_free(fd int, ms int) bool {
 	for _ in 0 .. ms {
@@ -203,12 +210,15 @@ fn check_listener_number_free_on_return(backend server.IOBackend, uds bool, grac
 		handler:          lo_handler_a
 	})!
 	lfd := h.server_ref().socket_fd
+	inode := lo_target(lfd).all_after('[').all_before(']')
 	served := lo_answers(mut h, 1, lo_a)!
 	h.server_ref().drain(grace_ms)
 	left := lo_target(lfd)
+	open := lo_open(inode)
 	assert served == 1, 'uds ${uds}: the server did not answer'
 	h.stop()
 	assert left == '', 'uds ${uds}: the listener was still open when drain(${grace_ms}) returned (${left})'
+	assert !open, 'uds ${uds}: something still held the listening socket when drain(${grace_ms}) returned'
 }
 
 // Two calls at once: neither returns while the request is still running, and

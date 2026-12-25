@@ -39,8 +39,7 @@ pub:
 	limits     Limits
 	tls_config &tls.Config = unsafe { nil } // nil ⇒ plain HTTP; set ⇒ HTTPS
 	// Non-empty ⇒ the listener is an AF_UNIX stream socket at this filesystem
-	// path (issue #122 §5) and `port` is meaningless. shutdown() uses it for
-	// the io_uring wake poke and to unlink the socket file.
+	// path (issue #122 §5) and `port` is meaningless. drain() unlinks it.
 	unix_socket_path string
 pub mut:
 	// threads holds the worker threads run() spawns: its length is the
@@ -91,7 +90,7 @@ pub mut:
 	// life_serving, and -1 once shutdown() told them to
 	// (backend_epoll.signal_stop).
 	stop_fd &core.Counter = &core.Counter{}
-	// drain_fd holds the eventfd that tells io_uring's workers to stop
+	// drain_fd holds 1 + the eventfd that tells io_uring's workers to stop
 	// accepting, once run() was called.
 	drain_fd &core.Counter = &core.Counter{}
 	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
@@ -139,7 +138,8 @@ pub fn (s &Server) push_stats() PushStats {
 //
 // When it returns, the listener is closed and its number free, and so is its
 // unix_socket_path: whatever the grace, it waits for that close, microseconds,
-// or up to a second when the acceptor is held (by after_server_start, for one).
+// or up to a second when the acceptor is held (by after_server_start, for one, or
+// on io_uring, whose workers accept, by requests that came before).
 // An epoll listener is closed by the acceptor, woken by a shutdown(2) (#163:
 // closed from here, its number could go to a new listener while that thread
 // still called accept() on it), io_uring's by the last worker to end its
