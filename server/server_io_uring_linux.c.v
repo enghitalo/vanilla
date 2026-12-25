@@ -283,10 +283,16 @@ fn iou_take_conn_id(worker &io_uring.Worker) u64 {
 	return id
 }
 
-fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, limits Limits, active_conns &core.Counter) {
+fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active_conns &core.Counter) {
 	res := cqe.res
 	if res >= 0 {
 		fd := res
+		if fd < env.watches.len && env.watches[fd].active {
+			// The number was free, so the app closed the file it is watched for:
+			// nothing would tell the watch, and it would run on this client's
+			// socket (#342).
+			env.iou_retire(fd)
+		}
 		track := limits.max_connections > 0
 		// Enforce max_connections at accept (mirrors the epoll backend): refuse
 		// once the global count is at the cap. The counter is touched only when a
@@ -628,7 +634,7 @@ fn dispatch_io_uring_cqe(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 	op := io_uring.decode_op_type(cqe.user_data)
 	match op {
 		io_uring.op_accept {
-			handle_io_uring_accept(worker, cqe, limits, active_conns)
+			handle_io_uring_accept(worker, cqe, mut env, limits, active_conns)
 		}
 		io_uring.op_read {
 			handle_io_uring_read(worker, cqe, mut env, limits, active_conns)
@@ -777,6 +783,9 @@ fn iou_timed_wait(worker &io_uring.Worker, mut ts io_uring.KernelTimespec, wait_
 @[direct_array_access]
 fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, active_conns &core.Counter, ring_entries u32) {
 	iou_arm_accept(worker) // on_worker_start may have filled the SQ
+	if env.deferred {
+		iou_run_deferred(mut env, limits, active_conns) // and left watches for later
+	}
 
 	// The deadline sweep runs only when a timeout (read, write or idle) is
 	// configured; otherwise the loop blocks indefinitely — no clock read, no wake

@@ -155,6 +155,7 @@ struct IouStranded {
 mut:
 	conn    &io_uring.Connection = unsafe { nil }
 	conn_id u64
+	fd      int
 }
 
 // IouEnv is one worker's async runtime: the watch registry, the async
@@ -352,15 +353,17 @@ fn (mut env IouEnv) iou_retire(ext_fd int) {
 	}
 }
 
-// iou_strand notes conn, if it is parked on ext_fd, for closing. Not at once:
-// a watch call, somewhere under a handler or a continuation, got here.
+// iou_strand notes conn for closing, if it waits on ext_fd. Not at once: a watch
+// call, somewhere under a handler or a continuation, may have got here, and it
+// may be conn's own, which parks once it returns.
 fn (mut env IouEnv) iou_strand(ext_fd int, conn &io_uring.Connection, conn_id u64) {
-	if !iou_serves(conn, conn_id) || conn.awaiting_fd != ext_fd {
+	if !iou_serves(conn, conn_id) {
 		return
 	}
 	env.stranded << IouStranded{
 		conn:    unsafe { conn }
 		conn_id: conn_id
+		fd:      ext_fd
 	}
 	env.deferred = true
 }
@@ -658,11 +661,11 @@ fn iou_register_dead_watch(mut w core.EventLoop, mut env IouEnv, ext_fd int, int
 // dropped: the worker loop re-queues pending polls right after its next submit
 // frees SQ slots. POLL_ADD reports current readiness at submit, so a late arm
 // cannot lose the wakeup. A poll armed here before is replaced: another client's
-// on a shared fd, or this one's, of a park that timed out and waits on. Kept,
-// each would run the head of the queue once more for nothing, and they would
-// pile up for as long as the queue does not empty. (Not kept in place of the
-// new one: the app may have closed the file since and opened another, which
-// got the number and which the old poll knows nothing of.)
+// on a shared fd, or this one's. Kept, each would run the head of the queue once
+// more for nothing, and they would pile up for as long as the queue does not
+// empty. (Not kept in place of the new one: the app may have closed the file
+// since and opened another, which got the number and which the old poll knows
+// nothing of.)
 @[direct_array_access]
 fn (mut env IouEnv) iou_queue_poll(ext_fd int, mask u32) {
 	if env.watches[ext_fd].armed {
@@ -710,11 +713,15 @@ fn iou_retry_pending_polls(mut env IouEnv) {
 @[noinline]
 fn iou_run_deferred(mut env IouEnv, limits Limits, active_conns &core.Counter) {
 	iou_retry_pending_polls(mut env)
+	for env.pending_polls.len > 0 && io_uring.submit(&env.worker.ring) > 0 {
+		iou_retry_pending_polls(mut env) // more than the SQ takes at once
+	}
 	for env.stranded.len > 0 {
 		s := env.stranded.pop()
 		mut conn := s.conn
-		if !iou_serves(conn, s.conn_id) || conn.awaiting_fd < 0 {
-			continue
+		if !iou_serves(conn, s.conn_id) || conn.awaiting_fd != s.fd
+			|| (env.watches[s.fd].active && env.iou_waits(s.fd, conn)) {
+			continue // released since, or it does not wait there, or waits anew
 		}
 		iou_inflight_add(env.worker, 1) // until what it owes is counted by its send
 		iou_unpark(env.worker, mut *conn)
