@@ -62,7 +62,7 @@ fn (l &IouLife) accepted(fd int) bool {
 		|| unsafe { C.memcmp(&name[0], &l.listen_name[0], l.listen_len) } != 0 {
 		return false
 	}
-	mut kind := i32(0)
+	mut kind := i32(C.SOCK_STREAM) // as is if fd was closed just now
 	mut listening := i32(0)
 	mut n := u32(4)
 	C.getsockopt(fd, C.SOL_SOCKET, C.SO_TYPE, &kind, &n)
