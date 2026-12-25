@@ -255,10 +255,11 @@ pipelining are family-agnostic. What changed:
    every backend. Shutdown works unchanged: `shutdown(SHUT_RDWR)` on a UDS
    listener wakes `epoll_wait` with `EPOLLIN|EPOLLHUP`, and `accept()` then
    fails `EAGAIN` (TCP fails `EINVAL` instead) — which the acceptor already
-   reads as "backlog drained". `Server.shutdown` closes the listener right
-   after `shutdown(2)`, dropping it from the epoll set, so the acceptor goes
-   quiet: 0 ms of CPU in the 2 s after shutdown, TCP and UDS alike (measured
-   2026-10, Linux 7.1, epoll and io_uring). The one family
+   reads as "backlog drained". The epoll acceptor stops on that `EPOLLHUP`
+   and closes the listener itself (#163; on kqueue `Server.shutdown` closes
+   it right after `shutdown(2)`), so it goes quiet: 0 ms of CPU in the 2 s
+   after shutdown, TCP and UDS alike (measured 2026-10, Linux 7.1, epoll and
+   io_uring). The one family
    branch epoll did grow came later and off the accept path: the idle reaper's
    leftover-fd check (`PlainState.leftover_fd`, #151) recognises a socket
    accepted on the listener by its local address, which for UDS means
@@ -271,8 +272,9 @@ pipelining are family-agnostic. What changed:
    examples' documented handling of a failed `getpeername`). `local_port`
    returns `-1` the same way. The UDS-native replacement for IP identity is
    `socket.peer_cred` (§6).
-6. **Lifecycle**: `Server.shutdown` unlinks the socket file after the drain;
-   the unlink-before-bind (item 1) covers non-graceful exits. `bind()` creates
+6. **Lifecycle**: `Server.shutdown` unlinks the socket file before it closes
+   the listener, so the path is free for the next server from then on; the
+   unlink-before-bind (item 1) covers non-graceful exits. `bind()` creates
    the file as `0777 & ~umask` and there is no `unix_socket_mode` option:
    set a restrictive umask before `new_server`, or — portable, and what §6
    recommends anyway — gate access with the socket's directory.
