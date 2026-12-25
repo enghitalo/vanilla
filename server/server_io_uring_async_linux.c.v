@@ -15,16 +15,12 @@ module server
 // construction (every poll SQE is queued from a continuation running inside the
 // CQE dispatch).
 //
-// The key difference from the epoll runtime: a PARKED connection has no recv and
-// no send in flight. Without a recv the pool slot cannot be freed under a stale
-// CQE, and responses produced before or at the park are HELD in response_buffer
-// until it ends, because an in-flight send captures a raw data pointer, which a
-// resume that appends to the buffer (and thereby reallocates it) would dangle.
-// The latency cost is bounded by the watch (one DB round-trip); epoll's
-// stream-as-you-go on .suspend (SSE over async) is left for later. The one
-// operation a parked connection does have is a poll for its client's hangup,
-// which touches no buffer: see server_io_uring_park_linux.c.v, which also has
-// the park deadlines (Limits.park_timeout_ms, watch_fd_deadline).
+// The key difference from the epoll runtime: a PARKED connection has no recv in
+// flight, so that its pool slot cannot be freed under a stale CQE. It has two
+// operations at most: the send of what was written before or at the park
+// (server_io_uring_stream_linux.c.v), and a poll for its client's hangup, which
+// touches no buffer (server_io_uring_park_linux.c.v, which also has the park
+// deadlines: Limits.park_timeout_ms, watch_fd_deadline).
 //
 // Whatever ends a park early (the client left, its deadline passed, the handler
 // rejected it) leaves the reply still due on a caller-owned fd to a tombstone,
@@ -58,9 +54,9 @@ const iou_kcmp_file = 0
 const iou_watch_table_min = 1024
 
 // iou_park parks conn on the watched ext_fd (awaiting_fd), and iou_unpark
-// takes it off: the io_uring twin of the epoll park_conn / unpark_conn. A
-// parked connection has no send posted, which is what this worker's
-// in-flight counter otherwise counts, so the park itself holds one count
+// takes it off: the io_uring twin of the epoll park_conn / unpark_conn. This
+// worker's in-flight counter otherwise counts the sends that are posted, and a
+// parked request need not have one, so the park itself holds one count
 // until the connection resumes (or is released: iou_release). Then
 // Server.shutdown() waits for parked requests too. Only the transition
 // counts, so a continuation that re-parks is not counted twice. Out of line:
@@ -777,10 +773,8 @@ fn iou_event_loop(mut env IouEnv, client_fd int, conn_id u64) core.EventLoop {
 // contract. CALLER CONTRACT: env.cur_conn must be the connection being drained
 // (register reads it to identify the parker).
 //
-// Responses produced before a park are HELD (not flushed) — see the module
-// comment: a parked connection must have no in-flight send, because a later
-// resume appends to response_buffer and an append can reallocate it under a
-// send's captured pointer. The caller flushes iff the burst ends unparked.
+// The caller flushes what was appended: iou_send_parked if the burst ends
+// parked.
 @[direct_array_access; manualfree]
 fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limits) {
 	mut pos := 0
@@ -839,10 +833,9 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 					// condition stops the drain).
 					conn.close_after_send = true
 				} else {
-					// Park: no client op will be armed until the watch resumes. Clear
+					// Park: no recv will be armed until the watch resumes. Clear
 					// the read deadline — nothing is mid-read, and the sweep must not
-					// shut a parked connection down as a slow reader (a shutdown with
-					// no op in flight would produce no CQE either). `idle` is already
+					// shut a parked connection down as a slow reader. `idle` is already
 					// false: this request's first byte cleared it.
 					iou_park(env.worker, mut conn, event_loop.last_watched, event_loop.timeout_ms)
 					conn.read_deadline = 0
@@ -868,9 +861,10 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 	core.set_queue_buf_allowed(false)
 	if pend != unsafe { nil } {
 		// A sole borrowed response of an UNPARKED, still-open burst is sent DIRECTLY
-		// from the borrowed buffer. If the burst parked (flush deferred to resume) or
-		// anything else is pending, copy it in order instead — the write-completion
-		// path handles send_buf and response_buffer as alternatives, never both.
+		// from the borrowed buffer. If the burst parked (iou_send_parked sends from
+		// response_buffer) or anything else is pending, copy it in order instead — the
+		// write-completion path handles send_buf and response_buffer as alternatives,
+		// never both.
 		if conn.response_buffer.len == 0 && conn.awaiting_fd < 0 && !conn.close_after_send {
 			conn.send_buf = pend
 			conn.send_total = int(pend_len)
@@ -969,7 +963,13 @@ fn iou_finish_resume(mut env IouEnv, mut conn io_uring.Connection, limits Limits
 		iou_drain_requests(mut env, mut conn, limits)
 	}
 	if conn.awaiting_fd >= 0 {
+		if conn.response_buffer.len > 0 {
+			iou_send_parked(mut env, mut conn, limits, active_conns)
+		}
 		return
+	}
+	if conn.out_buf.len > 0 {
+		return // the send of what it wrote while parked goes first, and comes back here
 	}
 	if conn.send_buf != unsafe { nil } || conn.response_buffer.len > conn.bytes_sent {
 		if !iou_flush_response(worker, mut conn, limits) {
@@ -980,7 +980,7 @@ fn iou_finish_resume(mut env IouEnv, mut conn io_uring.Connection, limits Limits
 	}
 	if conn.close_after_send {
 		// .close resume (or an error) with nothing pending to send — drop directly;
-		// a parked connection has no in-flight op, so releasing here is safe.
+		// it has no transfer in flight, so releasing here is safe.
 		iou_release_closing(worker, mut conn, active_conns, limits.max_connections > 0)
 		return
 	}
@@ -1082,10 +1082,11 @@ fn iou_resume_step(mut env IouEnv, mut conn io_uring.Connection, step core.Step,
 				iou_finish_resume(mut env, mut conn, limits, active_conns)
 			} else {
 				// Multi-step chain: register already queued a fresh oneshot poll.
-				// Stay parked; bytes (if any) stay HELD — no send while parked (see
-				// module comment; epoll's stream-as-you-go on .suspend is a
-				// follow-up here).
+				// Stay parked, and send what it appended.
 				iou_park(env.worker, mut conn, last_watched, timeout_ms)
+				if conn.response_buffer.len > 0 {
+					iou_send_parked(mut env, mut conn, limits, active_conns)
+				}
 			}
 		}
 		.close {
@@ -1328,6 +1329,9 @@ fn drain_pipelined_iou(mut env IouEnv, ext_fd int, ready_err bool, limits Limits
 						continue
 					}
 					iou_park(env.worker, mut *conn, stepped, event_loop.timeout_ms)
+					if conn.response_buffer.len > 0 {
+						iou_send_parked(mut env, mut *conn, limits, active_conns)
+					}
 					continue
 				}
 				// Front query not ready yet. The continuation re-armed ext_fd in place
@@ -1339,6 +1343,9 @@ fn drain_pipelined_iou(mut env IouEnv, ext_fd int, ready_err bool, limits Limits
 					env.iou_queue_poll(ext_fd, env.watches[ext_fd].mask)
 				}
 				iou_park(env.worker, mut *conn, ext_fd, event_loop.timeout_ms)
+				if conn.response_buffer.len > 0 {
+					iou_send_parked(mut env, mut *conn, limits, active_conns)
+				}
 				break
 			}
 			.close {
