@@ -1,6 +1,6 @@
 module main
 
-// Where a stream cannot be kept (a backend without takeover, io_uring; or a tcc
+// Where a stream cannot be kept (a backend without server push, io_uring; or a tcc
 // build), a live server answers GET /events with 501 and closes,
 // POST /broadcast still answers 200, and nothing breaks. This runs on every
 // OS lane: on macOS (kqueue) and Windows (IOCP) in a tcc build, on Linux on

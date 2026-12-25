@@ -1,8 +1,7 @@
 module main
 
 // End-to-end proof of the conn-mode seam (issue #136) through a real worker
-// (epoll on Linux, kqueue on macOS, IOCP on Windows: the platform's default
-// backend), on vtest: the same connection speaks HTTP/1.1 (the upgrade request), then
+// (epoll and io_uring on Linux, kqueue on macOS, IOCP on Windows), on vtest: the same connection speaks HTTP/1.1 (the upgrade request), then
 // RFC 6455 frames — including the seam's trickiest ordering, frames pipelined
 // in the SAME segment as the upgrade request. Raw bytes in scripts,
 // until-predicates over raw bytes out (WebSocket frames are not
@@ -68,15 +67,25 @@ fn hs_with_pipelined_frame() []u8 {
 const close_normal_frame = [u8(0x88), 0x02, 0x03, 0xe8]
 const close_protocol_frame = [u8(0x88), 0x02, 0x03, 0xea]
 
-fn test_websocket_echo_end_to_end() {
+fn test_websocket_echo_end_to_end() ! {
 	$if tinyc {
 		// tcc builds leave the takeover seam inert (core/takeover_slot.h), so
 		// the handshake gets a 501: nothing to drive end to end.
 		eprintln('[test] takeover is inert under tcc; skipping')
 		return
 	}
+	check_websocket_echo(unsafe { server.IOBackend(0) })! // the platform's default
+	$if linux {
+		if vtest.iouring_ready()! {
+			check_websocket_echo(.io_uring)!
+		}
+	}
+}
+
+fn check_websocket_echo(backend server.IOBackend) ! {
 	out := vtest.drive(server.ServerConfig{
-		handler: handle
+		io_multiplexing: backend
+		handler:         handle
 	}, [
 		// Conn 0 — the full choreography, one round per protocol step:
 		// handshake -> echo -> ping/pong -> close handshake -> server EOF.
@@ -129,10 +138,7 @@ fn test_websocket_echo_end_to_end() {
 			]
 			then_eof: true
 		},
-	]) or {
-		assert false, err.msg()
-		return
-	}
+	])!
 	full := out.conns[0]
 	assert full.connect_err == '', full.connect_err
 	assert !full.unmet, 'choreography ended early: ${full.raw.bytestr()}'

@@ -2954,6 +2954,21 @@ fn test_epoll_unwatched_suspend_closed() ! {
 	}
 }
 
+fn test_iouring_takeover_not_idle_reaped() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_takeover_not_idle_reaped(.io_uring, server.Limits{
+			read_timeout_ms: 300
+		})!
+		check_takeover_not_idle_reaped(.io_uring, server.Limits{
+			idle_timeout_ms: 300
+		})!
+		check_takeover_quiet_after_partial_frame(.io_uring)!
+	}
+}
+
 fn test_iouring_unwatched_suspend_closed() ! {
 	$if linux {
 		if !vtest.iouring_ready()! {

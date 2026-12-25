@@ -1,6 +1,7 @@
+// suite: one-at-a-time io_uring
 // Connection takeover (core.queue_takeover, issue #136), end to end, on the
-// two workers that hand a connection over to a core.ConnHandler: epoll on
-// Linux and kqueue on macOS. The same checks run on both.
+// workers that hand a connection over to a core.ConnHandler: epoll and io_uring
+// on Linux, kqueue on macOS, IOCP on Windows. The same checks run on all of them.
 //
 // GET /up upgrades to a line protocol (tk_lines): `ping` -> `pong`, `close`
 // -> `bye` and .close, `park` waits on a pipe (.suspend), `nowatch` suspends
@@ -12,7 +13,8 @@
 // upgrades to a protocol whose one frame ends at a `!` (tk_hold). GET /upfile
 // upgrades with a body: a file region handed off with core.queue_file
 // (GET /upfilew arms a watch as well, and does not park; GET /upfull leaves
-// the send buffer at its default size, for a region of several MiB).
+// the send buffer at its default size, for a region of several MiB). GET
+// /uplarge upgrades with tk_large_len bytes behind the 101.
 //
 // What is checked, as core/takeover_slot.c.v states it:
 //   - the switching response goes out first, and what was sent behind the
@@ -20,11 +22,15 @@
 //   - a frame that arrives in pieces stays buffered until it is whole, and
 //     is never read as HTTP meanwhile (no 100 Continue for what looks like a
 //     request head);
-//   - .close sends what was appended, all of it, then closes;
+//   - .close sends what was appended, all of it, then closes, also for a
+//     client that writes all it has before it reads;
+//   - an upgrade response larger than the pending-write cap is sent, and the
+//     connection goes on;
 //   - .suspend parks: nothing reaches the ConnHandler meanwhile, and what the
 //     client sent is handed over, in order, once the continuation is done;
 //   - a FIN while parked closes at once: the watch goes, its continuation
-//     never runs, the frames before the FIN are dropped;
+//     never runs, the frames before the FIN are dropped, also when they are
+//     more than the sockets hold;
 //   - .suspend without a watch closes, after what was appended;
 //   - a bare EOF closes the connection;
 //   - an upgrade from a continuation works like one from a handler, and one
@@ -89,6 +95,9 @@ const tk_blob_len = 512 * 1024
 // handler sees the head alone.
 const tk_big_len = 2 * 1024 * 1024
 
+// What GET /uplarge puts behind its 101: above core.max_pending_write_bytes.
+const tk_large_len = 9 * 1024 * 1024
+
 // GET /plainfile's answer: below core.max_pending_write_bytes, so it alone is
 // no flood, and more than the socket takes from a client that is not reading.
 const tk_ahead_len = 6 * 1024 * 1024
@@ -151,6 +160,15 @@ fn tk_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			return .close
 		}
 		core.append_str(mut out, tk_101)
+		return .done
+	}
+	if tk_prefix(req, 'GET /uplarge ') {
+		if !core.queue_takeover(tk_lines, unsafe { nil }) {
+			core.append_str(mut out, tk_501)
+			return .close
+		}
+		core.append_str(mut out, tk_101)
+		unsafe { out.grow_len(tk_large_len) }
 		return .done
 	}
 	watching := tk_prefix(req, 'GET /upfilew ')
@@ -378,7 +396,10 @@ fn tk_config(backend server.IOBackend, limits server.Limits) server.ServerConfig
 		io_multiplexing: backend
 		handler:         tk_handler
 		workers:         1
-		limits:          limits
+		limits:          server.Limits{
+			...limits
+			max_connections: 4096 // io_uring counts its connections only for a cap
+		}
 	}
 }
 
@@ -634,6 +655,138 @@ fn check_takeover_fin_while_parked(backend server.IOBackend) ! {
 	one := u8(1)
 	wrote := C.vanilla_write(int(stdatomic.load_i64(&s.park_w)), &one, 1)
 	assert wrote < 0 && C.errno == C.EPIPE, '${backend}: the parked watch fd is still open'
+}
+
+// The same with more in front of the FIN than the sockets hold: the worker has to
+// read it to meet the FIN.
+fn check_takeover_fin_behind_many_frames(backend server.IOBackend) ! {
+	tk_reset()
+	defer {
+		tk_close_park()
+	}
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	mut c := tk_up(h.port(), '/up')!
+	defer {
+		c.close()
+	}
+	small := 16384
+	C.setsockopt(c.fd, C.SOL_SOCKET, C.SO_SNDBUF, &small, 4)
+	c.send('park\n')!
+	time.sleep(50 * time.millisecond) // parked
+	c.send('late\n'.repeat(1024 * 1024))!
+	C.shutdown(c.fd, C.SHUT_WR)
+	assert c.eof(5000), '${backend}: a parked connection whose peer left was not closed'
+	assert c.acc.len == 0, '${backend}: ${c.acc.bytestr()}'
+	assert tk_conns_until(mut h, 0, 3000) == 0
+	assert stdatomic.load_i64(&unsafe { tk }.park_runs) == 0, '${backend}: the continuation of a closed park ran'
+}
+
+// Many frames sent while the connection is parked, more behind them while the
+// ConnHandler takes those, and parks among them: each is answered once, in order.
+fn check_takeover_frames_across_parks(backend server.IOBackend) ! {
+	tk_reset()
+	defer {
+		tk_close_park()
+	}
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	mut c := tk_up(h.port(), '/up')!
+	defer {
+		c.close()
+	}
+	s := unsafe { tk }
+	one := u8(1)
+	mut want := []u8{}
+	mut n := 0
+	for round in 0 .. 20 {
+		mut frames := []u8{}
+		core.append_str(mut frames, 'park\n')
+		core.append_str(mut want, 'resumed\n')
+		for _ in 0 .. 1500 {
+			line := 'line ${n} ' + 'x'.repeat(n % 41)
+			core.append_str(mut frames, line + '\n')
+			core.append_str(mut want, 'echo:' + line + '\n')
+			n++
+		}
+		runs := stdatomic.load_i64(&s.park_runs)
+		assert runs == round
+		// Cut anywhere: a line arrives in two pieces.
+		cut := frames.len - 700 - round * 13
+		c.send(frames[..cut].bytestr())!
+		for _ in 0 .. 3000 {
+			if stdatomic.load_i64(&s.park_w) >= 0 {
+				break
+			}
+			time.sleep(time.millisecond)
+		}
+		w := int(stdatomic.load_i64(&s.park_w))
+		assert w >= 0, '${backend}: round ${round} did not park'
+		if round % 2 == 0 {
+			time.sleep(5 * time.millisecond) // the frames are in
+		}
+		stdatomic.store_i64(&s.park_w, -1)
+		assert C.vanilla_write(w, &one, 1) == 1
+		C.close(w)
+		c.send(frames[cut..].bytestr())!
+		last := 'echo:line ${n - 1} ' + 'x'.repeat((n - 1) % 41) + '\n'
+		assert c.until(last, 5000), '${backend}: round ${round}: ${c.acc.len} bytes of ${want.len}'
+	}
+	assert c.acc == want, '${backend}: the answers are not those of the frames, in order'
+}
+
+// A .close behind what the socket cannot take at once, for a client that writes
+// 16 MiB before it reads: the worker reads on, and the client gets all of it.
+fn check_takeover_close_reads_on(backend server.IOBackend) ! {
+	tk_reset()
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	mut c := tk_up(h.port(), '/up')!
+	defer {
+		c.close()
+	}
+	c.send('blob\n')!
+	c.send('never\n'.repeat(16 * 1024 * 1024 / 6))!
+	assert c.eof(10_000), '${backend}: the connection did not close'
+	assert c.acc.len == tk_blob_len, '${backend}: ${c.acc.len} of ${tk_blob_len} bytes before the close'
+	assert tk_conns_until(mut h, 0, 3000) == 0
+}
+
+// The upgrade response's own size is no flood.
+fn check_takeover_large_upgrade(backend server.IOBackend) ! {
+	tk_reset()
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	mut c := tk_dial(h.port())!
+	defer {
+		c.close()
+	}
+	c.send('GET /uplarge HTTP/1.1\r\nHost: x\r\n\r\nping\n')!
+	total := tk_101.len + tk_large_len + 'pong\n'.len
+	mut buf := [65536]u8{}
+	deadline := time.sys_mono_now() + 10 * u64(time.second)
+	for c.acc.len < total && time.sys_mono_now() < deadline {
+		n := C.vanilla_recv(c.fd, &buf[0], 65536, tk_msg_dontwait)
+		if n > 0 {
+			unsafe { c.acc.push_many(&buf[0], n) }
+		} else if n == 0 {
+			break
+		} else {
+			time.sleep(time.millisecond)
+		}
+	}
+	assert c.acc.len == total, '${backend}: ${c.acc.len} of ${total} bytes'
+	c.acc.clear()
+	c.send('ping\n')!
+	assert c.until('pong\n', 3000), '${backend}: closed after its upgrade'
 }
 
 // .suspend without a watch: nothing would resume the connection, so what was
@@ -1533,6 +1686,38 @@ fn test_epoll_takeover_fin_while_parked() ! {
 	}
 }
 
+fn test_epoll_takeover_fin_behind_many_frames() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_fin_behind_many_frames(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_frames_across_parks() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_frames_across_parks(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_close_reads_on() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_close_reads_on(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_large_upgrade() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_large_upgrade(.epoll)!
+		}
+	}
+}
+
 fn test_epoll_takeover_suspend_without_watch() ! {
 	$if linux {
 		if !tk_skip() {
@@ -1843,6 +2028,186 @@ fn test_iocp_takeover_file_behind_a_response() ! {
 	$if windows {
 		if !tk_skip() {
 			check_takeover_file_behind_a_response(.iocp)!
+		}
+	}
+}
+
+// --- io_uring (Linux) ---------------------------------------------------------
+// Without the checks of a file region that waits behind the upgrade response:
+// core.queue_file answers false there.
+
+fn test_iouring_takeover_serves_frames() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_serves_frames(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_bytes_are_not_http() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_bytes_are_not_http(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_close_backpressure() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_close_backpressure(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_park_buffers_frames() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_park_buffers_frames(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_fin_while_parked() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_fin_while_parked(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_fin_behind_many_frames() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_fin_behind_many_frames(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_frames_across_parks() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_frames_across_parks(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_close_reads_on() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_close_reads_on(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_large_upgrade() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_large_upgrade(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_suspend_without_watch() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_suspend_without_watch(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_peer_eof() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_peer_eof(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_from_continuation_and_streamed_head() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_from_continuation_and_streamed_head(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_deadlines() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_deadlines(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_frame_over_ceiling() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_frame_over_ceiling(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_queued_by_conn_handler_is_dropped() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_queued_by_conn_handler_is_dropped(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_queued_with_no_client_is_dropped() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_queued_with_no_client_is_dropped(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_watch_then_no_fd() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_watch_then_no_fd(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_request_with_fin() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_request_with_fin(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_deadline_is_per_frame() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_deadline_is_per_frame(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_flood() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_flood(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_file_with_fin() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_file_with_fin(.io_uring)!
+		}
+	}
+}
+
+fn test_iouring_takeover_happens_once() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_happens_once(.io_uring)!
 		}
 	}
 }

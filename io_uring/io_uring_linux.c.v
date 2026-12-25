@@ -87,6 +87,8 @@ pub const op_wake = u8(8)
 // op_parked_write: the send of what a parked connection has written so far
 // (prepare_parked_send).
 pub const op_parked_write = u8(9)
+// op_takeover_read: the recv of a taken-over connection (prepare_takeover_recv).
+pub const op_takeover_read = u8(10)
 
 // poll(2) event bits (asm-generic/poll.h; identical values to the epoll bits) for
 // prepare_poll masks and for decoding a poll CQE's res (which carries the RETURNED
@@ -735,6 +737,17 @@ pub mut:
 	// out_waiting is how much response_buffer already held, behind that send, when
 	// the request last parked.
 	out_waiting int
+
+	// The ConnHandler the connection was handed over to, nil while it speaks
+	// HTTP/1.1, and its state (core.queue_takeover). The handler's type is
+	// core's, which this module does not know.
+	takeover       voidptr
+	takeover_state voidptr
+	// The recv of a taken-over connection is in flight, maybe beside a send.
+	recv_armed bool
+	// Where the bytes its ConnHandler has not consumed begin in read_buf: they do
+	// not move while that recv is in flight.
+	read_head int
 }
 
 // ParkTimer is one armed park deadline (the server's iou_arm_park_timer): when
@@ -842,6 +855,7 @@ pub fn pool_acquire(mut w Worker, fd int) &Connection {
 	// high-water concurrency, not max_conn_per_worker (which would be 768 MiB).
 	if unsafe { c.read_buf.data == nil } {
 		c.read_buf = []u8{len: 0, cap: read_buf_cap}
+		free_outgrown(mut c.read_buf)
 	} else {
 		unsafe {
 			c.read_buf.len = 0
@@ -849,6 +863,7 @@ pub fn pool_acquire(mut w Worker, fd int) &Connection {
 	}
 	if unsafe { c.response_buffer.data == nil } {
 		c.response_buffer = []u8{len: 0, cap: write_buf_cap}
+		free_outgrown(mut c.response_buffer)
 	} else {
 		unsafe {
 			c.response_buffer.len = 0
@@ -867,6 +882,15 @@ pub fn pool_acquire(mut w Worker, fd int) &Connection {
 	// io_uring static/upload high-conn collapse — was therefore inert; that collapse is
 	// not GC scanning and is still under investigation. PR #60 removed it.)
 	return c
+}
+
+// free_outgrown has buf free the block that it outgrows; without a collector V
+// otherwise leaves it behind, for each connection.
+@[inline]
+fn free_outgrown(mut buf []u8) {
+	$if !gcboehm ? {
+		unsafe { buf.flags.set(.noslices) }
+	}
 }
 
 // pool_release closes the fd, frees the connection's buffers and returns its
@@ -902,6 +926,11 @@ pub fn pool_release(mut w Worker, mut c Connection) {
 	}
 	if c.out_buf.cap > 0 {
 		pool_drop_out_buf(mut c)
+	}
+	if c.takeover != unsafe { nil } {
+		c.takeover = unsafe { nil }
+		c.takeover_state = unsafe { nil }
+		c.read_head = 0
 	}
 	c.bytes_sent = 0
 	c.close_after_send = false
@@ -1069,6 +1098,28 @@ pub fn prepare_recv(ring &Ring, mut c Connection) bool {
 	return true
 }
 
+// prepare_takeover_recv posts the recv of a taken-over connection, whose read_buf
+// has room, with a completion of its own (op_takeover_read). Nothing may touch
+// read_buf until that. Returns false if the SQ stays full.
+@[direct_array_access]
+pub fn prepare_takeover_recv(ring &Ring, mut c Connection) bool {
+	sqe := next_sqe(ring)
+	if unsafe { sqe == nil } {
+		return false
+	}
+	unsafe {
+		*sqe = Sqe{
+			opcode:    ioring_op_recv
+			fd:        c.fd
+			addr:      u64(&u8(c.read_buf.data) + c.read_buf.len)
+			len:       u32(c.read_buf.cap - c.read_buf.len)
+			user_data: encode_user_data(op_takeover_read, &c)
+		}
+	}
+	c.recv_armed = true
+	return true
+}
+
 // prepare_recv_n posts a recv of at most `n` bytes into read_buf's BASE buffer
 // (offset 0), used by the large-body drain to consume and DISCARD the body. It
 // never grows read_buf and never appends: read_buf.len stays 0 throughout the
@@ -1131,9 +1182,7 @@ pub fn prepare_parked_send(ring &Ring, mut c Connection) bool {
 	swap_out_buf(mut c)
 	$if !gcboehm ? {
 		if c.response_buffer.cap == 0 {
-			// Its blocks are freed as it outgrows them; without a collector V
-			// otherwise leaves them behind, for each connection.
-			unsafe { c.response_buffer.flags.set(.noslices) }
+			free_outgrown(mut c.response_buffer)
 		}
 	}
 	c.out_sent = 0

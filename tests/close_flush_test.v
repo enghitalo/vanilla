@@ -18,8 +18,8 @@
 // SO_SNDBUF is pinned to 4 KiB, so the first send() returns EAGAIN long before
 // they are out. Takeover is inert under tcc (#173): that check runs with gcc,
 // as CI does. io_uring runs the checks for the paths this change touches on
-// it (its resume arms, and the closing release that drains unread input): its
-// rings leak across servers in one process (#153), so it keeps to five. The
+// it (its resume arms, the closing release that drains unread input, and the
+// .close of a taken-over connection). The
 // poll reactor (-d vanilla_poll; no watches, no takeover) runs every check
 // that needs neither (vanilla#275):
 //
@@ -834,6 +834,19 @@ fn test_epoll_takeover_close_backpressure() ! {
 }
 
 // --- io_uring ----------------------------------------------------------------------
+
+fn test_iouring_takeover_close_backpressure() ! {
+	$if linux {
+		$if tinyc {
+			eprintln('[test] takeover is inert under tcc; skipping')
+			return
+		}
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_takeover_close_backpressure(.io_uring)!
+	}
+}
 
 fn test_iouring_resume_close() ! {
 	$if linux {

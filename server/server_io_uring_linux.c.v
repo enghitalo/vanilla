@@ -264,7 +264,8 @@ fn maybe_pin_worker(cpu int) {
 // everything queued during the previous drain. Each connection has exactly one
 // op in flight at a time (recv → send → recv …), so its buffers are never
 // touched by two operations concurrently. (A parked connection may be written to
-// while it sends, and has a buffer for each: server_io_uring_stream_linux.c.v.)
+// while it sends, and has a buffer for each: server_io_uring_stream_linux.c.v. A
+// taken-over one reads and sends at once: server_io_uring_takeover_linux.c.v.)
 
 // iou_conn_ids is where every io_uring worker of every server in the process
 // takes its connection identities (core.EventLoop.conn_id), a block at a time:
@@ -452,13 +453,12 @@ fn handle_io_uring_read(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env IouE
 	// raw response to response_buffer and compacting the partial leftover. The
 	// drain PARKS the connection at the first .suspend.
 	env.cur_conn = conn
-	iou_drain_requests(mut env, mut *conn, limits)
-	if conn.awaiting_fd >= 0 {
+	if iou_drain_requests(mut env, mut *conn, limits) {
 		// Parked: send what is answered, and arm no recv — the op_poll completion
 		// on awaiting_fd resumes this connection (iou_finish_resume then flushes /
-		// re-arms). See the runtime module comment for the invariant.
-		if conn.response_buffer.len > 0 {
-			iou_send_parked(mut env, mut *conn, limits, active_conns)
+		// re-arms). See the runtime module comment for the invariant. Or taken over.
+		if conn.response_buffer.len > 0 || conn.takeover != unsafe { nil } {
+			iou_after_burst(mut env, mut *conn, limits, active_conns)
 		}
 		return
 	}
@@ -613,11 +613,8 @@ fn handle_io_uring_write(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 	// them now instead of arming a recv that would wait for bytes that never come.
 	if conn.read_buf.len > 0 {
 		env.cur_conn = conn
-		iou_drain_requests(mut env, mut *conn, limits)
-		if conn.awaiting_fd >= 0 {
-			if conn.response_buffer.len > 0 {
-				iou_send_parked(mut env, mut *conn, limits, active_conns)
-			}
+		if iou_drain_requests(mut env, mut *conn, limits) {
+			iou_after_burst(mut env, mut *conn, limits, active_conns)
 			return
 		}
 		if conn.send_buf != unsafe { nil } || conn.response_buffer.len > conn.bytes_sent {
@@ -656,6 +653,9 @@ fn dispatch_io_uring_cqe(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 		io_uring.op_parked_write {
 			handle_io_uring_parked_write(cqe, mut env, limits, active_conns)
 		}
+		io_uring.op_takeover_read {
+			handle_io_uring_takeover_read(cqe, mut env, limits, active_conns)
+		}
 		io_uring.op_hangup {
 			handle_io_uring_hangup(cqe, mut env, limits, active_conns)
 		}
@@ -674,7 +674,7 @@ fn dispatch_io_uring_cqe(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 
 // iou_sweep_timeouts half-closes every connection whose read (including idle) OR
 // write deadline passed before `now` — silently: io_uring sends no 408. It calls
-// shutdown(2) (NOT close): the connection still has its single recv/send in
+// shutdown(2) (NOT close): the connection still has a recv or a send in
 // flight, so closing here would free the pool slot while a completion is still
 // pending — and a fresh accept could reuse that slot under the stale CQE.
 // shutdown makes the in-flight op complete with an error/EOF, and
@@ -690,9 +690,9 @@ fn iou_sweep_timeouts(worker &io_uring.Worker, now u64) {
 		if unsafe { c.owner == nil } {
 			continue // free slot
 		}
-		// A connection has at most one direction in flight at a time, so the two
-		// deadlines never both fire on the same slot; clear whichever did so we
-		// don't shut it down again before its CQE lands.
+		// Clear the one that fired, so we don't shut the socket down again before
+		// the CQE lands. One is enough: the shutdown ends both directions, which a
+		// taken-over connection may have in flight at once.
 		if c.read_deadline > 0 && now > c.read_deadline {
 			C.shutdown(c.fd, C.SHUT_RDWR)
 			c.read_deadline = 0
@@ -721,6 +721,7 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 	// per-connection write buffer (which otherwise grows to the asset size and is
 	// freed on release — per-request memcpy + realloc churn at high conn counts).
 	core.enable_queue_buf()
+	core.enable_takeover()
 	io_uring.pool_init(mut worker)
 	// Resolve the keep-alive idle budget once (iou_arm_recv reads it per arm).
 	worker.idle_ns = u64(limits.idle_ms()) * 1_000_000
