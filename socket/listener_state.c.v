@@ -51,7 +51,9 @@ fn file_id(path string) [2]u64 {
 // inode of a closed socket's, so the comparison says something only while the
 // listener is open, and is the server's. If its number was lost the file stays,
 // for the next bind to remove. On Windows, with no inode to compare, the file of
-// the server that took the path is removed too.
+// the server that took the path is removed too. So is that of one that takes it
+// between the comparison and the unlink, microseconds: only a lock file would
+// tell.
 pub fn (l &Listeners) unlink_path() {
 	if l.path != '' && listener_id(l.fds[0]) == l.ids[0] && file_id(l.path) == l.file {
 		unlink_socket_path(l.path)

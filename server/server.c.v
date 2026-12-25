@@ -138,7 +138,8 @@ pub fn (s &Server) push_stats() PushStats {
 // connections); otherwise call shutdown(), which drains first.
 //
 // When it returns, the listener is closed and its number free, and so is its
-// unix_socket_path: whatever the grace, it waits for that close, microseconds.
+// unix_socket_path, unless another server took that: whatever the grace, it
+// waits for that close, microseconds.
 // But when the acceptor is held (by after_server_start, for one, or on io_uring
 // and poll, whose workers accept, by requests that came before), it waits a
 // second and returns; the listener, which refuses clients by then, is closed

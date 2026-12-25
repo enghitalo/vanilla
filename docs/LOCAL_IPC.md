@@ -267,7 +267,8 @@ pipelining are family-agnostic. What changed:
    unlink-before-bind (item 1) covers non-graceful exits. A server that ends
    after another has bound the path leaves the other's file there, so in a
    rolling restart the new one can come up first (#481; not on Windows, where
-   the old one still removes it). `bind()` creates
+   the old one still removes it). One whose listener was closed behind its
+   back leaves its file, for the next bind. `bind()` creates
    the file as `0777 & ~umask` and there is no `unix_socket_mode` option:
    set a restrictive umask before `new_server`, or — portable, and what §6
    recommends anyway — gate access with the socket's directory.
