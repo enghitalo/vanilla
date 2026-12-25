@@ -34,7 +34,9 @@
 // A continuation answers `N:B` with the byte B that it read (`m`: it answers
 // and waits on; `v`: it waits on, on another pipe; `k`: it cancels the wait
 // N+1; `e`: it closes its pipe, and makes the wait N+1 on one that takes the
-// number; `w`: it tries to park its connection; `q`: it closes the connection), or `N!` when its deadline passed.
+// number; `w`: it tries to park its connection; `q`: it closes the connection;
+// `g`: it closes the pipe of the wait N+1 under it, makes the wait N+2 on one
+// that takes the number, and waits on), or `N!` when its deadline passed.
 //
 // What is checked:
 //   - the connection keeps reading while its waits are open, and each is
@@ -66,6 +68,7 @@ import vtest
 
 fn C.pipe(fds &i32) int
 fn C.close(fd int) int
+fn C.dup2(from int, to int) int
 fn C.fcntl(fd int, cmd int, arg int) int
 fn C.signal(sig int, handler voidptr) voidptr
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
@@ -245,6 +248,21 @@ fn sw_wake(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload voidp
 		)
 		return .done
 	}
+	if b == `g` {
+		old := s.waits[w.n + 1].r
+		mut next := unsafe { &s.waits[w.n + 2] }
+		sw_pipe_at(mut next, old)
+		if !event_loop.watch_fd_stream(old, .readable, sw_wake, voidptr(next)) {
+			stdatomic.add_i64(&s.bad, 1)
+		}
+		stdatomic.add_i64(&s.accepted, 1)
+		if !event_loop.watch_fd_stream(ready_fd, .readable, sw_wake, watch_payload,
+			persistent: w.shared
+		) {
+			stdatomic.add_i64(&s.bad, 1)
+		}
+		return .done
+	}
 	if b == `v` {
 		if !w.shared {
 			C.close(ready_fd)
@@ -263,14 +281,13 @@ fn sw_wake(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload voidp
 			stdatomic.add_i64(&s.bad, 1)
 		}
 	}
-	if !w.shared {
+	if !w.shared && b != `e` {
 		C.close(ready_fd)
 	}
 	if b == `e` {
 		mut next := unsafe { &s.waits[w.n + 1] }
-		sw_pipe(mut next)
-		if next.r != ready_fd
-			|| !event_loop.watch_fd_stream(next.r, .readable, sw_wake, voidptr(next)) {
+		sw_pipe_at(mut next, ready_fd)
+		if !event_loop.watch_fd_stream(next.r, .readable, sw_wake, voidptr(next)) {
 			stdatomic.add_i64(&s.bad, 1)
 		}
 		stdatomic.add_i64(&s.accepted, 1)
@@ -288,6 +305,15 @@ fn sw_pipe(mut w SwWait) {
 	stdatomic.store_i64(&w.w, i64(fds[1]))
 }
 
+// sw_pipe_at is sw_pipe with the read end on `fd`, whose file it closes. In one
+// step: the number of a fd that is just closed may go to another thread's.
+fn sw_pipe_at(mut w SwWait, fd int) {
+	sw_pipe(mut w)
+	assert C.dup2(w.r, fd) == fd
+	C.close(w.r)
+	w.r = fd
+}
+
 // sw_arm makes the wait of one command and answers whether it was accepted.
 fn sw_arm(cmd u8, n int, mut out []u8, mut event_loop core.EventLoop) {
 	mut s := unsafe { sw }
@@ -295,7 +321,9 @@ fn sw_arm(cmd u8, n int, mut out []u8, mut event_loop core.EventLoop) {
 	w.shared = cmd in [`s`, `t`, `r`, `z`]
 	w.again = cmd == `r`
 	mut fd := int(stdatomic.load_i64(&s.pool_r))
-	if !w.shared {
+	if cmd == `b` {
+		fd = w.r // has its pipe already
+	} else if !w.shared {
 		sw_pipe(mut w)
 		fd = w.r
 	}
@@ -347,11 +375,9 @@ fn sw_lines(buf []u8, mut out []u8, client_fd int, _takeover_state voidptr, _wor
 			}
 			`b` {
 				mut s := unsafe { sw }
-				C.close(s.waits[n].r)
-				sw_arm(`o`, n + 1, mut out, mut event_loop)
-				if s.waits[n + 1].r != s.waits[n].r {
-					stdatomic.add_i64(&s.bad, 1) // the number was not taken
-				}
+				mut next := unsafe { &s.waits[n + 1] }
+				sw_pipe_at(mut next, s.waits[n].r)
+				sw_arm(cmd, n + 1, mut out, mut event_loop)
 			}
 			`j` {
 				mut s := unsafe { sw }
@@ -370,15 +396,12 @@ fn sw_lines(buf []u8, mut out []u8, client_fd int, _takeover_state voidptr, _wor
 			`z` {
 				mut s := unsafe { sw }
 				old := int(stdatomic.load_i64(&s.pool_r))
-				C.close(old)
 				C.close(int(stdatomic.load_i64(&s.pool_w)))
 				mut fds := [2]i32{}
 				C.pipe(&fds[0])
 				C.fcntl(int(fds[0]), C.F_SETFL, C.O_NONBLOCK)
-				if int(fds[0]) != old {
-					stdatomic.add_i64(&s.bad, 1) // the number was not taken
-				}
-				stdatomic.store_i64(&s.pool_r, i64(fds[0]))
+				assert C.dup2(int(fds[0]), old) == old // see sw_pipe_at
+				C.close(int(fds[0]))
 				stdatomic.store_i64(&s.pool_w, i64(fds[1]))
 				sw_arm(cmd, n, mut out, mut event_loop)
 			}
@@ -1229,14 +1252,42 @@ fn sw_all(backend server.IOBackend) ! {
 	check_shutdown_waits(backend)!
 }
 
+// A connection about to close, for a fd closed under one of its waits, has read
+// half a reply on the shared fd. The other half is not the next wait's.
+fn check_half_a_reply_of_a_connection_on_a_closed_fd(backend server.IOBackend) ! {
+	mut h := sw_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { sw }
+	half := sw_open(mut h, 's0\no1\n', 2)!
+	other := sw_open(mut h, 's5\n', 1)!
+	assert sw_reply(`g`)
+	h.wait(half, fn (_ []u8) bool {
+		return false // until the server closes
+	})!
+	assert sw_until(&s.cancelled, 2) // the waits 1 and 2
+	assert sw_reply(`a`)
+	assert sw_reply(`b`)
+	o := h.wait(other, vtest.count('5:', 1))!
+	assert sw_after(o).contains('5:b\n'), '${backend}: the wait 5 got ${sw_after(o)}'
+	assert sw_until(&s.orphaned, 1)
+	sw_balanced(backend)
+}
+
+fn test_epoll_a_connection_on_a_closed_fd() ! {
+	$if linux && !tinyc {
+		check_a_connection_on_a_closed_fd(.epoll)!
+		check_half_a_reply_of_a_connection_on_a_closed_fd(.epoll)!
+	}
+}
+
 fn test_epoll_stream_watches() ! {
 	$if linux {
 		sw_all(.epoll)!
 	}
 }
 
-// Kqueue only: epoll gives the wait 0 a second last call, and the wait 4 its own
-// after the connection's .closed.
 fn test_kqueue_a_connection_on_a_closed_fd() ! {
 	$if macos && !tinyc {
 		check_a_connection_on_a_closed_fd(.kqueue)!

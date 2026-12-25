@@ -478,7 +478,8 @@ fn (mut r Reactor) reactor_clear(ext_fd int) {
 // its draining run (no reply can come), and a request parked there is
 // closed, as nothing can resume it (on_park_timeout closes a park that lost
 // its watch the same way). Out of line: only an app that closes a watched fd
-// gets here.
+// gets here. The waits first: a connection may be parked there too, and closes
+// after its waits' last calls (#462).
 @[direct_array_access; noinline]
 fn (mut r Reactor) retire_stale(epoll_fd int, fd int) {
 	if r.st != unsafe { nil } {
@@ -488,7 +489,10 @@ fn (mut r Reactor) retire_stale(epoll_fd int, fd int) {
 		for i in 0 .. r.watches[fd].queue.len {
 			if r.watches[fd].queue[i].stream {
 				r.strand_wait(r.watches[fd].queue[i])
-			} else if !r.watches[fd].queue[i].dead {
+			}
+		}
+		for i in 0 .. r.watches[fd].queue.len {
+			if !r.watches[fd].queue[i].stream && !r.watches[fd].queue[i].dead {
 				r.close_stranded(epoll_fd, fd, r.watches[fd].queue[i].client_fd)
 			}
 		}
