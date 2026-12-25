@@ -51,7 +51,7 @@ fn wsa_unix_error(fd int, step string, path string) IError {
 
 // unlink_socket_path removes a socket file, ignoring errors (the path may
 // never have existed). Called before bind (a socket file left by a previous
-// run would make it fail with WSAEADDRINUSE) and after shutdown.
+// run would make it fail with WSAEADDRINUSE) and as the server stops.
 pub fn unlink_socket_path(path string) {
 	C._wremove(path.to_wide())
 }

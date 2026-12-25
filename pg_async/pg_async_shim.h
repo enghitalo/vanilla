@@ -14,19 +14,12 @@
 #include <netinet/tcp.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include "../transport/transport_shim.h"
 
 // pg_async_wait polls one fd for `events` (POLLIN / POLLOUT) up to
 // timeout_ms (0 = just look): the revents, 0 on timeout, -1 on error.
 static inline int pg_async_wait(int fd, int events, int timeout_ms) {
-	struct pollfd p;
-	p.fd = fd;
-	p.events = (short)events;
-	p.revents = 0;
-	int r;
-	do {
-		r = poll(&p, 1, timeout_ms);
-	} while (r < 0 && errno == EINTR);
-	return r <= 0 ? r : p.revents;
+	return transport_poll(fd, events, timeout_ms);
 }
 
 // pg_async_gai_strerror is getaddrinfo's reason for a non-zero result.
