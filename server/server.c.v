@@ -173,9 +173,10 @@ pub fn (s &Server) push_stats() PushStats {
 // A subscribed connection (core.EventLoop.subscribe: an SSE stream, a
 // WebSocket) is not parked: its wake fn gets .shutdown, and the drain waits
 // for that delivery, not for the connection, nor for a client that is slow to
-// read what the wake fn wrote. On epoll the wake fn may ask for more: when it
-// returns .suspend, the connection is in flight until it closes. So is a wait
-// that did not park it (core.EventLoop.watch_fd_stream), while it is open.
+// read what the wake fn wrote. On epoll and kqueue the wake fn may ask for
+// more: when it returns .suspend, the connection is in flight until it closes.
+// So is a wait that did not park it (core.EventLoop.watch_fd_stream), while it
+// is open.
 //
 // The drain is PRECISE: it sums the per-worker in-flight counters and returns
 // the instant they all hit zero, so an idle server drains in ~milliseconds

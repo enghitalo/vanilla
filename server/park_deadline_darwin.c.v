@@ -10,7 +10,8 @@
 // these do not: the sweep and its clock run only when a Limits timeout is
 // set, and a per-watch deadline must hold with default Limits. So each worker
 // keeps the armed deadlines in a binary min-heap (KqWorker.timers, one entry
-// per parked connection, its index in KqConn.park_timer): arming and
+// per parked connection, its index in KqConn.park_timer, and per wait of
+// watch_fd_stream, in KqWait.timer): arming and
 // cancelling are O(log n), the earliest deadline bounds the kevent() timeout,
 // and a deadline fires within about a millisecond of its time. A worker with
 // nothing armed pays one length check per loop iteration, and reads no clock.
@@ -20,10 +21,13 @@ module server
 import kqueue
 import time
 
-// KqTimer is one armed park deadline: when it is due, and whose it is.
+// KqTimer is one armed deadline, of a park or of a watch_fd_stream wait: when
+// it is due, and whose it is.
 struct KqTimer {
 	at u64 // monotonic ns
-	fd int // the parked connection; its KqConn.park_timer is this entry's slot
+	fd int // the connection; its KqConn.park_timer (KqWait.timer) is this entry's slot
+mut:
+	wait int = -1 // which one of KqConn.streams; -1: its park
 }
 
 // arm_park_timer is park's slow path: arm (or move) cs's park deadline, as
@@ -49,12 +53,16 @@ fn (mut w KqWorker) arm_park_timer(mut cs KqConn) {
 	if ns == 0 || fd < 0 || fd >= w.conns.len || unsafe { voidptr(w.conns[fd]) != voidptr(cs) } {
 		return
 	}
-	t := KqTimer{
+	w.push_timer(KqTimer{
 		at: time.sys_mono_now() + ns
 		fd: fd
-	}
-	// Grows to the worker's high-water mark of parked requests, then reused
-	// (len only shrinks): no allocation per park once warm.
+	})
+}
+
+// push_timer puts t in the heap. It grows to the worker's high-water mark of
+// timers, then is reused (len only shrinks): no allocation per park once warm.
+@[inline]
+fn (mut w KqWorker) push_timer(t KqTimer) {
 	w.timers << t
 	w.timer_up(w.timers.len - 1, t)
 }
@@ -124,11 +132,15 @@ fn (mut w KqWorker) timer_down(start int, t KqTimer) {
 
 // timer_set stores t at slot i and tells its connection where it is. Every
 // armed entry's connection exists: close_conn ends the park, which cancels
-// its deadline, before it gives the slot up.
+// its deadline, and its waits (end_waits), before it gives the slot up.
 @[direct_array_access; inline]
 fn (mut w KqWorker) timer_set(i int, t KqTimer) {
 	w.timers[i] = t
-	w.conns[t.fd].park_timer = i
+	if t.wait < 0 {
+		w.conns[t.fd].park_timer = i
+	} else {
+		w.conns[t.fd].streams[t.wait].timer = i
+	}
 }
 
 // park_wait_ms is how long the worker may block before the earliest park
@@ -145,13 +157,21 @@ fn (w &KqWorker) park_wait_ms() int {
 }
 
 // fire_timers times out every park whose deadline is due by the batch clock,
-// earliest first (on_park_timeout). Whatever they re-arm is due later than
+// earliest first (on_park_timeout), and every wait that did not park
+// (on_wait_timeout). Whatever they re-arm is due later than
 // w.now, so the loop ends.
 @[direct_array_access]
 fn (mut w KqWorker) fire_timers() {
 	for w.timers.len > 0 && w.timers[0].at <= w.now {
 		fd := w.timers[0].fd
+		wait := w.timers[0].wait
 		mut cs := w.conns[fd]
+		if wait >= 0 {
+			cs.streams[wait].timer = -1
+			w.timer_remove(0)
+			w.on_wait_timeout(fd, mut cs, wait)
+			continue
+		}
 		cs.park_timer = -1
 		w.timer_remove(0)
 		w.on_park_timeout(fd, mut cs)

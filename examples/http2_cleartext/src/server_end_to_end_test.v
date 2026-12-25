@@ -260,9 +260,9 @@ fn test_http2_shutdown_waits_for_what_the_window_holds() ! {
 		eprintln('[test] takeover is inert under tcc; skipping')
 		return
 	}
-	$if linux {
+	$if linux || macos {
 		mut h := vtest.start(server.ServerConfig{
-			io_multiplexing: .epoll // the only backend that has it
+			io_multiplexing: unsafe { server.IOBackend(0) } // epoll, kqueue
 			handler:         handle
 			make_state:      make_worker
 		})!

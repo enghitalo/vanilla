@@ -1,6 +1,6 @@
 // vtest build: !windows
 // Waits that do not park their connection (vanilla#141): watch_fd_stream and
-// cancel_stream, on the epoll workers. The protocol here is lines, not HTTP/2:
+// cancel_stream, on the epoll and kqueue workers. The protocol here is lines, not HTTP/2:
 // what is checked is the engine's contract, as core/stream_watch.v states it.
 //
 // GET /up hands the connection over to sw_lines, which takes one command per
@@ -10,7 +10,7 @@
 //   s N — waits on the check's shared fd (persistent), as on a pooled
 //         database connection
 //   t N — the same, for at most sw_deadline_ms
-//   j N — tries the wait N on the wait N-1's own pipe
+//   j N — tries the wait N on the wait N-1's own pipe, for the other interest
 //   y N — makes the wait N, open on its own pipe, again on the shared fd
 //   z N — closes the shared fd, and makes the wait N on the new shared fd,
 //         which takes the number
@@ -18,6 +18,11 @@
 //   c N — cancels the wait N
 //   r N — as t, and its deadline makes it wait on
 //   n   — tries the fds that are refused
+//   h N — parks the connection on the wait N's own pipe; the byte that ends the
+//         park also makes the wait N there
+//   i N — parks the connection on the shared fd, where its wake fn makes the
+//         wait N a moment later, behind the park
+//   l   — keeps the worker busy for a while
 //   b N — closes the read end of the wait N's own pipe under it, and makes
 //         the wait N+1 on the pipe that takes the number
 //   f   — appends more than the client's socket takes
@@ -254,6 +259,9 @@ fn sw_wake(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload voidp
 	}
 	if b == `w` {
 		event_loop.watch_fd(int(stdatomic.load_i64(&s.pool_r)), .readable, sw_wake, watch_payload)
+		if event_loop.last_watched >= 0 {
+			stdatomic.add_i64(&s.bad, 1)
+		}
 	}
 	if !w.shared {
 		C.close(ready_fd)
@@ -347,7 +355,7 @@ fn sw_lines(buf []u8, mut out []u8, client_fd int, _takeover_state voidptr, _wor
 			}
 			`j` {
 				mut s := unsafe { sw }
-				ok := event_loop.watch_fd_stream(s.waits[n - 1].r, .readable, sw_wake,
+				ok := event_loop.watch_fd_stream(s.waits[n - 1].r, .writable, sw_wake,
 					unsafe { voidptr(&s.waits[n]) })
 				core.append_str(mut out, if ok { 'accepted\n' } else { 'refused\n' })
 			}
@@ -374,6 +382,27 @@ fn sw_lines(buf []u8, mut out []u8, client_fd int, _takeover_state voidptr, _wor
 				stdatomic.store_i64(&s.pool_w, i64(fds[1]))
 				sw_arm(cmd, n, mut out, mut event_loop)
 			}
+			`h` {
+				mut s := unsafe { sw }
+				mut w := unsafe { &s.waits[n] }
+				w.shared = false
+				sw_pipe(mut w)
+				event_loop.watch_fd(w.r, .readable, sw_hands_over, voidptr(w))
+				stdatomic.add_i64(&s.parked, 1)
+				return pos, core.Step.suspend
+			}
+			`i` {
+				mut s := unsafe { sw }
+				event_loop.subscribe(sw_event, unsafe { voidptr(&s.waits[n]) })
+				event_loop.wake_after(20)
+				event_loop.watch_fd_persistent(int(stdatomic.load_i64(&s.pool_r)), .readable,
+					sw_parked, unsafe { nil })
+				stdatomic.add_i64(&s.parked, 1)
+				return pos, core.Step.suspend
+			}
+			`l` {
+				time.sleep(100 * time.millisecond)
+			}
 			`f` {
 				for _ in 0 .. sw_flood {
 					out << u8(`.`)
@@ -395,11 +424,33 @@ fn sw_lines(buf []u8, mut out []u8, client_fd int, _takeover_state voidptr, _wor
 	return pos, core.Step.done
 }
 
-// sw_event is the connection's wake fn: it only counts the last call.
-fn sw_event(mut _out []u8, _ready_fd int, _ready_fd_error bool, _payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+// sw_hands_over is the continuation of the park of `h`: its fd goes on as a
+// wait's.
+fn sw_hands_over(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut s := unsafe { sw }
+	w := unsafe { &SwWait(watch_payload) }
+	mut b := u8(0)
+	C.vanilla_read(ready_fd, &b, 1)
+	ok := event_loop.watch_fd_stream(ready_fd, .readable, sw_wake, watch_payload)
+	if ok {
+		stdatomic.add_i64(&s.accepted, 1)
+	}
+	out << if ok { u8(`+`) } else { u8(`-`) }
+	sw_num(mut out, w.n)
+	out << u8(`\n`)
+	return .done
+}
+
+// sw_event is the connection's wake fn: it counts the last call, and makes the
+// wait of `i`.
+fn sw_event(mut out []u8, _ready_fd int, _ready_fd_error bool, payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	if event_loop.reason() == .closed {
 		mut s := unsafe { sw }
 		stdatomic.add_i64(&s.closed, 1)
+	}
+	if event_loop.reason() == .timeout {
+		w := unsafe { &SwWait(payload) }
+		sw_arm(`s`, w.n, mut out, mut event_loop)
 	}
 	return .done
 }
@@ -890,6 +941,56 @@ fn check_cancel_from_a_continuation(backend server.IOBackend) ! {
 	sw_balanced(backend)
 }
 
+// A connection that also parks: the fd of a park goes on as a wait, and a wait
+// that closes the connection ends its park.
+fn check_a_connection_that_parks_too(backend server.IOBackend) ! {
+	mut h := sw_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { sw }
+	g := sw_open(mut h, 'o0\n', 1)!
+	h.send(g, 'h1\n'.bytes(), vtest.count('+0\n', 1))!
+	assert sw_until(&s.parked, 1)
+	assert sw_answer(1, `.`)
+	h.wait(g, vtest.count('+1\n', 1))!
+	assert sw_answer(1, `a`)
+	h.wait(g, vtest.count('1:a\n', 1))!
+	h.send(g, 'h2\n'.bytes(), vtest.count('+0\n', 1))!
+	assert sw_until(&s.parked, 2)
+	assert sw_answer(0, `q`)
+	o := h.wait(g, fn (_ []u8) bool {
+		return false // until the server closes
+	})!
+	assert o.conns[0].eof
+	assert sw_after(o) == '+0\n+1\n1:a\n0:q\n', '${backend}: ${sw_after(o)}'
+	assert sw_until(&s.closed, 1)
+	assert !sw_answer(2, `a`) // the park's fd was closed
+	sw_balanced(backend)
+}
+
+// A wait made on the shared fd when that fd's event is read already, and yet to
+// be served: it comes after the one that was there.
+fn check_a_wait_made_behind_an_event(backend server.IOBackend) ! {
+	mut h := sw_start(backend)!
+	defer {
+		h.stop()
+	}
+	a := sw_open(mut h, 's0\n', 1)!
+	b := sw_open(mut h, 'o1\n', 1)!
+	h.send(a, 'l\n'.bytes(), vtest.count('+0\n', 1))!
+	time.sleep(20 * time.millisecond) // the worker is busy: what follows is one batch
+	h.send(b, 's2\n'.bytes(), vtest.count('+1\n', 1))!
+	assert sw_reply(`A`)
+	h.wait(b, vtest.count('+2\n', 1))!
+	h.wait(a, vtest.count('0:A\n', 1))!
+	assert sw_reply(`B`)
+	h.wait(b, vtest.count('2:B\n', 1))!
+	assert sw_answer(1, `a`)
+	h.wait(b, vtest.count('1:a\n', 1))!
+	sw_balanced(backend)
+}
+
 // Deadlines of several waits of one connection, one of them answered first and
 // one cancelled: the others keep theirs. One on the shared fd waits on after
 // its deadline, and still gets the reply that is its own.
@@ -943,6 +1044,36 @@ fn check_fd_closed_under_a_wait(backend server.IOBackend) ! {
 	assert sw_reply(`a`)
 	h.wait(last, vtest.count('7:a\n', 1))!
 	h.send(other, 'p\n'.bytes(), vtest.count('pong\n', 1))!
+	sw_balanced(backend)
+}
+
+// The same, for a connection with more to do with the engine: what it had open
+// there has one last call each, and that before its .closed.
+fn check_a_connection_on_a_closed_fd(backend server.IOBackend) ! {
+	mut h := sw_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { sw }
+	// It makes the wait 0 again before the worker told it that it was over.
+	g := sw_open(mut h, 's0\ns1\n', 2)!
+	h.send(g, 'z2\ns0\n'.bytes(), fn (_ []u8) bool {
+		return false // until the server closes
+	})!
+	assert sw_until(&s.cancelled, 2)
+	assert sw_reply(`a`) // the wait 2's, which nobody waits for any more
+	assert sw_until(&s.orphaned, 1)
+	sw_balanced(backend)
+	// It is parked there too, before its wait.
+	stdatomic.store_i64(&s.closed, 0)
+	parked := sw_open(mut h, 'i4\n', 1)!
+	last := sw_open(mut h, 'z5\n', 1)!
+	h.wait(parked, fn (_ []u8) bool {
+		return false
+	})!
+	assert sw_until(&s.cancelled, 3)
+	assert sw_reply(`a`)
+	h.wait(last, vtest.count('5:a\n', 1))!
 	sw_balanced(backend)
 }
 
@@ -1089,6 +1220,8 @@ fn sw_all(backend server.IOBackend) ! {
 	check_replies_that_come_together(backend)!
 	check_what_a_continuation_may_do(backend)!
 	check_cancel_from_a_continuation(backend)!
+	check_a_connection_that_parks_too(backend)!
+	check_a_wait_made_behind_an_event(backend)!
 	check_deadlines_are_each_their_own(backend)!
 	check_fd_closed_under_a_wait(backend)!
 	check_answers_behind_a_pending_write(backend)!
@@ -1102,6 +1235,22 @@ fn test_epoll_stream_watches() ! {
 	}
 }
 
+// Kqueue only: epoll gives the wait 0 a second last call, and the wait 4 its own
+// after the connection's .closed. First, as an earlier check's connections would
+// count as closed here: a kqueue worker outlives its server.
+fn test_kqueue_a_connection_on_a_closed_fd() ! {
+	$if macos && !tinyc {
+		check_a_connection_on_a_closed_fd(.kqueue)!
+	}
+}
+
+fn test_kqueue_stream_watches() ! {
+	$if macos {
+		sw_all(.kqueue)!
+	}
+}
+
+// Epoll only: the kqueue workers do not end with the server yet.
 fn test_epoll_shutdown_cancels_stream_watches() ! {
 	$if linux && !tinyc {
 		check_shutdown_cancels(.epoll)!
