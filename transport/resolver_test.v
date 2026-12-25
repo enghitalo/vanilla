@@ -522,3 +522,44 @@ fn test_a_resolvefn_never_dies_of_sigpipe() {
 	C.close(wfd)
 	C.close(f.fd)
 }
+
+// The resolver waits for its next lookup in transport_wait. A collection stops
+// every thread with signals, and each one used to start that wait over: with
+// one more often than the wait is long, the lookup never came.
+fn test_a_wait_ends_on_time_under_gc_signals() {
+	$if gcboehm ? {
+		mut fds := [2]i32{}
+		assert C.transport_pipe(&fds[0]) == 0
+		mut left := i64(1)
+		p := &left
+		collector := spawn fn [p] () {
+			for stdatomic.load_i64(p) != 0 {
+				gc_collect()
+				time.sleep(20 * time.millisecond)
+			}
+		}()
+		// Its own thread: the wait must be the one the signals interrupt.
+		waiter := spawn fn (fd int, p &i64) i64 {
+			sw := time.new_stopwatch()
+			for _ in 0 .. 3 {
+				C.transport_wait(fd, 200)
+			}
+			ms := sw.elapsed().milliseconds()
+			stdatomic.store_i64(p, 0)
+			return ms
+		}(int(fds[0]), p)
+		// A wait that never ends would hang the test: let it go after 5 s.
+		for _ in 0 .. 5000 {
+			if stdatomic.load_i64(p) == 0 {
+				break
+			}
+			time.sleep(time.millisecond)
+		}
+		stdatomic.store_i64(p, 0)
+		collector.wait()
+		ms := waiter.wait()
+		C.close(int(fds[0]))
+		C.close(int(fds[1]))
+		assert ms >= 590 && ms < 2000, 'three waits of 200 ms took ${ms} ms'
+	}
+}

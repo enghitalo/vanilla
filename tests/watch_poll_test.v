@@ -4,11 +4,16 @@
 // or given up has to be taken back. epoll replaces the registration, and is the
 // reference: each check_*(backend) runs on both.
 //
+//   * a watch made twice in one call, for reading and then for writing: once it
+//     is done and its fd closed, the peer hears of it;
+//   * a request that watched its own client's socket, went on on another fd and
+//     then closes: the client hears of it;
+//   * a watch whose fd the runtime closes at once (the call that made it did not
+//     suspend), and another request's on a new file, which gets the number before
+//     the first poll reaches the kernel: only its own readiness runs it;
 //   * a clientless watch on a number whose file the app has replaced: the old
 //     file is let go of (its peer hears of the close), and the new continuation
 //     never runs on the old file's readiness;
-//   * a watch made twice in one call, for reading and then for writing: once it
-//     is done and its fd closed, the peer hears of it;
 //   * a request parked on a fd whose number the app gave to another file: it is
 //     closed, for nothing can resume it;
 //   * a pooled fd whose queue never empties: a reply runs the continuations
@@ -21,6 +26,7 @@ import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include <unistd.h>
 #include "@VMODROOT/core/libc_shim.h"
@@ -38,11 +44,11 @@ const wq_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\
 struct Wq {
 mut:
 	fd      i64 // what the routes watch
-	fresh   i64 // the file /reopen puts under that number
+	fresh   i64 // the file /n and /r put under that number
 	parked  i64
 	old     i64 // runs of the continuation of the first watch
 	new     i64 // and of the one that followed
-	replies i64 // runs of a pooled fd's continuation
+	replies i64 // runs of the continuation that reads
 }
 
 const wq = &Wq{}
@@ -51,16 +57,36 @@ fn wq_handler(req []u8, mut out []u8, client_fd int, _ voidptr, mut event_loop c
 	mut s := unsafe { wq }
 	fd := int(stdatomic.load_i64(&s.fd))
 	match req[5] {
+		`t` { // /t: watched twice
+			event_loop.watch_fd(fd, .readable, wq_old, unsafe { nil })
+			event_loop.watch_fd(fd, .writable, wq_new, unsafe { nil })
+			return .suspend
+		}
+		`c` { // /c: its client's socket, then another fd
+			event_loop.watch_fd(client_fd, .readable, wq_old, unsafe { nil })
+			event_loop.watch_fd(fd, .readable, wq_bye, unsafe { nil })
+			stdatomic.add_i64(&s.parked, 1)
+			return .suspend
+		}
+		`d` { // /d: a watch and no park, so the runtime closes the fd
+			event_loop.watch_fd(fd, .readable, wq_old, unsafe { nil })
+		}
+		`n` { // /n: another file under the number, and a park on it
+			C.dup2(int(stdatomic.load_i64(&s.fresh)), fd)
+			event_loop.watch_fd(fd, .readable, wq_two, unsafe { nil })
+			stdatomic.add_i64(&s.parked, 1)
+			return .suspend
+		}
 		`b` { // /b: a clientless watch
 			event_loop.watch_fd_background(fd, .readable, wq_old, unsafe { nil })
 		}
-		`r` { // /r: another file under the number, and a watch on it
+		`r` { // /r: another file under the number, and a clientless watch on it
 			C.dup2(int(stdatomic.load_i64(&s.fresh)), fd)
-			event_loop.watch_fd_background(fd, .readable, wq_new, unsafe { nil })
+			event_loop.watch_fd_background(fd, .readable, wq_ran, unsafe { nil })
 		}
-		`t` { // /t: watched twice
+		`u` { // /u: a clientless watch, twice
 			event_loop.watch_fd_background(fd, .readable, wq_old, unsafe { nil })
-			event_loop.watch_fd_background(fd, .writable, wq_new, unsafe { nil })
+			event_loop.watch_fd_background(fd, .writable, wq_ran, unsafe { nil })
 		}
 		`w` { // /w: parks on it
 			event_loop.watch_fd(fd, .readable, wq_old, unsafe { nil })
@@ -84,10 +110,39 @@ fn wq_old(mut out []u8, _ int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLoo
 	return .done
 }
 
-fn wq_new(mut out []u8, _ int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLoop) core.Step {
+fn wq_new(mut out []u8, fd int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLoop) core.Step {
+	mut s := unsafe { wq }
+	stdatomic.add_i64(&s.new, 1)
+	C.close(fd)
+	core.append_str(mut out, wq_ok)
+	return .done
+}
+
+// wq_ran is wq_new of a clientless watch, whose fd the runtime closes.
+fn wq_ran(mut out []u8, _ int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLoop) core.Step {
 	mut s := unsafe { wq }
 	stdatomic.add_i64(&s.new, 1)
 	return .done
+}
+
+fn wq_bye(mut out []u8, fd int, _ bool, _ voidptr, _ voidptr, mut _ core.EventLoop) core.Step {
+	C.close(fd)
+	core.append_str(mut out, wq_ok)
+	return .close
+}
+
+// wq_two answers once it has read two bytes, one a run.
+fn wq_two(mut out []u8, fd int, _ bool, _ voidptr, _ voidptr, mut event_loop core.EventLoop) core.Step {
+	mut s := unsafe { wq }
+	stdatomic.add_i64(&s.replies, 1)
+	mut b := u8(0)
+	if C.vanilla_recv(fd, &b, 1, C.MSG_DONTWAIT) == 1 && b == `2` {
+		C.close(fd)
+		core.append_str(mut out, wq_ok)
+		return .done
+	}
+	event_loop.watch_fd(fd, .readable, wq_two, unsafe { nil })
+	return .suspend
 }
 
 fn wq_reply(mut out []u8, fd int, _ bool, _ voidptr, _ voidptr, mut event_loop core.EventLoop) core.Step {
@@ -153,6 +208,73 @@ fn wq_hears_close(peer int) bool {
 	return false
 }
 
+fn check_watched_twice_then_closed(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(peer)
+	}
+	wq_get(c, 't')!
+	assert wq_hears_close(peer), '${backend}: the fd its request closed is still open'
+	assert stdatomic.load_i64(&s.old) == 0 && stdatomic.load_i64(&s.new) == 1
+}
+
+fn check_watched_its_client_then_closed(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(peer)
+	}
+	wq_ask(c, 'c')!
+	assert wq_until(&s.parked, 1)
+	x := u8(`x`)
+	assert C.vanilla_write(peer, &x, 1) == 1
+	assert testkit.fd_read_until(c, '\r\n\r\nok', 2000).ends_with('ok')
+	assert wq_hears_close(c), '${backend}: a connection that was closed is still open'
+}
+
+fn check_the_number_of_a_dropped_watch(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, old_peer := wq_pair()
+	fresh, new_peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	stdatomic.store_i64(&s.fresh, i64(fresh))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(fresh)
+		C.close(old_peer)
+		C.close(new_peer)
+	}
+	// Both in one write: the worker answers them in one pass.
+	assert testkit.fd_write_all(c, 'GET /d HTTP/1.1\r\nHost: x\r\n\r\nGET /n HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(),
+		2000)
+	assert wq_until(&s.parked, 1)
+	x := u8(`1`)
+	assert C.vanilla_write(new_peer, &x, 1) == 1
+	assert wq_until(&s.replies, 1)
+	time.sleep(50 * time.millisecond)
+	runs := stdatomic.load_i64(&s.replies)
+	assert runs == 1, '${backend}: ${runs} runs for one byte: a watch that was dropped ran the next one'
+	y := u8(`2`)
+	assert C.vanilla_write(new_peer, &y, 1) == 1
+	assert testkit.fd_read_until(c, '\r\n\r\nokHTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok',
+		2000).ends_with('ok')
+	assert stdatomic.load_i64(&s.old) == 0, '${backend}: the dropped watch ran'
+}
+
 fn check_clientless_watch_on_a_replaced_file(backend server.IOBackend) ! {
 	mut h := wq_start(backend)!
 	mut s := unsafe { wq }
@@ -178,7 +300,7 @@ fn check_clientless_watch_on_a_replaced_file(backend server.IOBackend) ! {
 	assert stdatomic.load_i64(&s.old) == 0, '${backend}: the old watch ran'
 }
 
-fn check_watched_twice_then_closed(backend server.IOBackend) ! {
+fn check_clientless_watched_twice_then_closed(backend server.IOBackend) ! {
 	mut h := wq_start(backend)!
 	mut s := unsafe { wq }
 	fd, peer := wq_pair()
@@ -189,7 +311,7 @@ fn check_watched_twice_then_closed(backend server.IOBackend) ! {
 		h.stop()
 		C.close(peer)
 	}
-	wq_get(c, 't')!
+	wq_get(c, 'u')!
 	assert wq_until(&s.new, 1), '${backend}: the watch never ran'
 	assert wq_hears_close(peer), '${backend}: the fd the runtime closed is still open'
 	assert stdatomic.load_i64(&s.old) == 0, '${backend}: the first watch ran'
@@ -250,36 +372,27 @@ fn check_a_queue_that_never_empties(backend server.IOBackend) ! {
 	assert runs <= 3 * rounds, '${backend}: ${runs} runs for ${rounds} replies'
 }
 
-fn test_epoll_clientless_watch_on_a_replaced_file() ! {
-	$if linux {
-		check_clientless_watch_on_a_replaced_file(.epoll)!
-	}
-}
-
 fn test_epoll_watched_twice_then_closed() ! {
 	$if linux {
 		check_watched_twice_then_closed(.epoll)!
 	}
 }
 
-fn test_epoll_parked_on_a_replaced_file() ! {
+fn test_epoll_watched_its_client_then_closed() ! {
 	$if linux {
-		check_parked_on_a_replaced_file(.epoll)!
+		check_watched_its_client_then_closed(.epoll)!
+	}
+}
+
+fn test_epoll_the_number_of_a_dropped_watch() ! {
+	$if linux {
+		check_the_number_of_a_dropped_watch(.epoll)!
 	}
 }
 
 fn test_epoll_a_queue_that_never_empties() ! {
 	$if linux {
 		check_a_queue_that_never_empties(.epoll)!
-	}
-}
-
-fn test_iouring_clientless_watch_on_a_replaced_file() ! {
-	$if linux {
-		if !vtest.iouring_ready()! {
-			return
-		}
-		check_clientless_watch_on_a_replaced_file(.io_uring)!
 	}
 }
 
@@ -292,12 +405,21 @@ fn test_iouring_watched_twice_then_closed() ! {
 	}
 }
 
-fn test_iouring_parked_on_a_replaced_file() ! {
+fn test_iouring_watched_its_client_then_closed() ! {
 	$if linux {
 		if !vtest.iouring_ready()! {
 			return
 		}
-		check_parked_on_a_replaced_file(.io_uring)!
+		check_watched_its_client_then_closed(.io_uring)!
+	}
+}
+
+fn test_iouring_the_number_of_a_dropped_watch() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_the_number_of_a_dropped_watch(.io_uring)!
 	}
 }
 
@@ -307,5 +429,50 @@ fn test_iouring_a_queue_that_never_empties() ! {
 			return
 		}
 		check_a_queue_that_never_empties(.io_uring)!
+	}
+}
+
+fn test_epoll_clientless_watch_on_a_replaced_file() ! {
+	$if linux {
+		check_clientless_watch_on_a_replaced_file(.epoll)!
+	}
+}
+
+fn test_iouring_clientless_watch_on_a_replaced_file() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_clientless_watch_on_a_replaced_file(.io_uring)!
+	}
+}
+
+fn test_epoll_clientless_watched_twice_then_closed() ! {
+	$if linux {
+		check_clientless_watched_twice_then_closed(.epoll)!
+	}
+}
+
+fn test_iouring_clientless_watched_twice_then_closed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_clientless_watched_twice_then_closed(.io_uring)!
+	}
+}
+
+fn test_epoll_parked_on_a_replaced_file() ! {
+	$if linux {
+		check_parked_on_a_replaced_file(.epoll)!
+	}
+}
+
+fn test_iouring_parked_on_a_replaced_file() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_parked_on_a_replaced_file(.io_uring)!
 	}
 }

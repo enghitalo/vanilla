@@ -247,7 +247,7 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // kind it does not watch): the request then has no watch, and suspending closes
 // its connection. The io_uring worker hears of a fd that is not open only
 // after the call, so there the continuation runs once, with ready_fd_error,
-// and a watch it makes on that fd is the one refused.
+// and what is refused is a watch it then makes on a fd that is not open.
 // A fd below 0 (a timer or a pipe that failed to open) is no watch: nothing is
 // armed and nothing ends (the call keeps the watch it made before, if any).
 // Check the fd before the call and answer without suspending when there is
@@ -385,12 +385,11 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 //
 // The epoll worker runs every tombstone so. On io_uring, a client that
 // disconnects while parked is noticed only when its request resumes, so that
-// run is a live one (.ready) whose answer fails to send, and no park times
-// out (deadlines are the epoll, kqueue and IOCP workers'); a park rejected
-// there runs orphaned. The
-// kqueue and IOCP workers run their tombstones so too: a client that left while
-// parked on a caller-owned fd or on a fd others wait on, a park its handler
-// rejected, and a park that timed out.
+// run is a live one (.ready) whose answer fails to send, and no park times out
+// (deadlines are the epoll, kqueue and IOCP workers'); a park rejected there
+// runs orphaned. The kqueue and IOCP workers run their tombstones so too: a
+// client that left while parked on a caller-owned fd or on a fd others wait on,
+// a park its handler rejected, and a park that timed out.
 // Always false outside a continuation.
 @[inline]
 pub fn (event_loop &EventLoop) orphaned() bool {

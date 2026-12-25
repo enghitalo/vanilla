@@ -32,12 +32,12 @@ module server
 //     write-completion path releases the slot — the pooled DB reply is thereby
 //     always drained IN ORDER, so none of epoll's disconnect tombstoning
 //     (reactor_orphan_single / eager mark_dead) is needed for that. The `dead`
-//     tombstone on queue slots is for a park its handler rejected: the
-//     reply still due is consumed in order against a scratch buffer, and a
-//     new client that reuses the released slot and fd number is never resumed
-//     with the stale continuation. So here only the runtime's own tombstones run with event_loop.orphaned()
-//     (this one, a rejected park's, and the steps they take): the
-//     continuation of a client that left while parked runs as a live one.
+//     tombstone on queue slots is for a park its handler rejected: the reply
+//     still due is consumed in order against a scratch buffer, and a new
+//     client that reuses the released slot and fd number is never resumed with
+//     the stale continuation. So here only the runtime's own tombstones run
+//     with event_loop.orphaned() (a rejected park's, and the steps they take):
+//     the continuation of a client that left while parked runs as a live one.
 //
 // Parked-connection deadlines: read/write deadlines are cleared at park (no
 // client op is armed, so neither timeout applies — nor the idle one: a parked
@@ -206,10 +206,10 @@ mut:
 	// watch on any other fd is the continuation stepping away (#231, the epoll
 	// Reactor.dead_fd twin).
 	dead_fd int = -1
-	// failed_fd: the fd of the last poll completion when it carried an errno,
-	// not events, else -1. The number names no open file, unless one was opened
-	// there since; a watch on it would fail the same way at once, and run the
-	// continuation again, for good (#153). See iou_names_no_file.
+	// failed_fd: the fd of the poll completion being handled when it carries an
+	// errno, not events, else -1. A continuation that is told so may watch it again, or
+	// another that is not open either; each watch would fail at once, and run
+	// the continuation again, for good (#153). See iou_names_no_file.
 	failed_fd int = -1
 	// The reused `response` of a tombstone's continuation, whose output is
 	// discarded (the epoll Reactor.scratch twin: a fresh array per tombstone
@@ -462,7 +462,8 @@ fn (mut env IouEnv) iou_reactor_tombstone(ext_fd int, client_fd int, cont core.W
 // (protocol sync), so the park is TOMBSTONED — drain_pipelined_iou runs it against
 // a scratch buffer and discards — never erased. A request-owned fd is cleared and
 // closed (the app's continuation will never run to close it): epoll async_close
-// parity. Its armed poll is removed first (iou_cancel_poll). Out of line: no request that waits on one fd gets here.
+// parity. Its armed poll is removed first (iou_cancel_poll). Out of line: no
+// request that waits on one fd gets here.
 @[noinline]
 fn (mut env IouEnv) iou_detach_rejected_watch(ext_fd int, conn &io_uring.Connection) {
 	if ext_fd < 0 || ext_fd >= env.watches.len || !env.watches[ext_fd].active {
@@ -540,11 +541,12 @@ fn iou_register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInter
 		// (A clientless call may arm many.)
 		env.iou_detach_rejected_watch(w.last_watched, env.cur_conn)
 	}
-	if ext_fd == env.failed_fd && iou_names_no_file(ext_fd) {
-		// The fd this continuation has just been told is gone (ready_fd_error).
-		// Watched again it would only fail again, at once, and run the
-		// continuation for good (#153). Refused, as epoll_ctl refuses it: the
-		// call has no watch.
+	if env.failed_fd >= 0 && iou_names_no_file(ext_fd) {
+		// This continuation has just been told that its fd is gone
+		// (ready_fd_error), and the one it watches now, that one or another,
+		// is not open either: the watch would only fail again, at once, and
+		// run the continuation for good (#153). Refused, as epoll_ctl refuses
+		// it: the call has no watch.
 		w.last_watched = -1
 		env.refused = true
 		return
@@ -568,8 +570,9 @@ fn iou_register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInter
 	w.last_watched = ext_fd
 }
 
-// iou_names_no_file reports whether fd is not open. A number whose poll has
-// failed (failed_fd) can name a file again by the time it is watched: a
+// iou_names_no_file reports whether fd is not open. Asked for the watches that
+// follow a failed poll only (failed_fd): it is a system call. The number that
+// failed can name a file again by the time it is watched: a
 // continuation told of the error opens another socket, which gets the lowest
 // free number, that one. poll(2) looks the number up as IORING_OP_POLL_ADD
 // does, and says so with POLLNVAL.
@@ -595,8 +598,8 @@ fn iou_register_dead_watch(mut w core.EventLoop, mut env IouEnv, ext_fd int, int
 	if w.last_watched >= 0 && w.last_watched != ext_fd {
 		env.iou_close_dead_step(w.last_watched, w.client_fd) // see iou_register_watch (#415)
 	}
-	if ext_fd == env.failed_fd && iou_names_no_file(ext_fd) {
-		// A failed fd (see iou_register_watch): refused likewise.
+	if env.failed_fd >= 0 && iou_names_no_file(ext_fd) {
+		// A fd that is not open (see iou_register_watch): refused likewise.
 		w.last_watched = -1
 		env.refused = true
 		return
@@ -686,8 +689,9 @@ fn (mut env IouEnv) iou_queue_poll(ext_fd int, mask u32) {
 
 // iou_retry_pending_polls re-queues polls that hit a full SQ (with their original
 // interest mask), keeping the ones that still don't fit. Called by the worker
-// loop right after its submit (which frees SQ slots).
-@[direct_array_access]
+// loop right after its submit (which frees SQ slots). Out of line: inlined, it
+// pushed the read path out of the loop (6% more instructions a request).
+@[direct_array_access; noinline]
 fn iou_retry_pending_polls(mut env IouEnv) {
 	mut kept := 0
 	for i in 0 .. env.pending_polls.len {
@@ -984,12 +988,15 @@ fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active
 		stdatomic.add_i64(&inflight.n, 1)
 	}
 	defer {
+		env.failed_fd = -1
 		if unsafe { inflight != nil } {
 			stdatomic.add_i64(&inflight.n, -1)
 		}
 	}
 	res := cqe.res
-	env.failed_fd = if res < 0 { ext_fd } else { -1 }
+	if res < 0 {
+		env.failed_fd = ext_fd
+	}
 	ready_err := res < 0 || (u32(res) & (io_uring.pollerr | io_uring.pollhup)) != 0
 	// A pipelined fd (multiple parked clients on one multiplexed pg connection):
 	// fan this readiness edge out to the queued continuations in submission order.

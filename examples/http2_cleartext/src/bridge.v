@@ -183,8 +183,17 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 	mut bridge := unsafe { &BridgeState(takeover_state) }
 	mut conn := bridge.conn
 	bridge.reqs.clear()
+	call_start := out.len
 	consumed, closing := conn.consume(buf, mut out, mut bridge.reqs)
 	mut must_close := closing
+	// One call can complete 128 requests, and the worker closes a connection
+	// that has core.max_pending_write_bytes unsent after a call, whether its
+	// client reads or not. So a request is refused (REFUSED_STREAM: not
+	// processed, the client may ask again) when an answer as large as this
+	// call's largest would pass that. It bounds one call, not what several add
+	// before the worker sends, once it has read all there is: nothing tells a
+	// ConnHandler how much of `out` went out already (vanilla#435).
+	mut largest := 0
 	// Index, not `for x in bridge.reqs`: serve_http2_request takes `mut bridge`,
 	// and V forbids passing a container as mut while ranging over it. consume
 	// already finished appending, so the length is fixed here.
@@ -196,8 +205,16 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 			conn.abort_stream(mut out, req.stream_id, .refused_stream)
 			continue
 		}
+		answer_start := out.len
+		if answer_start - call_start + largest > core.max_pending_write_bytes {
+			conn.abort_stream(mut out, req.stream_id, .refused_stream)
+			continue
+		}
 		if !serve_http2_request(mut bridge, req, mut out, client_fd, worker_state, mut event_loop) {
 			must_close = true
+		}
+		if out.len - answer_start > largest {
+			largest = out.len - answer_start
 		}
 	}
 	if must_close || bridge.finished() {

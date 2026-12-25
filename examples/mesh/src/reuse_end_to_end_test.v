@@ -12,7 +12,8 @@ module main
 //   mode 0: keep-alive → one dial, then the connection is reused.
 //
 // Its own file, so its own process: a server stopped by an earlier test in the
-// same process can keep accepting on a reused listener fd number (#163).
+// same process can keep accepting on a reused listener fd number where its
+// acceptor does not close the listener itself (kqueue; #163).
 import os
 import time
 import server

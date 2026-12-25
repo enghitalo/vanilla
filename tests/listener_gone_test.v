@@ -1,8 +1,10 @@
 // Once its listener is gone, an acceptor must stop, not retry (#163).
-// Server.shutdown() shuts the listener down, then closes it, from another
-// thread. The epoll acceptor retried every accept() error at once except
-// EAGAIN and the out-of-fds ones, so when the close landed between its wake
-// and its accept() it spun for the rest of the process: on EBADF, then on
+// Server.shutdown() shut the listener down, then closed it, from another
+// thread (on epoll the acceptor closes it now: tests/listener_owner_test.v;
+// the listener's number can still be lost behind the server's back). The
+// epoll acceptor retried every accept() error at once except EAGAIN and the
+// out-of-fds ones, so when the close landed between its wake and its
+// accept() it spun for the rest of the process: on EBADF, then on
 // ENOTSOCK or EINVAL once the number was reused, two stderr lines per turn
 // (2.5M "Accept failed: Socket operation on non-socket" in one test process,
 // CI run 38019823587). Before the close, a shut-down listener reports EPOLLHUP
