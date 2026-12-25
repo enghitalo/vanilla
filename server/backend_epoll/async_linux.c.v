@@ -63,12 +63,16 @@ const kcmp_file = 0
 // are unused, and on_watch_ready drains it in submission order.
 struct WatchEntry {
 mut:
-	active    bool
+	active bool
+	// events is what the watch waits for, EPOLLIN or EPOLLOUT: an event without
+	// it (and without an error) is not the watch's (on_watch_ready).
+	events    u32
 	client_fd int
 	// added: the batch (Reactor.batch) in which register_watch last ADDed this
-	// fd to the epoll set. An event the same batch collected for the number is
-	// older than that registration: stale (see the worker loop). Beside
-	// `active`, on the line the dispatch loads anyway.
+	// fd to the epoll set, or last watched the client's own socket. An event the
+	// same batch collected for the number is older than that registration: stale
+	// (see the worker loop). Beside `active`, on the line the dispatch loads
+	// anyway.
 	added u64
 	cont  core.WakeFn = unsafe { nil }
 	udata voidptr
@@ -622,6 +626,7 @@ fn register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInterest,
 		r.retire_stale(w.loop_fd, ext_fd)
 	}
 	r.reactor_watch(ext_fd, w.client_fd, cont, udata)
+	r.watches[ext_fd].events = events
 	if w.persistent {
 		// Pool-owned fd (watch_persistent): mark the slot so a client disconnect won't
 		// close it. Sticky — reactor_watch zeroes the entry on a fresh single watch, so
@@ -645,6 +650,10 @@ fn register_watch(mut w core.EventLoop, ext_fd int, interest core.WatchInterest,
 		// (closed, maybe by the app, and its number reused by this fd). Record
 		// the batch, or that stale event would run THIS watch's continuation. A
 		// re-arm (the MOD above, a pooled fd's per-query path) never gets here.
+		r.watches[ext_fd].added = r.batch
+	} else if ext_fd == w.client_fd {
+		// The client's own socket, which has events besides the watch's: one that
+		// this batch collected before now is not the watch's either (#449).
 		r.watches[ext_fd].added = r.batch
 	}
 	w.last_watched = ext_fd
@@ -1711,6 +1720,10 @@ fn on_watch_ready(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int,
 		drain_pipelined(h, mut reactor, epoll_fd, ext_fd, ev, limits, active_conns, mut st, state)
 		return
 	}
+	if ev & (reactor.watches[ext_fd].events | u32(C.EPOLLERR) | u32(C.EPOLLHUP)) == 0 {
+		on_unmet_event(epoll_fd, ext_fd, ev, active_conns, mut st)
+		return
+	}
 	// Copy the three live fields into locals (NOT the whole entry — that copies
 	// the queue array header per resume for nothing), then clear the slot; the
 	// continuation re-arms if it needs more.
@@ -1783,6 +1796,24 @@ fn on_watch_ready(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int,
 	core.set_queue_file_allowed(true)
 	resume_step(h, mut reactor, epoll_fd, ext_fd, client_fd, cont_step, mut event_loop, limits,
 		active_conns, mut st, mut cs, state)
+}
+
+// on_unmet_event is an event that does not bring what the fd's watch waits for:
+// the watch stays armed, or its continuation would take the wake for "there is
+// room" on a full socket (#449). It is mostly one of the client's own socket,
+// while a flush waits there for room: its registration asks for both
+// (park_write). What the client sent is not what a .writable watch waits for, and
+// is read once the watch ends (restore_client), a FIN too. Room, for a .readable
+// watch, is the flush's.
+@[direct_array_access; noinline]
+fn on_unmet_event(epoll_fd int, fd int, ev u32, active_conns &core.Counter, mut st PlainState) {
+	if ev & u32(C.EPOLLOUT) == 0 || fd >= st.conns.len {
+		return
+	}
+	mut cs := st.conns[fd]
+	if unsafe { cs != nil } && cs.awaiting_fd == fd && cs.write_deadline != 0 {
+		handle_writable_plain(epoll_fd, fd, cs, active_conns, mut st)
+	}
 }
 
 // resume_step carries out what a resumed parked request's continuation
