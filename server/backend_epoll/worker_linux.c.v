@@ -408,7 +408,8 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 		if st.posts {
 			// Posts published so far, delivered between client bursts (one
 			// atomic load when there are none).
-			drain_mailbox(mut reactor, epoll_fd, limits, counter, active_conns, mut st, state)
+			drain_mailbox(mut reactor, epoll_fd, limits, counter, active_conns, mut st, state,
+				stop)
 		}
 		hot = num_events > 0
 		for i in 0 .. num_events {
@@ -560,7 +561,7 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 		// timeout reason.
 		if parks_due && st.timers.len > 0 && st.timers[0].at <= st.now {
 			fire_timers(handler, mut reactor, epoll_fd, limits, counter, active_conns, mut st,
-				state)
+				state, stop)
 		}
 		// After handling this batch (or a timeout wake with num_events == 0),
 		// reap any connection whose read/write/idle deadline has passed — at most
