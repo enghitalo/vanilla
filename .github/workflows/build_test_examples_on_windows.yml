@@ -19,9 +19,8 @@ jobs:
   # max_connections, read timeout, connection reaping — silent connect, idle
   # keep-alive, the idle opt-out, slots freed by reaping — graceful shutdown,
   # large-upload streaming drain) against the IOCP backend: its test_iocp_*
-  # functions are the only Windows coverage of the IOCP connection state
-  # machine. (The module list below does not include tests/, so the suite
-  # needs its own step.)
+  # functions. (The module list below does not include tests/, so the suite
+  # needs its own step; the other suites of tests/ run in the next job.)
   module-tests:
     runs-on: windows-latest
     name: server module tests
@@ -42,11 +41,92 @@ jobs:
       - name: Test server modules
         shell: bash
         run: |
-          v test server core http1_1 http2 websocket socket epoll io_uring kqueue iocp tls static_assets testkit
+          v test server core http1_1 http2 websocket socket transport epoll io_uring kqueue iocp tls static_assets testkit
       - name: Behaviour suite on IOCP
         shell: bash
         run: |
           v test tests/backend_behaviors_test.v
+
+  # The suites written against the epoll worker that the IOCP worker runs as
+  # well (their test_iocp_* functions; each file says which checks stay on the
+  # other backends, and why). Connection takeover, server push and
+  # core.queue_file are inert under tcc (#173), which a plain `v test` uses
+  # here, so this job builds with gcc. One command per suite, so a failure or a
+  # hang names it, and the suites after it still run, in the later steps too; the
+  # time limit is the backstop.
+  iocp-suites:
+    runs-on: windows-latest
+    name: tests/ on IOCP (gcc)
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up V
+        uses: vlang/setup-v@v1.7
+        with:
+          version-file: .v-version
+          clean: false # cleaning races ::add-matcher:: (vlang/setup-v#118, #370)
+      - name: Remove Vlang folder to avoid conflicts
+        shell: bash
+        run: |
+          rm -rfv vlang || true
+      - name: Behaviour suite, the checks tcc skips included
+        shell: bash
+        run: |
+          v -cc gcc test tests/backend_behaviors_test.v
+      - name: Parked requests, deadlines, tombstones, closed watch fds
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          failed=0
+          for t in tests/watch_park_test.v tests/park_deadline_test.v \
+            tests/orphaned_run_test.v tests/late_detach_test.v \
+            tests/stale_watch_slot_test.v; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
+      - name: Takeover, connection ids, server push
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          failed=0
+          for t in tests/takeover_test.v server/takeover_windows_test.v \
+            tests/conn_id_test.v tests/conn_push_test.v; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
+      - name: File hand-off
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          failed=0
+          for t in tests/queue_file_test.v tests/queue_file_resume_test.v \
+            tests/expect_100_file_test.v core static_assets; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
+      - name: Closes, shutdown, timeouts, framing, unix sockets
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          failed=0
+          for t in tests/close_flush_test.v tests/shutdown_drain_test.v \
+            tests/listener_gone_test.v tests/listener_errors_test.v \
+            tests/epoll_timeouts_test.v tests/chunked_trailer_test.v \
+            tests/framing_ambiguity_test.v tests/uds_test.v; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
+      - name: Examples on takeover and push, end to end
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          failed=0
+          for t in examples/async_sse examples/sse/src \
+            examples/websocket_echo/src examples/websocket_chat/src \
+            examples/http2_cleartext/src; do
+            v -cc gcc test $t || failed=1
+          done
+          exit $failed
 
   examples-building-and-testing:
     runs-on: windows-latest
@@ -59,23 +139,28 @@ jobs:
         # which the Windows runner does not provide — they are covered by the
         # Linux workflow.
         folder:
-          - examples/auth/src
+          - examples/async_sse # tcc here: the handler tests and the 501; the iocp-suites job runs the stream
+          - examples/auth/src # its argon2-offload e2e test runs on IOCP too
           - examples/compression/src
           - examples/conformance/src
           - examples/etag/src
           - examples/io_uring_demo/src
           - examples/json_api/src
+          - examples/mesh/src # services over unix sockets (Windows 10 1803 and later)
           - examples/middleware/src
+          - examples/rate_limit/src
           - examples/router/src
           - examples/simple/src
           - examples/simple2/src
-          - examples/sse/src # no takeover here: the handler tests and the 501 run; the streams are Linux-only
+          - examples/sse/src # tcc here: the handler tests and the 501; the iocp-suites job runs the streams
           - examples/veb_like/src
-          # websocket_echo: the takeover seam is epoll and kqueue only, but the example must
-          # degrade cleanly elsewhere — the 501-fallback + codec tests run here.
+          - examples/websocket_chat/src # tcc here: the room and the 501; the iocp-suites job runs the chat
+          # websocket_echo: takeover is inert under tcc, where the example must
+          # degrade cleanly: the 501-fallback + codec tests run here, the
+          # socket e2e in the iocp-suites job.
           - examples/websocket_echo/src
-          # http2_cleartext: same story — the 501-fallback + the pure-bytes
-          # bridge tests run here; the socket e2e is Linux-guarded.
+          # http2_cleartext: same story, the 501-fallback + the pure-bytes
+          # bridge tests run here.
           - examples/http2_cleartext/src
     steps:
       - uses: actions/checkout@v4

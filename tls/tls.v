@@ -71,6 +71,8 @@ pub:
 	// anything pinned to it (`curl --cacert`, an Android trust anchor) -
 	// survives restarts. Empty: in-memory only, a fresh certificate every
 	// start. When the files exist, `sans` is ignored: delete them to re-issue.
+	// Windows has no such modes: there whoever may read the folder may read the
+	// key, so choose one that only the server's account can.
 	persist_dir string
 }
 

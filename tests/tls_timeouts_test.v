@@ -1,6 +1,6 @@
-// vtest build: !windows && vanilla_tls?
-// Connection reaping over HTTPS, on the two backends that serve TLS (epoll on
-// Linux, kqueue on macOS; every check is the same on both): a silent TCP connect,
+// vtest build: vanilla_tls?
+// Connection reaping over HTTPS, on the three backends that serve TLS (epoll on
+// Linux, kqueue on macOS, IOCP on Windows; every check is the same on all): a silent TCP connect,
 // a stalled handshake, an idle keep-alive connection (after a synchronous
 // send, and after a parked response drains), a partial request and a request
 // trickled one byte at a time must all be closed by the server's own
@@ -32,6 +32,7 @@ import core
 import tls
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -751,6 +752,113 @@ fn test_epoll_tls_trickled_request_reaped() ! {
 		$if vanilla_tls ? {
 			check_tls_trickled_request(.epoll, false)!
 			check_tls_trickled_request(.epoll, true)!
+		}
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_tls_silent_connect_reaped() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_silent_connect(.iocp, server.Limits{
+				read_timeout_ms: 400
+			})!
+			check_tls_silent_connect(.iocp, server.Limits{
+				idle_timeout_ms: 400
+			})!
+		}
+	}
+}
+
+fn test_iocp_tls_silent_connect_reaped_under_gc_signals() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			mut storm := &GcStorm{}
+			t := spawn gc_storm(mut storm)
+			defer {
+				stdatomic.store_i64(&storm.stop, 1)
+				t.wait()
+			}
+			check_tls_silent_connect(.iocp, server.Limits{
+				read_timeout_ms: 400
+			})!
+		}
+	}
+}
+
+fn test_iocp_tls_stalled_handshake_reaped() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_stalled_handshake(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_idle_keepalive_reaped() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_idle_keepalive(.iocp, server.Limits{
+				read_timeout_ms: 400
+			})!
+			check_tls_idle_keepalive(.iocp, server.Limits{
+				idle_timeout_ms: 400
+			})!
+		}
+	}
+}
+
+fn test_iocp_tls_reaped_slots_free_max_connections() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_reaped_slots_free_max_connections(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_keepalive_within_idle_window() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_keepalive_within_idle(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_idle_after_parked_drain() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_idle_after_parked_drain(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_idle_opt_out() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_idle_opt_out(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_partial_request_reaped() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_partial_request(.iocp, server.Limits{
+				read_timeout_ms: 400
+			}, false)!
+			check_tls_partial_request(.iocp, server.Limits{
+				read_timeout_ms: 400
+				idle_timeout_ms: -1
+			}, true)!
+		}
+	}
+}
+
+fn test_iocp_tls_trickled_request_reaped() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_trickled_request(.iocp, false)!
+			check_tls_trickled_request(.iocp, true)!
 		}
 	}
 }

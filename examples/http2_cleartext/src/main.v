@@ -236,9 +236,10 @@ fn serve_https(backend server.IOBackend) ! {
 }
 
 fn main() {
-	// The epoll (Linux) and kqueue (macOS) workers take connections over
-	// (issue #136), HTTPS ones included: elsewhere queue_takeover reports
-	// false and the preface answers 501 instead of a dead SETTINGS.
+	// The epoll (Linux), kqueue (macOS) and IOCP (Windows) workers take
+	// connections over (issue #136), HTTPS ones included: elsewhere
+	// queue_takeover reports false and the preface answers 501 instead of a
+	// dead SETTINGS. No HTTPS listener on Windows: CI does not build TLS there.
 	mut backend := unsafe { server.IOBackend(0) }
 	$if linux {
 		backend = server.IOBackend.epoll

@@ -14,6 +14,10 @@ import os
 // default) a library is only kept if an object listed before it uses it.
 #flag @VMODROOT/tls/vanilla_tls.c
 #flag -L/usr/local/lib -lmbedtls -lmbedx509 -lmbedcrypto
+// Windows: Winsock, and the system RNG that seeds PSA Crypto. After the static
+// libraries, which use them. Mbed TLS is not looked for there: say where it is
+// with `-cflags "-I<dir>/include -L<dir>/lib"`.
+#flag windows -lws2_32 -lbcrypt
 
 #include "vanilla_tls.h"
 
@@ -127,8 +131,9 @@ pub fn new_self_signed(opts SelfSignedOpts) !&Config {
 }
 
 // persist_identity writes key.pem (0600) then cert.pem into `dir` (created
-// 0700 if missing). Key first: a crash between the two writes must never leave
-// a cert on disk whose key is lost, or the next start would load a half pair.
+// 0700 if missing; on Windows both take the parent folder's permissions). Key
+// first: a crash between the two writes must never leave a cert on disk whose
+// key is lost, or the next start would load a half pair.
 fn persist_identity(cfg &Config, dir string) ! {
 	if !os.exists(dir) {
 		os.mkdir_all(dir, mode: 0o700) or { return error('vtls: cannot create ${dir}: ${err}') }

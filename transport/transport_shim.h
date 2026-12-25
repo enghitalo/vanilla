@@ -6,15 +6,70 @@
 #ifndef VANILLA_TRANSPORT_SHIM_H
 #define VANILLA_TRANSPORT_SHIM_H
 
+#include <string.h>
+
 #ifdef _WIN32
 #include <winsock2.h>
+#include <ws2tcpip.h>
 
 typedef struct in_addr transport_in_addr;
 typedef struct sockaddr_in transport_sockaddr_in;
+
+// Windows 10; not in the headers that come with tcc.
+#ifndef TCP_MAXRT
+#define TCP_MAXRT 5
+#endif
+#ifndef TCP_KEEPIDLE
+#define TCP_KEEPIDLE 3
+#define TCP_KEEPCNT 16
+#define TCP_KEEPINTVL 17
+#endif
+
+// transport_tune sets a TCP socket's options (0 leaves one at the OS
+// default), best effort: see the other one below. TCP_MAXRT, in whole seconds,
+// is TCP_USER_TIMEOUT here.
+static inline void transport_tune(int fd, int nodelay, int ka_idle, int ka_intvl, int ka_cnt, int user_timeout_ms) {
+	int one = 1, s = (user_timeout_ms + 999) / 1000;
+	if (nodelay) setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (char *)&one, sizeof(one));
+	if (ka_idle > 0) {
+		setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, (char *)&one, sizeof(one));
+		setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, (char *)&ka_idle, sizeof(ka_idle));
+		if (ka_intvl > 0) setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, (char *)&ka_intvl, sizeof(ka_intvl));
+		if (ka_cnt > 0) setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, (char *)&ka_cnt, sizeof(ka_cnt));
+	}
+	if (user_timeout_ms > 0) setsockopt(fd, IPPROTO_TCP, TCP_MAXRT, (char *)&s, sizeof(s));
+}
+
+// transport_dial: as below, with minus the WSA error for -errno. A process that
+// has no server yet may not have started Winsock.
+static inline int transport_dial(int family, const void *sa, unsigned int len, int nodelay, int ka_idle, int ka_intvl, int ka_cnt, int user_timeout_ms) {
+	u_long on = 1;
+	WSADATA wsa;
+	int e;
+	SOCKET fd = socket(family, SOCK_STREAM, 0);
+	if (fd == INVALID_SOCKET && WSAGetLastError() == WSANOTINITIALISED && WSAStartup(0x202, &wsa) == 0)
+		fd = socket(family, SOCK_STREAM, 0);
+	if (fd == INVALID_SOCKET) return -WSAGetLastError();
+	ioctlsocket(fd, FIONBIO, &on);
+	SetHandleInformation((HANDLE)fd, HANDLE_FLAG_INHERIT, 0);
+	if (family == AF_INET || family == AF_INET6)
+		transport_tune((int)fd, nodelay, ka_idle, ka_intvl, ka_cnt, user_timeout_ms);
+	if (connect(fd, (const struct sockaddr *)sa, (int)len) != 0 && (e = WSAGetLastError()) != WSAEWOULDBLOCK) {
+		closesocket(fd);
+		return -e;
+	}
+	return (int)fd;
+}
+
+// transport_socket_error reads SO_ERROR (or the error of reading it).
+static inline int transport_socket_error(int fd) {
+	int v = 0, len = sizeof(v);
+	if (getsockopt(fd, SOL_SOCKET, SO_ERROR, (char *)&v, &len) != 0) return WSAGetLastError();
+	return v;
+}
 #else
 #include <errno.h>
 #include <fcntl.h>
-#include <string.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -102,32 +157,6 @@ static inline int transport_dial(int family, const void *sa, unsigned int len, i
 		return -e;
 	}
 	return fd;
-}
-
-// transport_ip_addr parses the IPv4 or IPv6 literal `ip` (NUL-terminated, no
-// brackets or zone) into a sockaddr for `port` in `out` (at least
-// sizeof(struct sockaddr_in6) bytes, zeroed here): its length, or 0 if `ip` is
-// neither. A zone is refused here: macOS's inet_pton takes `fe80::1%en0` and
-// drops the zone, which would dial another address than the one written.
-static inline unsigned int transport_ip_addr(const char *ip, int port, void *out, int *family) {
-	struct sockaddr_in *v4 = (struct sockaddr_in *)out;
-	struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)out;
-	memset(out, 0, sizeof(struct sockaddr_in6));
-	if (strchr(ip, '%') != NULL) return 0;
-	if (inet_pton(AF_INET, ip, &v4->sin_addr) == 1) {
-		v4->sin_family = AF_INET;
-		v4->sin_port = htons((unsigned short)port);
-		*family = AF_INET;
-		return sizeof(struct sockaddr_in);
-	}
-	memset(out, 0, sizeof(struct sockaddr_in6));
-	if (inet_pton(AF_INET6, ip, &v6->sin6_addr) == 1) {
-		v6->sin6_family = AF_INET6;
-		v6->sin6_port = htons((unsigned short)port);
-		*family = AF_INET6;
-		return sizeof(struct sockaddr_in6);
-	}
-	return 0;
 }
 
 // transport_socket_error reads SO_ERROR: 0 once a non-blocking connect has
@@ -231,5 +260,31 @@ static inline int transport_wait(int fd, int timeout_ms) {
 	return r;
 }
 #endif
+
+// transport_ip_addr parses the IPv4 or IPv6 literal `ip` (NUL-terminated, no
+// brackets or zone) into a sockaddr for `port` in `out` (at least
+// sizeof(struct sockaddr_in6) bytes, zeroed here): its length, or 0 if `ip` is
+// neither. A zone is refused here: macOS's inet_pton takes `fe80::1%en0` and
+// drops the zone, which would dial another address than the one written.
+static inline unsigned int transport_ip_addr(const char *ip, int port, void *out, int *family) {
+	struct sockaddr_in *v4 = (struct sockaddr_in *)out;
+	struct sockaddr_in6 *v6 = (struct sockaddr_in6 *)out;
+	memset(out, 0, sizeof(struct sockaddr_in6));
+	if (strchr(ip, '%') != NULL) return 0;
+	if (inet_pton(AF_INET, ip, &v4->sin_addr) == 1) {
+		v4->sin_family = AF_INET;
+		v4->sin_port = htons((unsigned short)port);
+		*family = AF_INET;
+		return sizeof(struct sockaddr_in);
+	}
+	memset(out, 0, sizeof(struct sockaddr_in6));
+	if (inet_pton(AF_INET6, ip, &v6->sin6_addr) == 1) {
+		v6->sin6_family = AF_INET6;
+		v6->sin6_port = htons((unsigned short)port);
+		*family = AF_INET6;
+		return sizeof(struct sockaddr_in6);
+	}
+	return 0;
+}
 
 #endif

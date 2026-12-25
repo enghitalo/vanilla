@@ -1,8 +1,7 @@
-// vtest build: !windows
 // End-to-end over a real socket (vtest, see docs/VTEST.md): the key comes from
 // the real `socket.peer_ipv4`, so a client sending a different forged
 // X-Forwarded-For on every request still drains ONE bucket — its own. Per
-// backend: epoll on Linux, kqueue on macOS.
+// backend: epoll on Linux, kqueue on macOS, IOCP on Windows.
 module main
 
 import core
@@ -53,5 +52,11 @@ fn test_epoll_real_peer_spoofed_xff_is_limited() ! {
 fn test_kqueue_real_peer_spoofed_xff_is_limited() ! {
 	$if macos {
 		check_real_peer_spoofed_xff_is_limited(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_real_peer_spoofed_xff_is_limited() ! {
+	$if windows {
+		check_real_peer_spoofed_xff_is_limited(.iocp)!
 	}
 }

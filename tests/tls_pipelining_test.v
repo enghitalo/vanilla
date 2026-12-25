@@ -1,7 +1,7 @@
-// vtest build: !windows && vanilla_tls?
-// HTTP/1.1 pipelining over HTTPS (issue #152), on the two backends that serve
-// TLS (epoll on Linux, kqueue on macOS; the checks are the same on both,
-// except the kTLS one, which is Linux's): every
+// vtest build: vanilla_tls?
+// HTTP/1.1 pipelining over HTTPS (issue #152), on the three backends that serve
+// TLS (epoll on Linux, kqueue on macOS, IOCP on Windows; the checks are the
+// same on all, except the kTLS one, which is Linux's): every
 // complete request a burst carries is answered, in order — in one TLS record,
 // in several records that arrive together, with a partial one behind them —
 // and a response parked on WANT_WRITE is finished, byte-exact, before the
@@ -25,6 +25,7 @@ import core
 import tls
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <netinet/tcp.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -496,7 +497,7 @@ fn check_tls_pipelined_partial_fresh_deadline(backend server.IOBackend) ! {
 // MSG_NOSIGNAL, and new_server's ignore, which sendfile(2) needs), not a
 // disposition inherited from the test runner or left by an earlier case.
 fn check_tls_client_reset_mid_response(backend server.IOBackend) ! {
-	C.signal(C.SIGPIPE, C.SIG_DFL)
+	C.signal(C.SIGPIPE, C.SIG_DFL) // Windows has no such signal: does nothing
 	mut h := tp_start(backend, server.Limits{})!
 	defer {
 		h.stop()
@@ -705,6 +706,76 @@ fn test_epoll_tls_records_then_fin_in_one_event() ! {
 	$if linux {
 		$if vanilla_tls ? {
 			check_tls_records_then_fin_in_one_event(.epoll)!
+		}
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_tls_pipelined_in_one_record() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_pipelined_one_record(.iocp, 2)!
+			// Answers past one TLS record (tls_batch_bytes): the batch is sent
+			// mid-burst and the burst goes on.
+			check_tls_pipelined_one_record(.iocp, 400)!
+		}
+	}
+}
+
+fn test_iocp_tls_pipelined_in_separate_records() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_pipelined_separate_records(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_pipelined_partial_tail() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_pipelined_partial_tail(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_pipelined_behind_parked_response() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_pipelined_behind_parked(.iocp, true)!
+			check_tls_pipelined_behind_parked(.iocp, false)!
+		}
+	}
+}
+
+fn test_iocp_tls_pipelined_partial_fresh_deadline() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_pipelined_partial_fresh_deadline(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_client_reset_mid_response() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_client_reset_mid_response(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_short_record_parked_then_more() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_short_record_parked_then_more(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_records_then_fin_in_one_event() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_records_then_fin_in_one_event(.iocp)!
 		}
 	}
 }

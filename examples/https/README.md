@@ -1,16 +1,17 @@
 # https — an HTTPS server
 
 The same kind of handler as any plain-HTTP example, served over TLS 1.3. TLS
-lives in the server's worker (epoll on Linux, kqueue on macOS): it runs the
-handshake, encrypts and decrypts records, and on Linux hands record crypto to
-the kernel (kTLS) when the host can. The handler never sees any of it, so turning a plain server into an HTTPS
-one is a single `ServerConfig` field, `tls_config`.
+lives in the server's worker (epoll on Linux, kqueue on macOS, IOCP on
+Windows): it runs the handshake, encrypts and decrypts records, and on Linux
+hands record crypto to the kernel (kTLS) when the host can. The handler never
+sees any of it, so turning a plain server into an HTTPS one is a single
+`ServerConfig` field, `tls_config`.
 
 ## Run
 
 TLS is opt-in at build time: it needs Mbed TLS 4 and the `-d vanilla_tls`
-flag. Linux and macOS: `new_server` refuses `tls_config` on any backend but
-epoll and kqueue.
+flag. `new_server` refuses `tls_config` on any backend but epoll, kqueue and
+IOCP.
 
 ```sh
 v -d vanilla_tls run examples/https/src
@@ -90,13 +91,11 @@ loaded, and `sans` is ignored.
 - **One field makes it HTTPS.** `tls_config: cfg` in `ServerConfig`, where
   `cfg` comes from `tls.new_self_signed` or `tls.new_from_pem`. Leave
   `io_multiplexing` unset: the platform default (epoll on Linux, kqueue on
-  macOS) is the backend that serves TLS. HTTPS connections run on the same
-  worker as plain ones, so everything else a handler can do on that backend
-  works here too. On epoll: `.suspend` on a database or an upstream,
-  WebSocket takeover, server push, `on_worker_start`, file bodies handed off
-  with `core.queue_file`. On kqueue: `.suspend` on a watched fd (what else
-  that worker lacks, it lacks for plain HTTP too:
-  [server/README.md](../../server/README.md)).
+  macOS, IOCP on Windows) is the backend that serves TLS. HTTPS connections run
+  on the same worker as plain ones, so everything else a handler can do on that
+  backend works here too: `.suspend` on a watched fd, WebSocket takeover,
+  server push, `on_worker_start`, file bodies handed off with `core.queue_file`
+  ([server/README.md](../../server/README.md)).
 - **The handshake has a deadline.** A connection's first read deadline starts
   at accept, so `read_timeout_ms` also bounds the handshake: a client that
   connects and never finishes it is closed silently after 10 s. Without a read
@@ -106,8 +105,8 @@ loaded, and `sans` is ignored.
   encryption into the kernel if the `tls` module is loaded (`modprobe tls`),
   and then `sendfile(2)` can stream file bodies without a userspace copy (see
   `static_assets`). Otherwise records stay in Mbed TLS, and the server logs
-  the fallback once. macOS has no kernel TLS: records always stay in Mbed
-  TLS there.
+  the fallback once. macOS and Windows have no kernel TLS: records always stay
+  in Mbed TLS there.
 - **Parallel crypto needs the right Mbed TLS build.** Without
   `MBEDTLS_THREADING_C` (the upstream default, and distro packages such as
   Arch's) the workers take turns in the crypto library, and the server says
@@ -126,8 +125,8 @@ v -d vanilla_tls test examples/https/src
 the exact bytes of the 200, HEAD and 404 answers, the 405's status line and
 `Allow`, appending after an earlier response, no allocation over 20k
 requests, and `load_tls` refusing a certificate without its key.
-[https_e2e_test.v](src/https_e2e_test.v) needs `-d vanilla_tls` (Linux or
-macOS) and serves the example over TLS to a client that verifies the certificate
+[https_e2e_test.v](src/https_e2e_test.v) needs `-d vanilla_tls` and serves the
+example over TLS to a client that verifies the certificate
 against `cert.pem`, as `curl --cacert` does. It covers `localhost` and
 `127.0.0.1`, keep-alive, a restart that keeps the identity, the
 `HTTPS_CERT`/`HTTPS_KEY` path, and a plaintext request that is closed at once
@@ -135,7 +134,7 @@ with no HTTP answer.
 
 ## See also
 
-- [server/README.md — TLS](../../server/README.md#tls): TLS on the epoll
-  and kqueue workers, kTLS and the threading build
+- [server/README.md — TLS](../../server/README.md#tls): TLS on the epoll,
+  kqueue and IOCP workers, kTLS and the threading build
 - [examples/https_upstream](../https_upstream/): the client side, calling an
   HTTPS API from a handler

@@ -8,6 +8,7 @@ module main
 import core
 import http1_1.client
 import http2
+import transport
 
 // BridgeState is the per-connection takeover_state: the http2 protocol state
 // plus the bridge's one-parked-stream bookkeeping (the engine's contract
@@ -309,12 +310,8 @@ fn bridge_park(mut bridge BridgeState, stream_id u32, capture WatchCapture, mut 
 		return false
 	}
 	if bridge.parked {
-		// Release the app's request-owned fd (e.g. a timer fd). This branch is
-		// unreachable where async routes degrade to sync answers, but it must
-		// still compile everywhere.
-		$if !windows {
-			C.close(capture.fd)
-		}
+		// Release the app's request-owned fd (e.g. a timer fd).
+		transport.close_fd(capture.fd)
 		mut conn := bridge.conn
 		conn.abort_stream(mut out, stream_id, .refused_stream)
 		return true

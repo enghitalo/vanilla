@@ -20,10 +20,10 @@ One connection, three kinds of wake-up, and none of them parks it:
 v -prod run examples/websocket_chat/src
 ```
 
-It listens on `:3000` (fixed in [main.v](src/main.v)) and needs Linux or
-macOS: push and takeover run on the epoll and kqueue workers, and a build compiled with tcc (the
-usual compiler without `-prod`) cannot take connections over, so `/chat`
-answers `501 Not Implemented`. `CHAT_PING_MS` sets the keepalive interval in
+It listens on `:3000` (fixed in [main.v](src/main.v)). Push and takeover run on
+the epoll (Linux), kqueue (macOS) and IOCP (Windows) workers; a build compiled
+with tcc (the usual compiler without `-prod`) cannot take connections over, so
+`/chat` answers `501 Not Implemented` there. `CHAT_PING_MS` sets the keepalive interval in
 milliseconds (default `25000`).
 
 ```sh

@@ -1,11 +1,11 @@
-// vtest build: !windows && vanilla_tls?
+// vtest build: vanilla_tls?
 module main
 
 // The example served over HTTPS, end to end, with a client that VERIFIES the
 // certificate: what `curl --cacert certs/cert.pem` does. Only with
 // `-d vanilla_tls` (Mbed TLS is opt-in), on the platform's default backend:
-// epoll on Linux, kqueue on macOS, the two that serve TLS. The build
-// constraint on line 1 makes a default `v test` skip the file:
+// epoll on Linux, kqueue on macOS, IOCP on Windows. The build constraint on
+// line 1 makes a default `v test` skip the file:
 //
 //   v -cc gcc -d vanilla_tls test examples/https/src   # Linux
 //   v -d vanilla_tls test examples/https/src           # macOS
@@ -30,7 +30,9 @@ const want_hello = 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Lengt
 fn start(cfg &tls.Config) !&vtest.Harness {
 	// The openssl client writes without MSG_NOSIGNAL: a write to a connection
 	// the server already closed must fail that call, not end the test binary.
-	os.signal_ignore(.pipe)
+	$if !windows {
+		os.signal_ignore(.pipe)
+	}
 	return vtest.start(server.ServerConfig{
 		workers:    1
 		handler:    route

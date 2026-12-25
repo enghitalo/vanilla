@@ -20,6 +20,7 @@ import os
 import time
 import sync.stdatomic
 import hash as wyhash
+import testkit
 
 const race_readers = 8
 const race_swaps = 300
@@ -60,7 +61,7 @@ fn race_pattern(n int, seed int) []u8 {
 fn race_replace(dir string, content []u8) {
 	tmp := os.join_path(dir, '.tmp')
 	os.write_file_array(tmp, content) or { panic(err) }
-	os.rename(tmp, os.join_path(dir, 'f.bin')) or { panic(err) }
+	testkit.replace_file(tmp, os.join_path(dir, 'f.bin')) or { panic(err) }
 }
 
 // content_etag is the ETag of a body kept in RAM: the quoted 16-hex-digit
@@ -255,29 +256,17 @@ fn run_race(tag string, memory_fallback bool, revalidate_ms int) {
 }
 
 fn test_follow_disk_under_contention_memory_fallback() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	run_race('mem', true, 0)
 }
 
 fn test_follow_disk_under_contention_disk_backed() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	run_race('disk', false, 0)
 }
 
 fn test_follow_disk_under_contention_window_memory_fallback() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	run_race('win_mem', true, 1)
 }
 
 fn test_follow_disk_under_contention_window_disk_backed() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	run_race('win_disk', false, 1)
 }

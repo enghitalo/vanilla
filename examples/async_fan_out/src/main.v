@@ -383,7 +383,7 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 	}
 	park(g, mut event_loop)
 	if event_loop.last_watched != g.agg {
-		// Refused: a backend with no watch reactor (IOCP, poll).
+		// Refused: a backend with no watch reactor (poll).
 		g.close_members()
 		st.release(mut g)
 		core.append_str(mut out, resp_503)

@@ -7,8 +7,8 @@
 //
 // The client is transport.dial_tcp + testkit's deadline-bounded fd_* loops, so
 // a server that never answers fails the assert instead of hanging the test.
-// Linux-only invocations: the .epoll/.io_uring enum values exist only there
-// (io_uring self-skips where io_uring_setup is sandboxed).
+// The .epoll/.io_uring enum values exist only on Linux, and .iocp on Windows,
+// hence the $if (io_uring self-skips where io_uring_setup is sandboxed).
 import server
 import core
 import http1_1.request_parser
@@ -100,6 +100,18 @@ fn test_epoll_chunked_trailer() ! {
 fn test_epoll_chunked_bad_size_line() ! {
 	$if linux {
 		check_chunked_bad_size_line(.epoll)!
+	}
+}
+
+fn test_iocp_chunked_trailer() ! {
+	$if windows {
+		check_chunked_trailer(.iocp)!
+	}
+}
+
+fn test_iocp_chunked_bad_size_line() ! {
+	$if windows {
+		check_chunked_bad_size_line(.iocp)!
 	}
 }
 

@@ -1,5 +1,4 @@
-// vtest build: !windows
-// End-to-end demonstration that offloading argon2 (offload_nix.c.v) removes the
+// End-to-end demonstration that offloading argon2 (offload.v) removes the
 // head-of-line blocking a synchronous verify would cause. Driven over real
 // sockets via vtest; see docs/VTEST.md.
 //
@@ -16,8 +15,7 @@
 // parks the login and answers /protected immediately. We assert on the ratio
 // (machine-independent) plus a floor/ceiling.
 //
-// Per backend: epoll on Linux, kqueue on macOS (the offload parks the login on
-// a pipe, which both workers watch).
+// Per backend: epoll on Linux, kqueue on macOS, IOCP on Windows.
 module main
 
 import server
@@ -127,5 +125,11 @@ fn test_epoll_offload_prevents_head_of_line_blocking() ! {
 fn test_kqueue_offload_prevents_head_of_line_blocking() ! {
 	$if macos {
 		check_offload_prevents_head_of_line_blocking(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_offload_prevents_head_of_line_blocking() ! {
+	$if windows {
+		check_offload_prevents_head_of_line_blocking(.iocp)!
 	}
 }
