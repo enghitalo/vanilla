@@ -115,8 +115,8 @@ GOAWAY frame with `PROTOCOL_ERROR`, then the connection closes.
   (`append_response_fields`), and sends the body as a `vbytes` view in DATA
   frames. The request, response and header buffers live in `BridgeState` and
   are cleared and reused for every request on the connection. The HTTP/2
-  decoding itself still allocates (header strings), a cost paid only on HTTP/2
-  connections.
+  decoding reuses its buffers the same way: once a connection is warm, a
+  request allocates nothing.
 - **Async over both protocols.** `slow_route` arms a 30 ms timer fd with
   `event_loop.watch_fd` and returns `.suspend`
   ([BEST_PRACTICES §5](../../docs/BEST_PRACTICES.md#5-side-effects-go-through-the-async-runtime--pools-off-the-hot-path)).

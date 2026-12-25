@@ -5,43 +5,76 @@ module http2
 // caller's `out` buffer (docs/BEST_PRACTICES.md: no intermediate
 // allocations on the serving path).
 
-// The client connection preface (RFC 9113 §3.4). The first 18 bytes parse as
-// an HTTP/1.1 request line (`PRI * HTTP/2.0` + an empty header section), so a
-// prior-knowledge client reaches the request handler as method PRI — the
-// handler answers by taking the connection over; `preface_tail` is what
-// remains in the read buffer after that request.
+// preface is the client connection preface (RFC 9113 §3.4). Its first 18
+// bytes parse as an HTTP/1.1 request line (`PRI * HTTP/2.0` + an empty header
+// section), so a prior-knowledge client reaches the request handler as method
+// PRI — the handler answers by taking the connection over.
 pub const preface = 'PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n'.bytes()
+
+// preface_tail is what remains of the preface in the read buffer once its
+// first 18 bytes were served as that PRI request: where ServerConn.consume
+// starts.
 pub const preface_tail = 'SM\r\n\r\n'.bytes()
 
+// frame_header_len is the size of every frame's fixed header (RFC 9113 §4.1).
 pub const frame_header_len = 9
 
-// Frame flags (RFC 9113 §6) — the ones this codec acts on.
-pub const flag_end_stream = u8(0x01) // DATA, HEADERS
-pub const flag_ack = u8(0x01) // SETTINGS, PING
-pub const flag_end_headers = u8(0x04) // HEADERS, CONTINUATION
-pub const flag_padded = u8(0x08) // DATA, HEADERS
-pub const flag_priority = u8(0x20) // HEADERS
+// flag_end_stream ends the sender's side of a stream (DATA, HEADERS). These
+// flags are the ones this codec acts on (RFC 9113 §6).
+pub const flag_end_stream = u8(0x01)
 
-// Protocol defaults and bounds (RFC 9113 §6.5.2, §6.9.1).
+// flag_ack marks a SETTINGS or PING frame as the answer to the peer's.
+pub const flag_ack = u8(0x01)
+
+// flag_end_headers ends a header block (HEADERS, CONTINUATION).
+pub const flag_end_headers = u8(0x04)
+
+// flag_padded says a pad length byte leads the payload (DATA, HEADERS).
+pub const flag_padded = u8(0x08)
+
+// flag_priority says a HEADERS payload starts with the deprecated priority
+// fields, which are parsed and ignored.
+pub const flag_priority = u8(0x20)
+
+// default_max_frame_size is SETTINGS_MAX_FRAME_SIZE's initial value, the
+// largest frame payload until a peer raises it (RFC 9113 §6.5.2). This server
+// never raises its own.
 pub const default_max_frame_size = 16384
+
+// default_window_size is SETTINGS_INITIAL_WINDOW_SIZE's initial value, and
+// the connection's flow-control window at the start (RFC 9113 §6.9.2).
 pub const default_window_size = 65535
+
+// max_window is the largest flow-control window, 2^31-1 (RFC 9113 §6.9.1).
 pub const max_window = u32(0x7fffffff)
 
-// SETTINGS identifiers as wire values — kept as u16 (not the SettingsId enum)
-// because unknown identifiers MUST be ignored, and V enums cannot carry
-// unknown values safely.
+// setting_header_table_size is SETTINGS_HEADER_TABLE_SIZE as a wire value.
+// The setting_* identifiers are u16 consts, not the SettingsId enum: unknown
+// identifiers MUST be ignored, and V enums cannot carry unknown values safely.
 pub const setting_header_table_size = u16(0x1)
+
+// setting_enable_push is SETTINGS_ENABLE_PUSH as a wire value.
 pub const setting_enable_push = u16(0x2)
+
+// setting_max_concurrent_streams is SETTINGS_MAX_CONCURRENT_STREAMS as a wire
+// value.
 pub const setting_max_concurrent_streams = u16(0x3)
+
+// setting_initial_window_size is SETTINGS_INITIAL_WINDOW_SIZE as a wire value.
 pub const setting_initial_window_size = u16(0x4)
+
+// setting_max_frame_size is SETTINGS_MAX_FRAME_SIZE as a wire value.
 pub const setting_max_frame_size = u16(0x5)
+
+// setting_max_header_list_size is SETTINGS_MAX_HEADER_LIST_SIZE as a wire
+// value.
 pub const setting_max_header_list_size = u16(0x6)
 
 // Setting is one SETTINGS parameter (RFC 9113 §6.5.1).
 pub struct Setting {
 pub:
-	id  u16
-	val u32
+	id  u16 // the identifier, a setting_* value (unknown ones are kept, and ignored)
+	val u32 // its value
 }
 
 // parse_frame_header reads the fixed 9-byte frame header at data[0]
