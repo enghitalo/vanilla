@@ -96,6 +96,9 @@ mut:
 	cont      core.WakeFn = unsafe { nil }
 	udata     voidptr
 	dead      bool
+	// stream: a wait of watch_fd_stream, which did not park its connection. The
+	// connection may have several, here too (stream_watch_linux.c.v).
+	stream bool
 }
 
 // Reactor is the per-worker watch registry: a flat array indexed by the
@@ -140,6 +143,14 @@ mut:
 	// fresh connection, a second upstream, a backoff timer), not a re-arm: see
 	// register_watch (#231).
 	dead_fd int = -1
+	// The wait of watch_fd_stream whose continuation runs now
+	// (stream_watch_linux.c.v): what a registration may do with its payload
+	// (run_none: none runs), whether it registered again on its fd, that fd,
+	// and the payload.
+	run       u8
+	run_again bool
+	run_fd    int = -1
+	run_key   voidptr
 	// The worker's batch counter: one per epoll_wait (see WatchEntry.added).
 	batch u64
 	// The worker's connection table, for its stale stamps
@@ -255,7 +266,7 @@ fn (mut r Reactor) reactor_clear_if_drained(ext_fd int) {
 fn (r &Reactor) heads(ext_fd int, slot &ParkSlot) bool {
 	return r.watches[ext_fd].queue.len > 0
 		&& r.watches[ext_fd].queue[0].client_fd == slot.client_fd
-		&& r.watches[ext_fd].queue[0].dead == slot.dead
+		&& r.watches[ext_fd].queue[0].dead == slot.dead && !r.watches[ext_fd].queue[0].stream
 }
 
 // pop_head takes the slot that just ran off ext_fd's queue, and deactivates the
@@ -319,12 +330,14 @@ fn (mut r Reactor) reactor_watch(ext_fd int, client_fd int, cont core.WakeFn, ud
 		}
 	}
 	for i in 0 .. r.watches[ext_fd].queue.len {
-		// Match LIVE slots only: a tombstone must never be revived by a new park
-		// whose client_fd happens to match (a reused fd) — the tombstone still
+		// Match the LIVE slots of parked requests only: a tombstone must never
+		// be revived by a new park whose client_fd happens to match (a reused
+		// fd), nor a stream's wait be taken for the park. The tombstone still
 		// drains its own orphaned reply first; the new park queues behind it,
 		// which is also FIFO-correct (its query was submitted later). Tombstone
 		// re-arms never reach this function (see rearming_dead in register_watch).
-		if !r.watches[ext_fd].queue[i].dead && r.watches[ext_fd].queue[i].client_fd == client_fd {
+		if !r.watches[ext_fd].queue[i].dead && !r.watches[ext_fd].queue[i].stream
+			&& r.watches[ext_fd].queue[i].client_fd == client_fd {
 			r.watches[ext_fd].queue[i].cont = cont
 			r.watches[ext_fd].queue[i].udata = udata
 			return
@@ -419,7 +432,9 @@ fn (mut r Reactor) retire_stale(epoll_fd int, fd int) {
 			r.close_stranded(epoll_fd, fd, r.watches[fd].client_fd)
 		}
 		for i in 0 .. r.watches[fd].queue.len {
-			if !r.watches[fd].queue[i].dead {
+			if r.watches[fd].queue[i].stream {
+				r.strand_wait(r.watches[fd].queue[i])
+			} else if !r.watches[fd].queue[i].dead {
 				r.close_stranded(epoll_fd, fd, r.watches[fd].queue[i].client_fd)
 			}
 		}
@@ -470,7 +485,8 @@ fn (r &Reactor) waits_on(fd int, client_fd int) bool {
 		return r.watches[fd].client_fd == client_fd
 	}
 	for i in 0 .. r.watches[fd].queue.len {
-		if !r.watches[fd].queue[i].dead && r.watches[fd].queue[i].client_fd == client_fd {
+		if !r.watches[fd].queue[i].dead && !r.watches[fd].queue[i].stream
+			&& r.watches[fd].queue[i].client_fd == client_fd {
 			return true
 		}
 	}
@@ -490,7 +506,8 @@ fn (mut r Reactor) reactor_mark_dead(ext_fd int, client_fd int) {
 	for i in 0 .. r.watches[ext_fd].queue.len {
 		// Skip already-dead slots: with fd reuse a dead slot can share client_fd
 		// with a LIVE later park — the live one is the tombstoning target.
-		if !r.watches[ext_fd].queue[i].dead && r.watches[ext_fd].queue[i].client_fd == client_fd {
+		if !r.watches[ext_fd].queue[i].dead && !r.watches[ext_fd].queue[i].stream
+			&& r.watches[ext_fd].queue[i].client_fd == client_fd {
 			r.watches[ext_fd].queue[i].dead = true
 			return
 		}
@@ -2009,6 +2026,12 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 	ready_err := ev & (u32(C.EPOLLHUP) | u32(C.EPOLLERR)) != 0
 	for reactor.watches[ext_fd].queue.len > 0 {
 		slot := reactor.watches[ext_fd].queue[0]
+		if slot.stream {
+			if !run_wait(mut reactor, epoll_fd, ext_fd, ready_err, limits, active_conns, mut st, state) {
+				break
+			}
+			continue
+		}
 		client_fd := slot.client_fd
 		// A tombstoned client (disconnected mid-pipeline): its continuation runs
 		// to consume its in-flight result, which is discarded (run_tombstone).
