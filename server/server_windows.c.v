@@ -29,10 +29,6 @@ const wsaeintr = 10004 // WSAEINTR: blocking accept canceled
 const wsaeinval = 10022 // WSAEINVAL: socket no longer listening
 const wsaenotsock = 10038 // WSAENOTSOCK: listener handle already closed
 
-// Server.draining, once Server.shutdown is done waiting: what was in flight
-// has finished, or the grace is over, and the workers may stop.
-const win_drained = i64(2)
-
 // win_accept_loop blocks in accept() on the main thread and distributes new
 // connections round-robin to the worker ports: associate the socket with the
 // worker's IOCP, then hand the fd over as a message — the worker allocates
@@ -124,7 +120,7 @@ pub fn run_iocp_backend(srv Server, mut threads []thread) {
 		mbox := if i < srv.mailboxes.len { srv.mailboxes[i] } else { unsafe { nil } }
 		t := spawn process_iocp_worker(i, ports[i], srv.handler, srv.make_state,
 			srv.on_worker_start, srv.limits, counter, srv.active_conns, srv.tls_config, mbox,
-			srv.push_watermark)
+			srv.push_watermark, srv.on_worker_stop, srv.life)
 		threads[i] = t // caller-visible handle (same contract as the other backends)
 		workers[i] = t
 	}
@@ -143,16 +139,19 @@ pub fn run_iocp_backend(srv Server, mut threads []thread) {
 	}
 	win_accept_loop(srv.socket_fd, ports, srv.limits, srv.active_conns, srv.draining)
 	// The accept loop only returns when the listener is gone. After
-	// Server.shutdown, the workers go on until its drain is over: requests that
-	// are parked still get their answer. After a test teardown (the listener
-	// closed with no shutdown) there is nothing to wait for.
-	for stdatomic.load_i64(&srv.draining.n) !in [0, win_drained] {
+	// Server.drain, the workers go on until Server.shutdown ends them
+	// (life_ending): requests that are parked still get their answer. After a
+	// test teardown (the listener closed with no drain) there is nothing to
+	// wait for.
+	for stdatomic.load_i64(&srv.draining.n) != 0
+		&& stdatomic.load_i64(&srv.life.n) == life_serving {
 		time.sleep(time.millisecond)
 	}
 	// End every worker (win_key_exit), join them, and release the ports — so a
 	// process that starts and stops servers in-process (the test binaries do)
-	// leaks neither threads nor port handles. Whatever was queued BEFORE the
-	// message is still served first (the port is FIFO).
+	// leaks neither threads nor port handles. The message is the last on its
+	// port. After Server.shutdown a worker serves nothing more of what is before
+	// it; after a teardown it still does (the port is FIFO).
 	for i in 0 .. n_workers {
 		iocp.post(ports[i], win_key_exit)
 	}
@@ -189,9 +188,26 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 
 // run starts the IOCP workers and accepts on the calling thread: it prints
 // the listening line, calls after_server_start, then blocks until shutdown()
-// closes the listener, and returns once that call has drained what was in
-// flight and the workers are joined. exit(1) when a completion port cannot be
-// created.
+// has ended the workers, or returns at once when drain() or shutdown() came
+// first. exit(1) when a completion port cannot be created.
 pub fn (mut srv Server) run() {
-	run_selected_backend(srv, mut srv.threads)
+	mut life := srv.life // srv may be gone at the end (see run_iocp_backend)
+	stdatomic.store_i64(&life.n, life_serving)
+	// Looked at after that store, while shutdown() sets draining and then looks
+	// at life: one of the two sees the other.
+	if stdatomic.load_i64(&srv.draining.n) == 0 {
+		run_selected_backend(srv, mut srv.threads)
+	}
+	stdatomic.store_i64(&life.n, life_ended)
 }
+
+// ends_workers reports whether shutdown() can end the workers of `_backend`.
+fn ends_workers(_backend IOBackend) bool {
+	return true
+}
+
+// end_workers has nothing to add: run_iocp_backend looks at Server.life.
+fn (s Server) end_workers() {}
+
+// never_ran has nothing to do: run() makes the ports.
+fn (s Server) never_ran() {}

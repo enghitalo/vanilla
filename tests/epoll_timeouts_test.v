@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // Connection-reaping edge cases on the plain epoll worker that
 // backend_behaviors_test.v does not cover: what the read/idle deadlines must
 // NOT reap (a taken-over connection, also once a frame split across bursts
@@ -242,30 +243,6 @@ fn et_ch_close(p &i64) {
 		stdatomic.store_i64(p, -1)
 		C.close(int(fd))
 	}
-}
-
-// et_stop ends a check that goes on to close fds of the choreography from its
-// own thread: two round trips on a fresh connection, then Harness.stop.
-// Server.shutdown does not stop the workers, and a watch that finished leaves
-// its fd registered: if the fd is still ready (a .writable watch always is),
-// the epoll worker detaches it (epoll_ctl) in the batch after the one that ran
-// the continuation. A check that has just seen the continuation's effect and
-// closes that fd at once closes it under that epoll_ctl: harmless to the
-// kernel, but two threads on one fd with no order between them, which the
-// race detector reports. The first round trip is served in that batch at the
-// earliest and the second in a later one, so the worker is done with the fd;
-// its reply is also the order the race detector sees.
-fn et_stop(mut h vtest.Harness) {
-	h.fire([
-		vtest.Script{
-			rounds: [vtest.Round{
-				send: et_req
-			}, vtest.Round{
-				send: et_req
-			}]
-		},
-	]) or {}
-	h.stop()
 }
 
 // et_ch_write writes b into the fd kept in *p (a peer or a client end).
@@ -2140,7 +2117,7 @@ fn check_pipelined_head_flush_failure(limits server.Limits) ! {
 	mut c := unsafe { et_ch }
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 	}
@@ -2213,7 +2190,7 @@ fn check_stale_event_after_close(limits server.Limits, orch []u8) ! {
 	mut c := unsafe { et_ch }
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.peer)
 	}
 	label := '${et_births(limits)} ${orch.bytestr().all_before(' HTTP')}'
@@ -2237,7 +2214,7 @@ fn check_stale_event_not_routed_to_new_watch(limits server.Limits) ! {
 	mut c := unsafe { et_ch }
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.peer)
 		et_ch_close(&c.b)
 	}
@@ -2297,7 +2274,7 @@ fn check_tombstone_steps_to_new_fd(backend server.IOBackend, limits server.Limit
 		io_multiplexing: backend
 	})!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)
@@ -2365,7 +2342,7 @@ fn check_pipelined_head_steps_to_new_fd(limits server.Limits) ! {
 	stdatomic.store_i64(&c.step, 1)
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)
@@ -2418,7 +2395,7 @@ fn check_tombstone_multi_step_same_fd(limits server.Limits) ! {
 	mut c := unsafe { et_ch }
 	mut h := vtest.start(et_uds_server(path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 	}
@@ -2510,7 +2487,7 @@ fn check_tombstone_timer_step_no_leak(backend server.IOBackend, limits server.Li
 	stdatomic.store_i64(&c.step, 2)
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 	}
@@ -2537,7 +2514,7 @@ fn check_tombstone_repeat_step_one_slot(backend server.IOBackend, limits server.
 	stdatomic.store_i64(&c.step, 3)
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)
@@ -2595,7 +2572,7 @@ fn check_tombstone_refused_step_pops(backend server.IOBackend, limits server.Lim
 	stdatomic.store_i64(&c.bad, i64(null.fd))
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		null.close()
@@ -2649,7 +2626,7 @@ fn check_tombstone_steps_to_pooled_fd_on_its_number(backend server.IOBackend, li
 	stdatomic.store_i64(&c.step, 6)
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)
@@ -2753,7 +2730,7 @@ fn check_tombstone_hold_released_once(backend server.IOBackend, limits server.Li
 	stdatomic.store_i64(&c.step, 7)
 	mut h := vtest.start(et_tombstone_server(backend, path, limits))!
 	defer {
-		et_stop(mut h)
+		h.stop()
 		et_ch_close(&c.up0)
 		et_ch_close(&c.up1)
 		et_ch_close(&c.x)

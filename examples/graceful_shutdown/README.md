@@ -4,12 +4,12 @@
 sends SIGINT). If the process just dies, every request in flight at that
 moment fails, and each rolling deploy or scale-down shows up as a burst of
 502s. This example wires both signals to `Server.shutdown(grace_ms)`, which
-stops accepting, waits for the requests already being handled, then lets the
-process exit cleanly.
+stops accepting, waits for the requests already being handled, then ends the
+workers: `srv.run()` returns and `main` cleans up and exits.
 
 The interesting part is not the call but where it is made: never inside the
 signal handler. The handler only writes one byte to a pipe; an ordinary
-thread blocked on that pipe does the drain and the `exit(0)`.
+thread blocked on that pipe calls `shutdown`.
 
 ## Run
 
@@ -39,7 +39,8 @@ built from this folder, an idle keep-alive connection open, and SIGTERM:
 [socket] Binding to 0.0.0.0:3000
 Graceful-shutdown demo on http://localhost:3000/  (send SIGTERM to drain & exit)
 listening on http://localhost:3000/
-signal received: stop accepting, draining (2s), exiting...
+signal received: stop accepting, draining (2s)...
+server ended
 ```
 
 The process exited with status 0 after 2 ms: the drain returns as soon as
@@ -64,13 +65,22 @@ after the request started, not at the 2 s cap.
   worker, where `exit()` (atexit handlers, stdio locks) or a spin in
   `shutdown()` could deadlock.
 - **A normal thread does the work.** A thread spawned before `srv.run()`
-  blocks in `os.fd_read(wake.read_fd, 1)`; on wake-up it logs, calls
-  `srv.shutdown(2000)`, then `exit(0)`. It captures `srv` by value: shutdown
-  only needs the listener fds and the shared in-flight counters.
+  blocks in `os.fd_read(wake.read_fd, 1)`; on wake-up it logs and calls
+  `srv.shutdown(2000)`. It captures `srv` by value: shutdown only needs the
+  listener fds and the shared counters.
+- **The process ends in `close_app`, after `srv.run()`**, which returns once the
+  workers have ended. `shutdown` gives `false` when that may never happen: a
+  handler that is stuck (the wait is the grace plus a second at most), or a
+  backend whose workers cannot be ended yet (io_uring, kqueue). Only then the
+  thread calls `close_app` itself. A stuck handler may still return meanwhile,
+  and `srv.run()` with it, so `close_app` takes a lock and never gives it back:
+  the cleanup runs once, and there is one `exit(0)`. Two at once can crash a
+  process on a glibc older than 2.41.
 - **What `shutdown` does** ([server/server.c.v](../../server/server.c.v)):
   closes the listening sockets so the kernel refuses new connections, then
   sums the per-worker in-flight counters until they reach zero or `grace_ms`
-  passes. A request parked with `.suspend` (a DB query, an upstream call, a
+  passes, then ends the workers, which close the connections left. A request
+  parked with `.suspend` (a DB query, an upstream call, a
   timer) counts as in flight, and so does a response still going out to a slow
   client (epoll and io_uring), so size the grace for the slowest of those. A
   stream that parks between its events holds the drain for the whole grace; a

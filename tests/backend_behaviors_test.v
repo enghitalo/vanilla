@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // Behavioural end-to-end tests for the connection state machine, run against
 // EVERY backend: HTTP/1.1 pipelining, request framing across TCP segments,
 // max_connections, read timeout, connection reaping (a silent connect, an idle
@@ -1391,7 +1392,7 @@ fn check_queue_file_peer_reset(backend server.IOBackend) ! {
 }
 
 // check_graceful_shutdown (hybrid — lifecycle owned by the test, VTEST.md):
-// serve one request, then call server_ref().shutdown(2000) from the test thread. The
+// serve one request, then call server_ref().drain(2000) from the test thread. The
 // stopwatch MEASURES the idle drain's promptness after it returned (the old
 // file's <1000ms assert) — shutdown's precise drain returns the moment the
 // in-flight counters hit zero, not after the grace. Every listener is then
@@ -1420,7 +1421,7 @@ fn check_graceful_shutdown(backend server.IOBackend) ! {
 	assert first.conns[0].frames[0].bytestr().starts_with('HTTP/1.1 200')
 
 	sw := time.new_stopwatch()
-	h.server_ref().shutdown(2000)
+	h.server_ref().drain(2000)
 	elapsed := sw.elapsed().milliseconds()
 	assert elapsed < 1000, '${backend}: idle shutdown should be prompt, took ${elapsed}ms'
 

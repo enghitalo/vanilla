@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // A watch slot that stays active after the app closed its fd must never get
 // a later file's events (vanilla#342), on the epoll and on the kqueue worker.
 // The epoll worker sends an event on a
@@ -38,6 +39,10 @@
 //     with the call, whether the second is taken or the kernel refuses it.
 //     Left armed, it ran against the next client on the connection's number,
 //     which received the earlier client's response.
+//   * the opposite (#440, epoll): a request parks on its own client's socket
+//     while the batch holds an event of that client, collected before. The
+//     event still has the accept thread's tag, but the slot is not an old one.
+//     Retired, the request waited for good, and its connection with it.
 // Every client must be served, the closed fd's continuations must never run
 // again, and a request still parked on the closed fd is closed: nothing can
 // resume it (except in the guard's case, where its slot stays as it was).
@@ -272,6 +277,20 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 		stdatomic.store_i64(&p.parks, 1)
 		return .suspend
 	}
+	if req.len > 9 && req[5] == `b` { // GET /busy: hold the worker
+		mut p := unsafe { ss }
+		stdatomic.store_i64(&p.go, 1)
+		deadline := time.sys_mono_now() + 5_000_000_000
+		for stdatomic.load_i64(&ss.hold) == 1 && time.sys_mono_now() < deadline {
+			time.sleep(time.millisecond)
+		}
+		core.append_str(mut out, ok_resp)
+		return .done
+	}
+	if req.len > 9 && req[5] == `o` { // GET /own: answer once the client's socket takes bytes
+		event_loop.watch_fd(client_fd, .writable, on_room, unsafe { nil })
+		return .suspend
+	}
 	if req.len > 9 && req[5] == `k` { // GET /kill: close the shared fd under its parked request
 		C.close(int(stdatomic.load_i64(&ss.shared_fd)))
 		closed_fd(int(stdatomic.load_i64(&ss.shared_fd)), event_loop.loop_fd)
@@ -462,6 +481,12 @@ fn on_again(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidp
 	}
 	C.close(ready_fd)
 	core.append_str(mut out, again_resp)
+	return .done
+}
+
+// on_room answers a request parked on its client's socket.
+fn on_room(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	core.append_str(mut out, kept_resp)
 	return .done
 }
 
@@ -1012,6 +1037,42 @@ fn check_two_watches_the_second_refused(backend server.IOBackend) {
 	two_watches_case(backend, '/two-bad')
 }
 
+// Two pipelined requests: the first is parked on a pooled fd, the second will
+// park on the client's socket. While another request holds the worker, the
+// pooled fd becomes ready, and then the client sends a third one: one batch, in
+// that order.
+fn check_own_socket_watch_and_an_earlier_event(backend server.IOBackend) {
+	ss_reset(true)
+	mut h := start(backend, server.ServerConfig{})
+	defer {
+		h.stop()
+	}
+	ca := tcp_socket()
+	cb := tcp_socket()
+	defer {
+		C.close(cb)
+	}
+	tcp_connect(ca, h.port())
+	send_str(ca, 'GET /give-queue HTTP/1.1\r\nHost: x\r\n\r\nGET /own HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert wait_for(&ss.parks, 1), 'the first request did not park'
+	tcp_connect(cb, h.port())
+	send_str(cb, 'GET /busy HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert wait_for(&ss.go, 1), 'the worker is not held'
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.shared_fd)))
+	send_str(ca, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+	mut p := unsafe { ss }
+	stdatomic.store_i64(&p.hold, 0)
+	want := late_resp + kept_resp + ok_resp
+	got := read_until(ca, want.len)
+	C.close(ca)
+	assert got == want, 'the request parked on its client socket was not resumed'
+	assert read_until(cb, ok_resp.len) == ok_resp
+	srv := h.server_ref()
+	sw := time.new_stopwatch()
+	srv.drain(5000)
+	assert sw.elapsed().milliseconds() < 3000, 'a request is still in flight'
+}
+
 // --- kqueue (macOS) ----------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
 // this file compiling on Linux, where the member does not exist.
@@ -1165,6 +1226,12 @@ fn test_epoll_request_owned_fd_on_the_number_of_a_pooled_one() {
 fn test_epoll_two_watches_and_the_next_client() {
 	$if linux {
 		check_two_watches_and_the_next_client(.epoll)
+	}
+}
+
+fn test_epoll_own_socket_watch_and_an_earlier_event() {
+	$if linux {
+		check_own_socket_watch_and_an_earlier_event(.epoll)
 	}
 }
 

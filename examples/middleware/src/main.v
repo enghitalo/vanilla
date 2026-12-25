@@ -21,10 +21,19 @@ module main
 // WORKS TODAY.
 import server
 import os
+import sync
 
 #include "@VMODROOT/core/libc_shim.h"
 
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
+
+// close_app ends the process, once (see examples/graceful_shutdown).
+@[noreturn]
+fn close_app(log &AccessLog, mut once sync.Mutex) {
+	once.lock()
+	log.flush()
+	exit(0)
+}
 
 fn main() {
 	// Open the access log once; the pointer is shared across all workers.
@@ -57,7 +66,8 @@ fn main() {
 	// context, on whichever thread the kernel interrupts, possibly a worker in
 	// the middle of an fwrite to this very log, and neither fflush nor exit is
 	// async-signal-safe. The handler only write(2)s a byte to a pipe; the
-	// spawned thread drains, flushes and exits in normal context.
+	// spawned thread shuts the server down in normal context, and main flushes
+	// once run() has returned.
 	wake := os.pipe()!
 	on_signal := fn [wake] (_ os.Signal) {
 		saved := C.errno
@@ -66,11 +76,13 @@ fn main() {
 	}
 	os.signal_opt(.int, on_signal)!
 	os.signal_opt(.term, on_signal)!
-	spawn fn [srv, log, wake] () {
+	mut once := sync.new_mutex()
+	spawn fn [srv, log, wake, mut once] () {
 		os.fd_read(wake.read_fd, 1) // blocks until SIGINT / SIGTERM
-		srv.shutdown(2000) // stop accepting, let in-flight requests log
-		log.flush()
-		exit(0)
+		// Stop accepting, let in-flight requests log, end the workers.
+		if !srv.shutdown(2000) {
+			close_app(log, mut once) // a held worker, or a backend that cannot end its own
+		}
 	}()
 
 	println('Middleware demo on http://localhost:3000/  (access log -> ./access.log)')
@@ -78,4 +90,5 @@ fn main() {
 	println('  GET /me      private -> 401 without "Authorization: Bearer tok-alice"')
 	println('  GET /admin   admin   -> 403 for tok-alice, 200 for tok-root')
 	srv.run()
+	close_app(log, mut once)
 }

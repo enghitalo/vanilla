@@ -14,6 +14,7 @@ import transport
 #include "@VMODROOT/core/libc_shim.h"
 
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
+fn C.dup(fd int) int
 
 fn plain_pool(o Origin) &Pool {
 	return Pool.new(Origin{
@@ -63,6 +64,24 @@ fn test_request_validation() {
 		w.release()
 	}
 	z.release()
+}
+
+// close() leaves an exchange in flight its connection; abort(), for a worker
+// that has ended, closes that one too.
+fn test_close_and_abort() {
+	mut p := plain_pool(Origin{
+		host: '127.0.0.1'
+		port: 8080
+	})
+	mut x := p.acquire() or { panic('slot') }
+	fd := C.dup(2)
+	assert fd >= 0
+	x.fd = fd
+	p.close()
+	assert x.fd == fd
+	p.abort()
+	assert x.fd == -1
+	assert C.close(fd) != 0, 'the connection was left open'
 }
 
 // Host = uri-host [ ":" port ]: the port only when it is not the scheme's

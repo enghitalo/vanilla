@@ -16,54 +16,22 @@ import time
 import core
 import server
 import pg_async
+import testkit
 import vtest
 
-struct FakePg {
-mut:
-	proc &os.Process = unsafe { nil }
-	port int
-}
-
-// start_fake_pg launches the fake server on an ephemeral port, or returns none
-// (the test then skips) when python3 is not installed.
-fn start_fake_pg() ?FakePg {
-	python := os.find_abs_path_of_executable('python3') or {
+// start_fake_pg starts tests/testdata/fake_pg.py, or returns none (the test
+// then skips) when python3 is not installed.
+fn start_fake_pg() ?testkit.Fake {
+	if !testkit.fake_pg_available() {
 		eprintln('pg_async conn-loss test: python3 not found, skipping')
 		return none
 	}
-	script := os.join_path(os.dir(@FILE), 'testdata', 'fake_pg.py')
-	port_file := os.join_path(os.vtmp_dir(), 'vanilla_fake_pg_${os.getpid()}_${time.sys_mono_now()}.port')
-	mut p := os.new_process(python)
-	p.set_args([script, port_file, '120'])
-	p.run()
-	for _ in 0 .. 1000 {
-		if os.exists(port_file) {
-			port := (os.read_file(port_file) or { '' }).trim_space().int()
-			os.rm(port_file) or {}
-			if port > 0 {
-				return FakePg{
-					proc: p
-					port: port
-				}
-			}
-		}
-		if !p.is_alive() {
-			break
-		}
-		time.sleep(10 * time.millisecond)
+	return testkit.start_fake_py(os.join_path(os.dir(@FILE), 'testdata', 'fake_pg.py'), []) or {
+		panic(err)
 	}
-	p.signal_kill()
-	p.wait()
-	panic('fake_pg.py did not start')
 }
 
-fn (mut f FakePg) stop() {
-	f.proc.signal_kill()
-	f.proc.wait()
-	f.proc.close()
-}
-
-fn (f &FakePg) cfg() pg_async.ConnConfig {
+fn fake_cfg(f &testkit.Fake) pg_async.ConnConfig {
 	return pg_async.ConnConfig{
 		host:     '127.0.0.1'
 		port:     f.port
@@ -73,8 +41,8 @@ fn (f &FakePg) cfg() pg_async.ConnConfig {
 	}
 }
 
-fn connect_nonblocking(f &FakePg) !pg_async.PgConn {
-	mut c := pg_async.PgConn.connect(f.cfg())!
+fn connect_nonblocking(f &testkit.Fake) !pg_async.PgConn {
+	mut c := pg_async.PgConn.connect(fake_cfg(f))!
 	c.set_nonblocking()!
 	return c
 }
@@ -232,7 +200,7 @@ fn test_query_error_is_typed_and_keeps_the_connection() ! {
 	assert !c.is_broken()
 	assert query_value(mut c, 'select 5')! == 5
 
-	mut blocking := pg_async.PgConn.connect(fake.cfg())!
+	mut blocking := pg_async.PgConn.connect(fake_cfg(fake))!
 	defer {
 		blocking.close()
 	}
@@ -261,7 +229,7 @@ fn test_pool_redials_a_connection_closed_by_the_server() ! {
 	defer {
 		fake.stop()
 	}
-	mut pool := pg_async.PgPool.connect(fake.cfg(), 2)!
+	mut pool := pg_async.PgPool.connect(fake_cfg(fake), 2)!
 	defer {
 		pool.close()
 	}
@@ -305,7 +273,7 @@ fn test_release_with_a_query_in_flight_retires_the_connection() ! {
 	defer {
 		fake.stop()
 	}
-	mut pool := pg_async.PgPool.connect(fake.cfg(), 1)!
+	mut pool := pg_async.PgPool.connect(fake_cfg(fake), 1)!
 	defer {
 		pool.close()
 	}

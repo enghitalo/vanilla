@@ -101,7 +101,7 @@ fn auth_tls_certs() ?string {
 }
 
 // cleartext_tls_server is fake_pg asking for a cleartext password, TLS only.
-fn cleartext_tls_server(certs string, extra []string) !testkit.FakePg {
+fn cleartext_tls_server(certs string, extra []string) !testkit.Fake {
 	mut args := ['--auth', 'cleartext', '--ssl', 'tls', '--require-ssl', '--cert',
 		os.join_path(certs, 'server.crt'), '--key', os.join_path(certs, 'server.key')]
 	args << extra

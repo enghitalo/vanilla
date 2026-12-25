@@ -21,7 +21,8 @@ const max_thread_pool_size = core.max_thread_pool_size
 pub type Limits = core.Limits
 
 // Server is a server with its listeners open: build it with new_server, serve
-// with run(), stop with shutdown(). Its fields are what new_server resolved
+// with run(), end it with shutdown(), or only stop serving with drain(). Its
+// fields are what new_server resolved
 // from the ServerConfig: build it only with new_server (the zero Server has
 // no listener).
 pub struct Server {
@@ -53,6 +54,9 @@ pub mut:
 	// on_worker_start runs once per epoll, io_uring, kqueue or IOCP worker
 	// (ServerConfig.on_worker_start).
 	on_worker_start core.WorkerStartFn = unsafe { nil }
+	// on_worker_stop runs once per epoll or IOCP worker, as shutdown() ends it
+	// (ServerConfig.on_worker_stop).
+	on_worker_stop core.WorkerStopFn = unsafe { nil }
 	// Runs ONCE on the main thread the instant the server is accepting (all
 	// listeners bound + workers spawned), right before run() blocks. See
 	// ServerConfig.after_server_start / core.AfterStartFn.
@@ -60,32 +64,38 @@ pub mut:
 	// Per-worker in-flight request counters (one per worker, each on its own
 	// cache line — written only by its worker, so no contention/false sharing).
 	// A request counts while it runs and while it is parked on a watch.
-	// shutdown() sums them to drain precisely.
+	// drain() sums them to wait precisely.
 	inflight []&core.Counter = []&core.Counter{len: max_thread_pool_size, init: &core.Counter{}}
 	// Global count of open connections (incremented at accept, decremented at
 	// close) — enforces max_connections. Touched per CONNECTION, not per request.
 	active_conns &core.Counter = &core.Counter{}
 	// Every listening socket the server accepts on. epoll uses one (socket_fd); the
 	// io_uring backend uses one SO_REUSEPORT listener per worker, all created up
-	// front in new_server so shutdown() can stop them ALL (not just worker 0's).
+	// front in new_server so drain() can stop them ALL (not just worker 0's).
 	listener_fds []int
-	// Shared shutdown flag: the first shutdown() sets it, so the io_uring accept
-	// handlers stop re-arming and the workers quit accepting. Unused by the epoll
-	// backend, whose acceptor stops once its listener reports the shutdown
-	// (EPOLLHUP) or accept() says the listener is gone (socket.listener_gone). On
-	// Windows that call also says here when its drain is over (win_drained):
-	// run() then ends the workers.
+	// Shared drain flag: the first drain() sets it, so the io_uring accept
+	// handlers stop re-arming and the workers quit accepting, and an IOCP
+	// acceptor stops. Unused by the epoll backend, whose acceptor stops once its
+	// listener reports the shutdown (EPOLLHUP) or accept() says the listener is
+	// gone (socket.listener_gone).
 	draining &core.Counter = &core.Counter{}
 	// listener_state says which thread may close socket_fd (socket.hold_listener):
 	// on epoll its acceptor, while run() accepts on it, so its number is never
 	// freed under an accept() (#163). No acceptor of the other backends holds it
-	// yet: there shutdown() closes it (io_uring: #433).
+	// yet: there drain() closes it (io_uring: #433).
 	listener_state &core.Counter = &core.Counter{}
+	// life says whether run() has workers (life_new and the states after it),
+	// where shutdown() can end them: epoll and IOCP.
+	life &core.Counter = &core.Counter{}
+	// stop_fd holds the eventfd that ends epoll's workers, once life is
+	// life_serving, and -1 once shutdown() told them to
+	// (backend_epoll.signal_stop).
+	stop_fd &core.Counter = &core.Counter{}
 	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
 	// (empty on the other backends), opaque here and never freed (ConnHandles
 	// may outlive the server). Its ring exists when
-	// ServerConfig.push_mailbox_slots > 0; shutdown() signals .shutdown through
-	// it either way.
+	// ServerConfig.push_mailbox_slots > 0; drain() signals .shutdown through it
+	// either way.
 	mailboxes []voidptr
 	// push_watermark is the pending-write bound of a pushed connection
 	// (ServerConfig.push_watermark_bytes; 0 = the default, 1 MiB).
@@ -117,25 +127,23 @@ pub fn (s &Server) push_stats() PushStats {
 	return PushStats{}
 }
 
-// shutdown performs a graceful stop: it stops every listener so the kernel
-// refuses NEW connections, then waits up to `grace_ms` for in-flight request
-// handling to finish before the caller exits the process.
+// drain stops serving and leaves the workers alive: it stops every listener,
+// so the kernel refuses NEW connections, then waits up to `grace_ms` for what
+// is in flight. run() goes on blocking, timers and watches go on firing, and a
+// client that is still connected is still answered. For an application that
+// needs its workers after it has stopped accepting (a last write through their
+// connections); otherwise call shutdown(), which drains first.
 //
-// It works for BOTH backends. epoll accepts on one listener (socket_fd); the
-// io_uring backend accepts on one SO_REUSEPORT listener per worker (all in
-// listener_fds). We set the shared `draining` flag — so io_uring accept handlers
-// stop re-arming — and shutdown(SHUT_RDWR) every listener (close() alone would
-// not cancel an io_uring multishot accept, which holds its own file reference).
-// Then each listener is closed: by shutdown() itself, except an epoll listener
-// that run() accepts on, which its acceptor closes, woken by that (#163: closed
-// from here, its number could go to a new listener while that thread still
-// called accept() on it). shutdown() waits for that close too, whatever the
-// grace: microseconds, or up to a second when the acceptor is held (by
-// after_server_start, for one). So the listener's number, and its
-// unix_socket_path, are free when it returns.
+// When it returns, the listener is closed and its number free, and so is its
+// unix_socket_path: whatever the grace, it waits for that close, microseconds,
+// or up to a second when the acceptor is held (by after_server_start, for one).
+// An epoll listener is closed by the acceptor, woken by a shutdown(2) (#163:
+// closed from here, its number could go to a new listener while that thread
+// still called accept() on it); the other backends' listeners by drain()
+// itself, after the shutdown(2) that ends io_uring's armed accepts.
 //
-// Only the first call stops anything. A later one, or one made meanwhile,
-// waits the same way, up to its own grace_ms.
+// Only the first drain() or shutdown() stops anything. A later one, or one
+// made meanwhile, waits the same way, up to its own grace_ms.
 //
 // In flight includes a request PARKED on a watch (.suspend: an async DB query,
 // an upstream call, a timer) until its continuation answers it, so size
@@ -160,55 +168,120 @@ pub fn (s &Server) push_stats() PushStats {
 // read what the wake fn wrote.
 //
 // The drain is PRECISE: it sums the per-worker in-flight counters and returns
-// the instant they all hit zero, so an idle server shuts down in ~milliseconds
+// the instant they all hit zero, so an idle server drains in ~milliseconds
 // rather than waiting the whole grace. The counters are per-worker and each on
 // its own cache line, so the per-request increment is uncontended and free on
 // the hot path (measured: no throughput change). Idle keep-alive connections
-// hold no in-flight work, so they're simply dropped on exit.
+// hold no in-flight work.
 //
-// Do NOT call it (or `exit`) inside a signal handler: the handler runs in
-// async-signal context, on whichever thread the kernel interrupts, and neither
-// call is async-signal-safe (a worker interrupted there would also spin here,
-// unable to finish its own request). Let the handler only write(2) a byte to a
-// pipe, and call shutdown from an ordinary thread blocked on that pipe, then
-// `exit(0)` — see "Graceful Shutdown" in the README and
-// examples/graceful_shutdown. It is safe to call from another thread while
-// `run()` is blocked: stopping the listeners halts new accepts; existing
-// workers finish their current request.
-pub fn (s Server) shutdown(grace_ms int) {
+// Do NOT call it, shutdown() or `exit` inside a signal handler: the handler
+// runs in async-signal context, on whichever thread the kernel interrupts, and
+// none of them is async-signal-safe (a worker interrupted there would also
+// spin here, unable to finish its own request). Let the handler only write(2)
+// a byte to a pipe, and call them from an ordinary thread blocked on that pipe
+// (see shutdown).
+pub fn (s Server) drain(grace_ms int) {
 	sw := time.new_stopwatch()
 	// Once only: by a second call the listeners' numbers may name other files
 	// (a new server's listener), which it would shut down and close.
-	first := stdatomic.compare_and_swap_u64(unsafe { &u64(&s.draining.n) }, 0, 1)
-	if first {
+	if stdatomic.compare_and_swap_u64(unsafe { &u64(&s.draining.n) }, 0, 1) {
 		s.stop_listening()
 	}
 	// Precise drain: poll the per-worker in-flight counters and return as soon
-	// as they all reach zero (or the grace deadline elapses). An idle server
-	// shuts down in ~1 ms instead of waiting the full grace.
+	// as they all reach zero (or the grace deadline elapses).
 	for {
 		ms := sw.elapsed().milliseconds()
 		if !socket.listener_released(&s.listener_state.n) {
-			if ms >= i64(grace_ms) + listener_wait_ms {
-				break
+			if ms >= i64(grace_ms) + end_wait_ms {
+				return
 			}
 		} else if ms >= grace_ms || s.in_flight() == 0 {
-			break
+			return
 		}
 		time.sleep(time.millisecond)
 	}
-	// The drain is over: the workers, and with them run(), may end
-	// (run_iocp_backend).
-	$if windows {
-		if first {
-			stdatomic.store_i64(&s.draining.n, win_drained)
-		}
-	}
 }
 
-// listener_wait_ms is how long past its grace shutdown() waits for the
-// acceptor to close the listener.
-const listener_wait_ms = 1000
+// shutdown ends the server: it drains (drain(), unless that was done), then
+// ends the workers, and run() returns. Each worker closes its connections (an
+// idle client sees the end, a subscription gets .closed) and its request-owned
+// and clientless watches, and runs on_worker_stop. A request still in flight
+// when `grace_ms` is over is cut. So is one that a connected client sends in
+// the instant between the end of the drain, nothing in flight, and the end of
+// the workers.
+//
+// true: nothing is left. false: something is, `grace_ms` plus a second after
+// the call:
+//   - a worker is held by a handler that has not returned. It ends by itself
+//     once the handler returns, and run() with it; another shutdown() then
+//     gives true. Called from a handler, shutdown() waits for that very
+//     handler, and gives false;
+//   - the backend's workers cannot be ended yet (io_uring, kqueue, poll): run()
+//     does not return, only the process's exit ends them;
+//   - on epoll, a connection that never sent a byte could not be found, and
+//     stays open: they are listed in /proc, which is not mounted, or the
+//     process is out of fds.
+//
+// Call it from an ordinary thread, never from a signal handler (see drain),
+// and clean up after run(), not after shutdown(): the main thread leaves run()
+// meanwhile, and its return ends the process. The way out on a signal:
+//
+//	spawn fn [srv, wake] () {
+//		os.fd_read(wake.read_fd, 1) // a byte the SIGTERM handler wrote
+//		if !srv.shutdown(2000) {
+//			close_app(mut once)
+//		}
+//	}()
+//	srv.run()
+//	close_app(mut once)
+//
+// The `if` is not optional: without it a process with a held worker, or on a
+// backend that cannot end them, never exits. And close_app ends the process
+// itself, once: it takes a lock that it never gives back, cleans up, and calls
+// exit(0). A held handler may return at any time, and run() with it, so both
+// threads may get there; two exit() at once can crash a process on a glibc
+// older than 2.41. See "Graceful Shutdown" in the README and
+// examples/graceful_shutdown.
+pub fn (s Server) shutdown(grace_ms int) bool {
+	sw := time.new_stopwatch()
+	s.drain(grace_ms)
+	if !ends_workers(s.io_multiplexing) {
+		return false
+	}
+	for {
+		// Once only, by whichever call finds them serving.
+		if stdatomic.compare_and_swap_u64(unsafe { &u64(&s.life.n) }, u64(life_serving),
+			u64(life_ending)) {
+			s.end_workers()
+		}
+		if socket.listener_released(&s.listener_state.n) {
+			// Once only too. Before run(), which will find no listener to hold.
+			if stdatomic.compare_and_swap_u64(unsafe { &u64(&s.life.n) }, u64(life_new),
+				u64(life_ended)) {
+				s.never_ran()
+			}
+			if stdatomic.load_i64(&s.life.n) == life_ended {
+				// A connection nobody closed would still be counted.
+				return stdatomic.load_i64(&s.active_conns.n) == 0
+			}
+		}
+		if sw.elapsed().milliseconds() >= i64(grace_ms) + end_wait_ms {
+			return false
+		}
+		time.sleep(time.millisecond)
+	}
+	return false
+}
+
+// end_wait_ms is how long past its grace drain() waits for the acceptor to
+// close the listener, and shutdown() for the workers to end.
+const end_wait_ms = 1000
+
+// The states of Server.life.
+const life_new = i64(0) // run() was not called yet
+const life_serving = i64(1)
+const life_ending = i64(2) // shutdown() told the workers to end
+const life_ended = i64(3) // they have, or there will be none
 
 // in_flight is the number of requests in flight, summed over the workers.
 fn (s Server) in_flight() i64 {
@@ -219,7 +292,7 @@ fn (s Server) in_flight() i64 {
 	return active
 }
 
-// stop_listening is the first shutdown()'s part: it says goodbye to the
+// stop_listening is the first drain()'s part: it says goodbye to the
 // subscribed connections and stops every listener. The `draining` flag is set
 // by now, so the accept-error completion of an io_uring listener observes it.
 fn (s Server) stop_listening() {
@@ -304,6 +377,11 @@ pub:
 	// with or without TLS, and io_uring), macOS/kqueue and Windows/IOCP. See
 	// core.WorkerStartFn.
 	on_worker_start core.WorkerStartFn = unsafe { nil }
+	// on_worker_stop runs once per worker, on its thread, as the last thing it
+	// does when shutdown() ends it: the counterpart of make_state. Linux/epoll
+	// (with or without TLS) and Windows/IOCP, the backends that shutdown() ends.
+	// See core.WorkerStopFn.
+	on_worker_stop core.WorkerStopFn = unsafe { nil }
 	// after_server_start runs ONCE on the main thread the moment the server is
 	// accepting connections (all listeners bound + listening, workers spawned),
 	// right before run() blocks in its accept loop. A single process-level
@@ -377,6 +455,11 @@ pub fn new_server(config ServerConfig) !Server {
 		} $else {
 			return error('on_worker_start is only supported on the Linux epoll and io_uring, macOS kqueue and Windows IOCP backends')
 		}
+	}
+	// Nor does a backend whose workers shutdown() cannot end yet run
+	// on_worker_stop.
+	if config.on_worker_stop != unsafe { nil } && !ends_workers(config.io_multiplexing) {
+		return error('on_worker_stop requires the epoll backend, or IOCP on Windows')
 	}
 
 	if config.unix_socket_path != '' {
@@ -459,7 +542,7 @@ pub fn new_server(config ServerConfig) !Server {
 
 	// Listeners the server will accept on. The first is always socket_fd. The
 	// io_uring backend is shared-nothing with one SO_REUSEPORT listener PER worker,
-	// so create the rest up front (worker 0 reuses socket_fd): then shutdown() can
+	// so create the rest up front (worker 0 reuses socket_fd): then drain() can
 	// stop them ALL, and there is no extra never-accepted listener. epoll and the
 	// other backends accept on the single socket_fd.
 	// For a UDS listener there is no SO_REUSEPORT group: every io_uring worker
@@ -481,10 +564,10 @@ pub fn new_server(config ServerConfig) !Server {
 	}
 
 	// Server push mailboxes (vanilla#230): one per epoll, kqueue or IOCP worker,
-	// built once the listeners are open, here so shutdown() can reach them;
+	// built once the listeners are open, here so drain() can reach them;
 	// never freed. With push_mailbox_slots = 0 one has no ring and no wake
 	// (eventfd; EVFILT_USER on kqueue; a message to its port on IOCP) until its
-	// worker's first subscription, only what shutdown() needs to deliver
+	// worker's first subscription, only what drain() needs to deliver
 	// .shutdown.
 	mut mailboxes := []voidptr{}
 	$if linux {
@@ -510,6 +593,7 @@ pub fn new_server(config ServerConfig) !Server {
 		handler:            config.handler
 		make_state:         config.make_state
 		on_worker_start:    config.on_worker_start
+		on_worker_stop:     config.on_worker_stop
 		after_server_start: config.after_server_start
 		limits:             config.limits
 		tls_config:         config.tls_config

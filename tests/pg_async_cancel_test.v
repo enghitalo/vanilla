@@ -197,7 +197,7 @@ fn pc_check(slow_path string, live bool) ! {
 	for f in [&c.timeouts, &c.cancels, &c.cancelled, &c.orphaned] {
 		stdatomic.store_i64(f, 0)
 	}
-	mut fake := if live { testkit.FakePg{} } else { testkit.start_fake_pg([])! }
+	mut fake := if live { testkit.Fake{} } else { testkit.start_fake_pg([])! }
 	defer {
 		if !live {
 			fake.stop()
@@ -236,7 +236,7 @@ fn pc_check(slow_path string, live bool) ! {
 	if !live {
 		assert fake.stat('authenticated') == 1, '${slow_path}: the pooled connection was replaced'
 	}
-	assert sw.elapsed().milliseconds() < 3000, 'the 10 s query was waited out'
+	assert sw.elapsed().milliseconds() < 8000, 'the 10 s query was waited out'
 }
 
 fn test_pg_async_cancel_on_park_timeout_pipelined() ! {

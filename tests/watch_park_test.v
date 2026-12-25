@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // A request parked on a watched fd (event_loop.watch_fd + .suspend), end to
 // end, on the backends that resume a client's request from a watch whatever
 // the platform offers: epoll on Linux, kqueue on macOS, IOCP on Windows. Only
