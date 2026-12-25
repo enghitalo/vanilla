@@ -78,6 +78,9 @@ pub const op_poll = u8(4)
 pub const op_accept_resume = u8(5)
 // op_ignored: a request whose completion nobody waits for (prepare_poll_remove).
 pub const op_ignored = u8(6)
+// op_hangup: the poll that tells when a parked connection's client leaves
+// (prepare_hangup_poll).
+pub const op_hangup = u8(7)
 
 // poll(2) event bits (asm-generic/poll.h; identical values to the epoll bits) for
 // prepare_poll masks and for decoding a poll CQE's res (which carries the RETURNED
@@ -86,6 +89,7 @@ pub const pollin = u32(0x001)
 pub const pollout = u32(0x004)
 pub const pollerr = u32(0x008)
 pub const pollhup = u32(0x010)
+pub const pollrdhup = u32(0x2000)
 
 // IO uring CQE flags
 pub const ioring_cqe_f_more = u32(1 << 1)
@@ -689,6 +693,18 @@ pub mut:
 	// pointer would dangle if a resume appended to, and thereby reallocated, the
 	// buffer). The op_poll CQE on awaiting_fd is what eventually resumes it.
 	awaiting_fd int = -1
+	// Where the park's deadline is in Worker.timers, -1 without one.
+	park_timer int = -1
+	// The poll for the client's hangup is armed (prepare_hangup_poll).
+	hangup_armed bool
+}
+
+// ParkTimer is one armed park deadline (the server's iou_arm_park_timer): when
+// it is due (monotonic ns), and whose it is.
+pub struct ParkTimer {
+pub:
+	at   u64
+	conn &Connection = unsafe { nil }
 }
 
 // ==================== Worker Structure ====================
@@ -712,6 +728,10 @@ pub mut:
 	// Keep-alive idle budget in ns, resolved once at worker start from
 	// Limits.idle_ms(); 0 ⇒ no idle deadlines.
 	idle_ns u64
+	// The default park deadline in ns (Limits.park_timeout_ms), 0 for none, and
+	// the armed ones, a binary min-heap by `at`.
+	park_ns u64
+	timers  []ParkTimer
 	// Graceful-shutdown plumbing (set in io_uring_worker_main):
 	//   inflight — this worker's own in-flight counter (requests being handled,
 	//     posted response sends, connections parked on a watch); Server.shutdown()
@@ -1007,6 +1027,10 @@ pub fn prepare_poll(ring &Ring, fd int, poll_mask u32) bool {
 // another, and the completion of a poll armed for an earlier one must not be
 // taken for the present one's.
 pub fn prepare_tagged_poll(ring &Ring, fd int, poll_mask u32, tag u16) bool {
+	return queue_poll(ring, fd, poll_mask, encode_poll(fd, tag))
+}
+
+fn queue_poll(ring &Ring, fd int, poll_mask u32, user_data u64) bool {
 	sqe := get_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
@@ -1021,7 +1045,7 @@ pub fn prepare_tagged_poll(ring &Ring, fd int, poll_mask u32, tag u16) bool {
 			opcode:    ioring_op_poll_add
 			fd:        fd
 			op_flags:  mask
-			user_data: encode_poll(fd, tag)
+			user_data: user_data
 		}
 	}
 	return true
@@ -1034,6 +1058,10 @@ pub fn prepare_tagged_poll(ring &Ring, fd int, poll_mask u32, tag u16) bool {
 // completions (the poll's -ECANCELED, and this one's, op_ignored) say
 // nothing. Returns false if the SQ is full.
 pub fn prepare_poll_remove(ring &Ring, fd int, tag u16) bool {
+	return queue_poll_remove(ring, encode_poll(fd, tag))
+}
+
+fn queue_poll_remove(ring &Ring, user_data u64) bool {
 	sqe := get_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
@@ -1042,11 +1070,42 @@ pub fn prepare_poll_remove(ring &Ring, fd int, tag u16) bool {
 		*sqe = Sqe{
 			opcode:    ioring_op_poll_remove
 			fd:        -1
-			addr:      encode_poll(fd, tag)
+			addr:      user_data
 			user_data: encode_user_data(op_ignored, nil)
 		}
 	}
 	return true
+}
+
+// encode_hangup is the user_data of a connection's hangup poll: its slot, and
+// enough of its conn_id to tell it from the slot's next one.
+@[inline]
+fn encode_hangup(w &Worker, c &Connection) u64 {
+	slot := (u64(c) - u64(w.conns.data)) / sizeof(Connection)
+	return encode_user_data(op_hangup, voidptr((slot << poll_tag_shift) | u64(u32(c.conn_id))))
+}
+
+// hangup_connection returns the connection an op_hangup completion is about,
+// nil when it has been released.
+@[direct_array_access]
+pub fn hangup_connection(w &Worker, user_data u64) &Connection {
+	c := unsafe { &w.conns[int(u16(user_data >> poll_tag_shift))] }
+	if c.conn_id == 0 || u32(c.conn_id) != u32(user_data) {
+		return unsafe { nil }
+	}
+	return unsafe { c }
+}
+
+// prepare_hangup_poll polls the socket of `c` for its client's hangup (a FIN,
+// or a failed connection), and for nothing else: bytes that arrive do not
+// complete it. Returns false if the SQ is full.
+pub fn prepare_hangup_poll(w &Worker, c &Connection) bool {
+	return queue_poll(&w.ring, c.fd, pollrdhup, encode_hangup(w, c))
+}
+
+// prepare_hangup_remove removes it (see prepare_poll_remove).
+pub fn prepare_hangup_remove(w &Worker, c &Connection) bool {
+	return queue_poll_remove(&w.ring, encode_hangup(w, c))
 }
 
 // io_uring_available reports whether this process can actually set up an io_uring
