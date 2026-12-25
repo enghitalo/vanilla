@@ -750,7 +750,7 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 
 @[direct_array_access]
 fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, active_conns &core.Counter, ring_entries u32) {
-	io_uring.prepare_accept(&worker.ring, worker.socket_fd, worker.use_multishot)
+	iou_arm_accept(worker) // on_worker_start may have filled the SQ
 
 	// The deadline sweep runs only when a timeout (read, write or idle) is
 	// configured; otherwise the loop blocks indefinitely — no clock read, no wake

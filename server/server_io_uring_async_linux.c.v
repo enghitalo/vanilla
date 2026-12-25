@@ -32,12 +32,10 @@ module server
 //     write-completion path releases the slot — the pooled DB reply is thereby
 //     always drained IN ORDER, so none of epoll's disconnect tombstoning
 //     (reactor_orphan_single / eager mark_dead) is needed for that. The `dead`
-//     tombstone on queue slots IS load-bearing for the lost-resume close: a
-//     pipelined head released because it suspended without re-arming stays
-//     queued as dead, so its in-flight reply is still consumed in order
-//     against a scratch buffer — and a new client that reuses the released
-//     slot and fd number is never resumed with the stale continuation. So
-//     here only the runtime's own tombstones run with event_loop.orphaned()
+//     tombstone on queue slots is for a park its handler rejected: the
+//     reply still due is consumed in order against a scratch buffer, and a
+//     new client that reuses the released slot and fd number is never resumed
+//     with the stale continuation. So here only the runtime's own tombstones run with event_loop.orphaned()
 //     (this one, a rejected park's, and the steps they take): the
 //     continuation of a client that left while parked runs as a live one.
 //
@@ -145,16 +143,14 @@ mut:
 	// connection), armed via watch_persistent — never closed by the runtime.
 	// Sticky once set (re-stamped on every park of a pool fd).
 	persistent bool
-	// tag: which activation of this slot it is. Every poll carries the tag of
-	// the one it was armed in, so the completion of an earlier one (a sibling of
-	// the poll that drained the queue, a watch that was taken down, a file the
-	// number no longer names) is told apart and dropped.
+	// armed: the slot's poll has not completed. There is one at most: a watch
+	// on a fd that has one replaces it (iou_queue_poll).
+	armed bool
+	// tag: which poll of this number's it is. A completion with another tag, of
+	// a poll that was replaced or removed too late, is dropped.
 	tag u16
 	// mask: the events the last watch here asked for.
 	mask u32
-	// polls armed in this activation and not completed yet: what
-	// iou_cancel_polls has to remove.
-	polls int
 }
 
 // IouStranded is a connection whose watch went with the file it waited on
@@ -297,13 +293,11 @@ fn (mut env IouEnv) iou_reactor_watch(ext_fd int, conn &io_uring.Connection, con
 	}
 }
 
-// iou_activate starts a new activation of ext_fd's slot: see
-// IouWatchEntry.tag.
+// iou_activate takes ext_fd's slot, which is free, into use.
 @[direct_array_access; inline]
 fn (mut env IouEnv) iou_activate(ext_fd int) {
 	env.watches[ext_fd].active = true
-	env.watches[ext_fd].tag++
-	env.watches[ext_fd].polls = 0
+	env.watches[ext_fd].armed = false
 }
 
 // iou_promote moves ext_fd's single watch to the (empty) queue.
@@ -319,10 +313,16 @@ fn (mut env IouEnv) iou_promote(ext_fd int, dead bool) {
 	}
 }
 
-// iou_waits reports whether conn (nil: the clientless one) has a live watch on
-// ext_fd, whose slot is active: its next watch there is a re-arm.
+// iou_waits reports whether conn has a live watch on ext_fd, whose slot is
+// active: its next watch there is a re-arm. A clientless one (conn nil) has none
+// while it runs, as its slot was cleared before, unless it runs from the queue:
+// clientless watches are not told apart, and any other is not the caller's.
 @[direct_array_access]
 fn (env &IouEnv) iou_waits(ext_fd int, conn &io_uring.Connection) bool {
+	if unsafe { conn == nil } {
+		return env.rearming_dead && ext_fd == env.dead_fd && env.watches[ext_fd].queue.len > 0
+			&& env.watches[ext_fd].queue[0].client_fd < 0
+	}
 	if env.watches[ext_fd].queue.len == 0 {
 		return env.watches[ext_fd].conn == conn
 	}
@@ -369,44 +369,38 @@ fn (mut env IouEnv) iou_strand(ext_fd int, conn &io_uring.Connection, conn_id u6
 	env.deferred = true
 }
 
-// iou_drop_watch frees ext_fd's slot together with its armed polls, for a
+// iou_drop_watch frees ext_fd's slot together with its armed poll, for a
 // watch that ends without being ready.
 @[direct_array_access]
 fn (mut env IouEnv) iou_drop_watch(ext_fd int) {
 	if !env.watches[ext_fd].active {
 		return
 	}
-	env.iou_cancel_polls(ext_fd)
+	env.iou_cancel_poll(ext_fd)
 	env.iou_reactor_clear(ext_fd)
 }
 
-// iou_cancel_polls removes the polls of ext_fd's slot that have not completed.
-// Dropping their completions is not enough: an armed poll holds the file, so
+// iou_cancel_poll removes the poll of ext_fd's slot, if it has not completed.
+// Dropping its completion is not enough: an armed poll holds the file, so
 // close(ext_fd) would not end a socket or a pipe until the poll fired
 // (io_uring.prepare_poll_remove).
 @[direct_array_access; noinline]
-fn (mut env IouEnv) iou_cancel_polls(ext_fd int) {
+fn (mut env IouEnv) iou_cancel_poll(ext_fd int) {
+	if !env.watches[ext_fd].armed {
+		return
+	}
+	env.watches[ext_fd].armed = false
 	tag := env.watches[ext_fd].tag
-	mut kept := 0
 	for i in 0 .. env.pending_polls.len {
-		if env.pending_polls[i].fd != ext_fd {
-			env.pending_polls[kept] = env.pending_polls[i]
-			kept++
+		if env.pending_polls[i].fd == ext_fd && env.pending_polls[i].tag == tag {
+			env.pending_polls.delete(i) // it never reached the ring
+			return
 		}
 	}
-	env.watches[ext_fd].polls -= env.pending_polls.len - kept
-	unsafe {
-		env.pending_polls.len = kept
+	if !io_uring.prepare_poll_remove(&env.worker.ring, ext_fd, tag) {
+		io_uring.submit(&env.worker.ring) // the SQ is full: flush it, once
+		io_uring.prepare_poll_remove(&env.worker.ring, ext_fd, tag)
 	}
-	for _ in 0 .. env.watches[ext_fd].polls {
-		if !io_uring.prepare_poll_remove(&env.worker.ring, ext_fd, tag) {
-			io_uring.submit(&env.worker.ring) // the SQ is full: flush it, once
-			if !io_uring.prepare_poll_remove(&env.worker.ring, ext_fd, tag) {
-				break
-			}
-		}
-	}
-	env.watches[ext_fd].polls = 0
 }
 
 // iou_grow_watches doubles the table until ext_fd fits (out of line: it runs a
@@ -468,7 +462,7 @@ fn (mut env IouEnv) iou_reactor_tombstone(ext_fd int, client_fd int, cont core.W
 // (protocol sync), so the park is TOMBSTONED — drain_pipelined_iou runs it against
 // a scratch buffer and discards — never erased. A request-owned fd is cleared and
 // closed (the app's continuation will never run to close it): epoll async_close
-// parity. Its armed poll is removed first (iou_cancel_polls). Out of line: no request that waits on one fd gets here.
+// parity. Its armed poll is removed first (iou_cancel_poll). Out of line: no request that waits on one fd gets here.
 @[noinline]
 fn (mut env IouEnv) iou_detach_rejected_watch(ext_fd int, conn &io_uring.Connection) {
 	if ext_fd < 0 || ext_fd >= env.watches.len || !env.watches[ext_fd].active {
@@ -592,8 +586,17 @@ fn iou_names_no_file(fd int) bool {
 // register_dead_watch twin, out of line likewise.
 @[noinline]
 fn iou_register_dead_watch(mut w core.EventLoop, mut env IouEnv, ext_fd int, interest core.WatchInterest, cont core.WakeFn, udata voidptr) {
-	if ext_fd < 0 || (ext_fd == env.failed_fd && iou_names_no_file(ext_fd)) {
-		// A failed fd (see iou_register_watch): a step away, refused (#257).
+	if ext_fd < 0 {
+		// A step away, refused (#257), unless the run has a watch from before,
+		// which it keeps.
+		env.refused = true
+		return
+	}
+	if w.last_watched >= 0 && w.last_watched != ext_fd {
+		env.iou_close_dead_step(w.last_watched, w.client_fd) // see iou_register_watch (#415)
+	}
+	if ext_fd == env.failed_fd && iou_names_no_file(ext_fd) {
+		// A failed fd (see iou_register_watch): refused likewise.
 		w.last_watched = -1
 		env.refused = true
 		return
@@ -639,6 +642,10 @@ fn iou_register_dead_watch(mut w core.EventLoop, mut env IouEnv, ext_fd int, int
 			env.watches[ext_fd].queue[last].cont = cont
 			env.watches[ext_fd].queue[last].udata = udata
 		} else {
+			if ext_fd < env.watches.len && env.watches[ext_fd].active
+				&& !env.watches[ext_fd].persistent {
+				env.iou_retire(ext_fd) // a closed fd's slot: see iou_register_watch (#342)
+			}
 			env.iou_reactor_tombstone(ext_fd, w.client_fd, cont, udata)
 			env.dead_step_fd = i32(ext_fd)
 		}
@@ -651,26 +658,29 @@ fn iou_register_dead_watch(mut w core.EventLoop, mut env IouEnv, ext_fd int, int
 // (query submitted) and cannot observe a failure, so the park must not be
 // dropped: the worker loop re-queues pending polls right after its next submit
 // frees SQ slots. POLL_ADD reports current readiness at submit, so a late arm
-// cannot lose the wakeup.
+// cannot lose the wakeup. A poll armed here before is replaced: another client's
+// on a shared fd, or this one's, of a park that timed out and waits on. Kept,
+// each would run the head of the queue once more for nothing, and they would
+// pile up for as long as the queue does not empty. (Not kept in place of the
+// new one: the app may have closed the file since and opened another, which
+// got the number and which the old poll knows nothing of.)
 @[direct_array_access]
 fn (mut env IouEnv) iou_queue_poll(ext_fd int, mask u32) {
+	if env.watches[ext_fd].armed {
+		env.iou_cancel_poll(ext_fd)
+	}
+	env.watches[ext_fd].tag++
 	tag := env.watches[ext_fd].tag
 	env.watches[ext_fd].mask = mask
+	env.watches[ext_fd].armed = true
 	if io_uring.prepare_tagged_poll(&env.worker.ring, ext_fd, mask, tag) {
-		env.watches[ext_fd].polls++
 		return
-	}
-	for p in env.pending_polls {
-		if p.fd == ext_fd && p.tag == tag {
-			return
-		}
 	}
 	env.pending_polls << PendingIouPoll{
 		fd:   ext_fd
 		mask: mask
 		tag:  tag
 	}
-	env.watches[ext_fd].polls++
 	env.deferred = true
 }
 
@@ -682,7 +692,7 @@ fn iou_retry_pending_polls(mut env IouEnv) {
 	mut kept := 0
 	for i in 0 .. env.pending_polls.len {
 		p := env.pending_polls[i]
-		if env.watches[p.fd].active && env.watches[p.fd].tag == p.tag {
+		if env.watches[p.fd].armed && env.watches[p.fd].tag == p.tag {
 			if !io_uring.prepare_tagged_poll(&env.worker.ring, p.fd, p.mask, p.tag) {
 				env.pending_polls[kept] = p
 				kept++
@@ -706,9 +716,11 @@ fn iou_run_deferred(mut env IouEnv, limits Limits, active_conns &core.Counter) {
 		if !iou_serves(conn, s.conn_id) || conn.awaiting_fd < 0 {
 			continue
 		}
+		iou_inflight_add(env.worker, 1) // until what it owes is counted by its send
 		iou_unpark(env.worker, mut *conn)
 		conn.close_after_send = true
 		iou_finish_resume(mut env, mut *conn, limits, active_conns)
+		iou_inflight_add(env.worker, -1)
 	}
 	env.deferred = env.pending_polls.len > 0
 }
@@ -958,10 +970,11 @@ fn iou_finish_resume(mut env IouEnv, mut conn io_uring.Connection, limits Limits
 fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active_conns &core.Counter) {
 	ext_fd := io_uring.decode_ext_fd(cqe.user_data)
 	if ext_fd < 0 || ext_fd >= env.watches.len || !env.watches[ext_fd].active
+		|| !env.watches[ext_fd].armed
 		|| env.watches[ext_fd].tag != io_uring.decode_poll_tag(cqe.user_data) {
-		return // no watch, or a later one than this poll's (IouWatchEntry.tag)
+		return // no watch, or a later poll than this one (IouWatchEntry.tag)
 	}
-	env.watches[ext_fd].polls--
+	env.watches[ext_fd].armed = false
 	// Hold an in-flight count across the resume, as the epoll on_watch_ready
 	// does: the resumed connection's park count is dropped before its
 	// continuation runs, and a .done response is counted only once its send
@@ -1154,15 +1167,8 @@ fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err boo
 	env.dead_held = false
 	env.dead_fd = -1
 	stepped := dead_loop.last_watched
-	if stepped >= 0 && stepped != ext_fd && stepped != slot.client_fd
-		&& !(stepped < env.watches.len && env.watches[stepped].active)
-		&& !env.iou_is_live_conn_fd(stepped) {
-		// A request-owned fd, left unrecorded by iou_register_watch (#231):
-		// its client is gone, so close it (iou_detach_rejected_watch's rule).
-		// The dead client's own number, or a connection's, is never closed
-		// (a watch on the former is refused, and the run held it, so no fd
-		// the run created has it: #257).
-		C.close(stepped)
+	if stepped >= 0 && stepped != ext_fd {
+		env.iou_close_dead_step(stepped, slot.client_fd)
 	}
 	// A step that was refused (its last watch armed nothing) moved away
 	// from ext_fd too: it read its reply there (#257). And no reply comes on an
@@ -1185,6 +1191,22 @@ fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err boo
 	// reply (#231).
 	env.iou_pop_head(ext_fd, &slot)
 	return true
+}
+
+// iou_close_dead_step closes stepped, a fd that the running tombstone's
+// continuation watched and will not wait on, when it is a request-owned one,
+// which iou_register_dead_watch left unrecorded (#231): its client is gone, so
+// close it (iou_detach_rejected_watch's rule). A persistent step stays (a
+// tombstone now, so active), and so does the dead client's own number, or a
+// connection's (a watch on the former is refused, and the run held it, so no fd
+// the run created has it: #257).
+fn (env &IouEnv) iou_close_dead_step(stepped int, client_fd int) {
+	if stepped == env.dead_fd || stepped == client_fd
+		|| (stepped < env.watches.len && env.watches[stepped].active)
+		|| env.iou_is_live_conn_fd(stepped) {
+		return
+	}
+	C.close(stepped)
 }
 
 // drain_pipelined_iou fans one readiness edge on a multiplexed pg connection out
@@ -1317,6 +1339,9 @@ fn (mut env IouEnv) iou_pop_head(ext_fd int, slot &IouParkSlot) {
 @[direct_array_access; inline]
 fn (mut env IouEnv) iou_reactor_clear_if_drained(ext_fd int) {
 	if env.watches[ext_fd].queue.len == 0 {
+		if env.watches[ext_fd].armed {
+			env.iou_cancel_poll(ext_fd) // it watched ext_fd again, and then answered
+		}
 		env.watches[ext_fd].active = false
 	}
 }

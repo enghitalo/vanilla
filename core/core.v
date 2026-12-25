@@ -280,6 +280,10 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // watch_fd() so they are closed on disconnect and do not leak. A continuation
 // that watches such an fd again (the reply came in part) calls this again: a
 // plain watch_fd() there makes the fd the request's, closed on disconnect.
+// Only fds watched this way are shared: every watch on one that other requests
+// wait on has to be persistent. (The io_uring worker takes any other watch
+// there, watch_fd() or watch_fd_background(), for one on a new file under the
+// number, and closes the connections that wait on the old one.)
 pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.set_deadline(fd, 0)
 	event_loop.persistent = true
@@ -383,7 +387,7 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 // disconnects while parked is noticed only when its request resumes, so that
 // run is a live one (.ready) whose answer fails to send, and no park times
 // out (deadlines are the epoll, kqueue and IOCP workers'); a park rejected
-// there, or a pipelined one that suspends without a watch, runs orphaned. The
+// there runs orphaned. The
 // kqueue and IOCP workers run their tombstones so too: a client that left while
 // parked on a caller-owned fd or on a fd others wait on, a park its handler
 // rejected, and a park that timed out.
