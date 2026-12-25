@@ -9,6 +9,7 @@ module main
 // async route needs a timer fd, which Windows does not have.
 import http2
 import server
+import time
 import vtest
 
 const e2e_home_body = 'hello over one handler\n'.bytes()
@@ -249,5 +250,63 @@ fn test_http2_graceful_shutdown_end_to_end() ! {
 		mut goaway := []u8{}
 		http2.write_goaway(mut goaway, 3, .no_error)
 		assert e2e_index_bytes(c.raw, goaway) >= 0, 'no GOAWAY: ${c.raw.hex()}'
+	}
+}
+
+// A graceful shutdown while an answer waits for the client's window: shutdown()
+// returns once it is out (bridge_event returns .suspend).
+fn test_http2_shutdown_waits_for_what_the_window_holds() ! {
+	$if tinyc {
+		eprintln('[test] takeover is inert under tcc; skipping')
+		return
+	}
+	$if linux {
+		mut h := vtest.start(server.ServerConfig{
+			io_multiplexing: .epoll // the only backend that has it
+			handler:         handle
+			make_state:      make_worker
+		})!
+		defer {
+			h.stop()
+		}
+		mut opening := []u8{}
+		opening << http2.preface
+		http2.write_settings(mut opening, [
+			http2.Setting{
+				id:  4 // INITIAL_WINDOW_SIZE
+				val: 10
+			},
+		])
+		opening << e2e_post_echo(1, 'x'.repeat(99) + '!')
+		sent := h.fire([
+			vtest.Script{
+				rounds: [
+					vtest.Round{
+						send:  opening
+						until: e2e_until_bytes('xxxxxxxxxx'.bytes())
+					},
+				]
+			},
+		])!
+		mut srv := h.server_ref()
+		stopped := chan bool{cap: 1}
+		spawn fn [mut srv, stopped] () {
+			srv.shutdown(10_000)
+			stopped <- true
+		}()
+		mut goaway := []u8{}
+		http2.write_goaway(mut goaway, 1, .no_error)
+		h.wait(sent.group, e2e_until_bytes(goaway))!
+		time.sleep(100 * time.millisecond)
+		assert stopped.len == 0, 'shutdown() did not wait for the answer the window holds back'
+		mut wu := []u8{}
+		http2.write_window_update(mut wu, 1, 1000)
+		out := h.send(sent.group, wu, fn (_ []u8) bool {
+			return false // until the server closes
+		})!
+		c := out.conns[0]
+		assert c.eof && !c.reset
+		assert e2e_index_bytes(c.raw, 'xxx!'.bytes()) >= 0, 'the held answer was cut'
+		_ := <-stopped
 	}
 }

@@ -39,9 +39,11 @@ fn counting_post(mbox voidptr, fd int, epoch u64, tag u64, data []u8) core.PostR
 // recording_loop is an event loop whose subscribe and wake_after are recorded in `r`.
 fn recording_loop(r &Recorded) core.EventLoop {
 	return core.EventLoop{
-		reactor:         voidptr(r)
-		subscribe_hook:  record_subscribe
-		wake_after_hook: record_wake_after
+		reactor:    voidptr(r)
+		conn_hooks: &core.ConnHooks{
+			subscribe:  record_subscribe
+			wake_after: record_wake_after
+		}
 	}
 }
 

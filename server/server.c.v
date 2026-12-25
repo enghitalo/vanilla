@@ -163,13 +163,16 @@ pub fn (s &Server) push_stats() PushStats {
 // for the whole grace, unless Limits.write_timeout_ms closes it first. So,
 // there too, is the reply to a streamed upload (a body above 1 MiB), which goes out
 // only once the whole body came; Limits.read_timeout_ms bounds one that stalls.
-// What a ConnHandler has not written yet is not: an HTTP/2 response that waits
-// for its client's flow-control window.
+// What a ConnHandler has not written yet is not, unless its connection asks to
+// be waited for (below): an HTTP/2 response that waits for its client's
+// flow-control window.
 //
 // A subscribed connection (core.EventLoop.subscribe: an SSE stream, a
 // WebSocket) is not parked: its wake fn gets .shutdown, and the drain waits
 // for that delivery, not for the connection, nor for a client that is slow to
-// read what the wake fn wrote.
+// read what the wake fn wrote. On epoll the wake fn may ask for more: when it
+// returns .suspend, the connection is in flight until it closes. So is a wait
+// that did not park it (core.EventLoop.watch_fd_stream), while it is open.
 //
 // The drain is PRECISE: it sums the per-worker in-flight counters and returns
 // the instant they all hit zero, so an idle server drains in ~milliseconds

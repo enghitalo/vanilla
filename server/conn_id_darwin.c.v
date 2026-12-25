@@ -35,17 +35,21 @@ fn (mut w KqWorker) take_conn_id() u64 {
 	return id
 }
 
+const kq_conn_hooks = core.ConnHooks{
+	subscribe:  kq_subscribe_conn
+	wake_after: kq_wake_after_conn
+}
+
 // conn_loop is the EventLoop a handler, ConnHandler, continuation or wake fn
 // of connection fd runs with.
 @[inline]
 fn (mut w KqWorker) conn_loop(fd int, cs &KqConn) core.EventLoop {
 	return core.EventLoop{
-		client_fd:       fd
-		loop_fd:         w.kq
-		reactor:         unsafe { voidptr(w) }
-		register:        kqueue_async_register
-		subscribe_hook:  kq_subscribe_conn
-		wake_after_hook: kq_wake_after_conn
-		conn_id:         cs.conn_id
+		client_fd:  fd
+		loop_fd:    w.kq
+		reactor:    unsafe { voidptr(w) }
+		register:   kqueue_async_register
+		conn_hooks: unsafe { &kq_conn_hooks }
+		conn_id:    cs.conn_id
 	}
 }
