@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // new_server returns listener failures to its caller instead of exit(1)-ing
 // the process from inside the library (issue #188): this binary surviving to
 // run its asserts is half of each test. The other half is that a failed
