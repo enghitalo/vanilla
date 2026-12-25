@@ -138,7 +138,8 @@ pub fn (s &Server) push_stats() PushStats {
 // connections); otherwise call shutdown(), which drains first.
 //
 // When it returns, the listener is closed and its number free, and so is its
-// unix_socket_path: whatever the grace, it waits for that close, microseconds.
+// unix_socket_path, unless another server took that: whatever the grace, it
+// waits for that close, microseconds.
 // But when the acceptor is held (by after_server_start, for one, or on io_uring
 // and poll, whose workers accept, by requests that came before), it waits a
 // second and returns; the listener, which refuses clients by then, is closed
@@ -352,12 +353,8 @@ fn (s Server) stop_listening() {
 			iou_signal_drain(s.drain_fd)
 		}
 	}
-	// The socket file outlives the process unless removed. Before the listener
-	// closes: from then on another server may own the path
-	// (create_unix_server_socket also unlinks a stale one defensively).
-	if s.unix_socket_path != '' {
-		socket.unlink_socket_path(s.unix_socket_path)
-	}
+	// The socket file outlives the process unless removed.
+	s.listeners.unlink_path()
 	s.listeners.shut()
 }
 
@@ -634,7 +631,7 @@ pub fn new_server(config ServerConfig) !Server {
 		threads:            []thread{len: n_workers, cap: n_workers}
 		inflight:           []&core.Counter{len: n_workers, init: &core.Counter{}}
 		listener_fds:       listener_fds
-		listeners:          socket.new_listeners(listener_fds)
+		listeners:          socket.new_listeners(listener_fds, config.unix_socket_path)
 		mailboxes:          mailboxes
 		push_watermark:     config.push_watermark_bytes
 	}
