@@ -11,6 +11,7 @@
 //         database connection
 //   t N — the same, for at most sw_deadline_ms
 //   j N — tries the wait N on the wait N-1's own pipe, for the other interest
+//   k N — tries the wait N on the shared fd, but as its own
 //   y N — makes the wait N, open on its own pipe, again on the shared fd
 //   z N — closes the shared fd, and makes the wait N on the new shared fd,
 //         which takes the number
@@ -383,6 +384,14 @@ fn sw_lines(buf []u8, mut out []u8, client_fd int, _takeover_state voidptr, _wor
 				mut s := unsafe { sw }
 				ok := event_loop.watch_fd_stream(s.waits[n - 1].r, .writable, sw_wake,
 					unsafe { voidptr(&s.waits[n]) })
+				core.append_str(mut out, if ok { 'accepted\n' } else { 'refused\n' })
+			}
+			`k` {
+				mut s := unsafe { sw }
+				ok := event_loop.watch_fd_stream(int(stdatomic.load_i64(&s.pool_r)), .readable,
+					sw_wake, unsafe { voidptr(&s.waits[n]) },
+					timeout_ms: sw_deadline_ms
+				)
 				core.append_str(mut out, if ok { 'accepted\n' } else { 'refused\n' })
 			}
 			`y` {
@@ -898,7 +907,7 @@ fn check_a_wait_that_moves(backend server.IOBackend) ! {
 
 // Replies that come together, for two connections and for a wait cancelled in
 // between: each answer goes out at once. And a second wait on a fd that is
-// another's own is refused.
+// another's own is refused, and so is one that takes a shared fd for its own.
 fn check_replies_that_come_together(backend server.IOBackend) ! {
 	mut h := sw_start(backend)!
 	defer {
@@ -917,8 +926,12 @@ fn check_replies_that_come_together(backend server.IOBackend) ! {
 	assert sw_until(&s.orphaned, 1)
 	h.send(b, 'o4\nj5\n'.bytes(), vtest.count('ed\n', 1))!
 	assert sw_answer(4, `E`)
-	o := h.wait(b, vtest.count('4:E\n', 1))!
-	assert sw_after(o) == '+1\n1:B\n+4\nrefused\n4:E\n', '${backend}: ${sw_after(o)}'
+	h.wait(b, vtest.count('4:E\n', 1))!
+	h.send(b, 's6\nk7\n'.bytes(), vtest.count('refused\n', 2))!
+	time.sleep(2 * sw_deadline_ms * time.millisecond) // it is not there to expire
+	assert sw_reply(`F`)
+	o := h.wait(b, vtest.count('6:F\n', 1))!
+	assert sw_after(o) == '+1\n1:B\n+4\nrefused\n4:E\n+6\nrefused\n6:F\n', '${backend}: ${sw_after(o)}'
 	sw_balanced(backend)
 }
 
