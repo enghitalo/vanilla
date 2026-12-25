@@ -1206,8 +1206,9 @@ pub fn io_uring_available() bool {
 // holds all probe rings at once before tearing them down because the failure
 // modes are cumulative, not per-ring: a false positive from a one-ring probe is
 // exactly how a constrained host (tight memlock/memcg, or a sandbox that allows
-// io_uring_setup but caps it) lets worker 0 up but kills worker N mid-startup. Returns false when the kernel is
-// too old, the syscall is sandbox-blocked, or the host can't hold all rings.
+// io_uring_setup but caps it) lets worker 0 up but kills worker N mid-startup.
+// Returns false when the kernel is too old, the syscall is sandbox-blocked, or
+// the host can't hold all rings.
 // Costs a handful of syscalls and leaks nothing; off the hot path.
 pub fn io_uring_available_for(workers int) bool {
 	_, errno := probe_rings(workers)

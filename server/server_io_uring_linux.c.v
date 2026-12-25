@@ -39,8 +39,9 @@ fn C.sched_setaffinity(pid int, cpusetsize u64, mask voidptr) int
 fn iou_probe_linux() IouProbe {
 	// VANILLA_NO_IOURING is the operator/CI kill-switch. A probe cannot be
 	// atomic with server startup: on a host that caps io_uring (memcg/memlock),
-	// concurrent processes race for ring capacity, so a probe that passes at time T does not stop worker N's ring from failing a
-	// moment later. Environments like that declare themselves unfit explicitly.
+	// concurrent processes race for ring capacity, so a probe that passes at time
+	// T does not stop worker N's ring from failing a moment later. Environments
+	// like that declare themselves unfit explicitly.
 	if os.getenv('VANILLA_NO_IOURING') != '' {
 		return IouProbe{
 			status: .disabled_by_env
