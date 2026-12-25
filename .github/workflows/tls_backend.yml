@@ -175,9 +175,7 @@ jobs:
       # over such a failure with -ldflags here: Ubuntu/Debian user builds would
       # still be broken.
       #
-      # VANILLA_NO_IOURING: the repo's kill-switch for hosted runners whose
-      # per-worker io_uring rings fail to init (see poll_backend.yml); the TLS
-      # path runs on epoll.
+      # VANILLA_NO_IOURING: the TLS path runs on epoll.
       # `-d ${{ matrix.expect }}`: tls/ checks the shim was compiled against
       # the build this leg claims (test_parallel_crypto_matches_the_linked_build).
       - name: tls/ module tests

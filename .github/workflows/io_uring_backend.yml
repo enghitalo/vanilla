@@ -1,0 +1,85 @@
+name: (Linux) io_uring backend
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+# A new push to a pull request cancels that PR's run still in progress, so
+# superseded commits don't queue for the account's runners; on main every
+# commit is its own group and runs to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # The only lane that runs the io_uring tests (#153): the others set
+  # VANILLA_NO_IOURING. A kernel that charges rings to RLIMIT_MEMLOCK counts
+  # them per user, not per process, so here the test binaries run one at a time,
+  # with one worker per server.
+  io-uring-tests:
+    runs-on: ubuntu-latest
+    name: io_uring tests
+    # vtest has no client-side timeouts: a liveness regression hangs instead of
+    # failing, and this is the backstop.
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      # Only a runner that refuses the syscall itself (a seccomp profile, or
+      # kernel.io_uring_disabled) skips the job, with a warning on the run. Any
+      # other failure is one of the tests'.
+      - name: Can this runner set up a ring?
+        id: ring
+        shell: bash
+        run: |
+          uname -r
+          echo "ulimit -l: $(ulimit -l)"
+          echo "io_uring_disabled: $(cat /proc/sys/kernel/io_uring_disabled 2>/dev/null || echo 'no such sysctl')"
+          refused=$(python3 - <<'PY'
+          import ctypes, errno, os
+          libc = ctypes.CDLL(None, use_errno=True)
+          fd = libc.syscall(425, 4, ctypes.create_string_buffer(120))  # io_uring_setup
+          e = ctypes.get_errno()
+          if fd >= 0:
+              os.close(fd)
+          elif e in (errno.EPERM, errno.EACCES, errno.ENOSYS):
+              print(errno.errorcode[e])
+          PY
+          )
+          if [ -n "$refused" ]; then
+            echo "::warning::this runner refuses io_uring_setup ($refused): the io_uring tests did not run"
+          else
+            echo "ok=1" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up V
+        if: steps.ring.outputs.ok
+        uses: ./.github/actions/setup-v
+      - name: Install dependencies
+        if: steps.ring.outputs.ok
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y linux-libc-dev
+      # VANILLA_REQUIRE_IOURING turns a skip into a failure (vtest.iouring_ready),
+      # so nothing here passes without having run.
+      - name: Run every test file that has io_uring checks, one at a time
+        if: steps.ring.outputs.ok
+        shell: bash
+        env:
+          VANILLA_REQUIRE_IOURING: '1'
+          VANILLA_WORKERS: '1'
+          VJOBS: '1'
+        run: |
+          rm -rf ./vlang
+          v -cc gcc -no-parallel test io_uring/
+          failed=()
+          for f in $(grep -l 'vtest\.iouring_ready()' tests/*_test.v); do
+            echo "::group::$f"
+            v -cc gcc -no-parallel -stats test "$f" || failed+=("$f")
+            echo "::endgroup::"
+          done
+          for f in "${failed[@]}"; do
+            echo "::error file=$f::failed on io_uring's lane"
+          done
+          [ ${#failed[@]} -eq 0 ]

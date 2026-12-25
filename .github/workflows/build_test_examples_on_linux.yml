@@ -73,10 +73,8 @@ jobs:
           v -cc gcc -no-parallel test examples/
 
   # The repo-root e2e suites (tests/): backend behaviours, UDS listeners +
-  # transport dials + peer_cred, vtest smoke. io_uring self-skips where
-  # io_uring_setup is sandboxed; VANILLA_NO_IOURING is the repo's kill-switch
-  # for hosted runners whose per-worker ring init fails after a passing probe
-  # (see poll_backend.yml for the full story).
+  # transport dials + peer_cred, vtest smoke. The io_uring checks skip here
+  # (VANILLA_NO_IOURING): io_uring_backend.yml runs them.
   repo-tests:
     runs-on: ubuntu-latest
     name: tests/ (behaviours, UDS, vtest)
