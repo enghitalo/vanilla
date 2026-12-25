@@ -15,9 +15,9 @@ concurrency:
 
 jobs:
   # The only lane where the io_uring tests must run (#153): most others set
-  # VANILLA_NO_IOURING, and none fails when io_uring is unavailable. A kernel that charges rings to RLIMIT_MEMLOCK counts
-  # them per user, not per process, so here the test files run one at a time,
-  # with one worker per server.
+  # VANILLA_NO_IOURING, and none fails when io_uring is unavailable. A kernel
+  # that charges rings to RLIMIT_MEMLOCK counts them per user, not per process,
+  # so here the test files run one at a time, with one worker per server.
   io-uring-tests:
     runs-on: ubuntu-latest
     name: io_uring tests
