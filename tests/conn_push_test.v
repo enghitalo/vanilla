@@ -125,6 +125,7 @@ mut:
 	closed      i64
 	timeouts    i64
 	next_worker i64
+	echoes      i64 // lines the ConnHandler answered with `echo:`
 	park_runs   i64 // runs of the `park` continuation
 	park_w      i64 = -1 // the write end of the last `park`'s pipe: the test's to write and close
 	park_r      i64 = -1 // its read end, the fd the connection is parked on
@@ -189,6 +190,7 @@ fn cp_reset() {
 	stdatomic.store_i64(&c.closed, 0)
 	stdatomic.store_i64(&c.timeouts, 0)
 	stdatomic.store_i64(&c.next_worker, 0)
+	stdatomic.store_i64(&c.echoes, 0)
 	stdatomic.store_i64(&c.park_runs, 0)
 	stdatomic.store_i64(&c.park_w, -1)
 	stdatomic.store_i64(&c.park_r, -1)
@@ -360,6 +362,8 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 			core.append_str(mut out, 'echo:')
 			unsafe { out.push_many(line.data, line.len) }
 			out << `\n`
+			mut c := unsafe { cp }
+			stdatomic.add_i64(&c.echoes, 1)
 		}
 	}
 	return consumed, core.Step.done
@@ -1179,6 +1183,9 @@ fn check_push_shutdown_leaves_a_stalled_subscriber(backend server.IOBackend, cli
 	srv := h.server_ref()
 	if client == 'was answered' {
 		assert testkit.fd_write_all(a.fd, cp_line.repeat(500).bytes(), 5000)
+		// All of them, or a push goes out ahead of the last answers, which then
+		// wait behind it, and rightly count.
+		assert cp_until(&unsafe { cp }.echoes, 500, 5000) == 500
 		assert cp_until_is(&srv.inflight[0].n, 1, 2000) == 1
 	}
 	cp_fill(srv, cp_reg_get(idx), 1000)
@@ -1226,7 +1233,7 @@ fn check_push_shutdown_waits_for_a_subscribers_answers(backend server.IOBackend,
 	cp_fill(srv, cp_reg_get(idx), pushes)
 	assert testkit.fd_write_all(a.fd, cp_line.repeat(answers).bytes(), 5000)
 	counted := cp_until_is(&srv.inflight[0].n, 1, 2000)
-	time.sleep(100 * time.millisecond) // the worker has read them all
+	assert cp_until(&unsafe { cp }.echoes, answers, 5000) == answers
 	drain := spawn cp_shutdown_ms(srv, 5000)
 	time.sleep(500 * time.millisecond)
 	ended := a.eof(10_000)

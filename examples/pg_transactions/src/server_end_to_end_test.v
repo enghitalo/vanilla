@@ -301,7 +301,7 @@ fn test_a_client_gone_after_a_wait_leaves_no_timer() {
 }
 
 // point_at sets the PG* variables new_state reads to the fake server.
-fn point_at(fake testkit.FakePg) {
+fn point_at(fake testkit.Fake) {
 	os.setenv('PGHOST', '127.0.0.1', true)
 	os.setenv('PGPORT', fake.port.str(), true)
 	os.setenv('PGUSER', 'vanilla', true)
