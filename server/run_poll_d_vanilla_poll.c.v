@@ -17,19 +17,19 @@ import time
 fn run_poll_backend_impl(srv Server, mut threads []thread) {
 	// From here on only the workers close the listener. A drain() that came
 	// first closed it already: there is nothing to serve.
-	if !socket.hold_listener(&srv.listener_state.n) {
+	if !srv.listeners.hold() {
 		return
 	}
 	stop_fd, write_end := poll.wake_pipe()
 	stdatomic.store_i64(&srv.stop_fd.n, write_end)
 	stdatomic.store_i64(&srv.life.n, life_serving)
-	backend_poll.run_poll_backend(srv.socket_fd, srv.listener_state, srv.handler, srv.make_state,
+	backend_poll.run_poll_backend(srv.socket_fd, srv.listeners, srv.handler, srv.make_state,
 		srv.on_worker_stop, srv.after_server_start, srv.limits, srv.inflight, srv.active_conns,
 		stop_fd, srv.stop_fd, listener_lost, unsafe { &srv }, mut threads)
 	poll.take_wake(stop_fd)
 	// shutdown() drains first, but maybe on another thread than the one that
 	// ended the workers: that one closes the listener they gave back.
-	for !socket.listener_released(&srv.listener_state.n) {
+	for !srv.listeners.released() {
 		time.sleep(100 * time.microsecond)
 	}
 	socket.close_socket(stop_fd)

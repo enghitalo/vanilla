@@ -86,8 +86,9 @@ fn maybe_pin_worker(cpu int) {
 // instead): the calling thread accepts and hands each connection round-robin
 // to one completion port per worker thread (threads.len). It prints the
 // listening line and calls after_server_start, then blocks until
-// Server.shutdown closes the listener, and returns once that call has drained
-// what was in flight and the workers are joined. exit(1) when a completion
+// Server.shutdown has closed the listener and drained what was in flight, or
+// the listener is lost (listener_lost), and returns once the workers are
+// joined. exit(1) when a completion
 // port cannot be created.
 pub fn run_iocp_backend(srv Server, mut threads []thread) {
 	if srv.socket_fd < 0 {

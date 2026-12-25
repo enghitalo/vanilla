@@ -72,18 +72,18 @@ pub mut:
 	// io_uring backend uses one SO_REUSEPORT listener per worker, all created up
 	// front in new_server so drain() can stop them ALL (not just worker 0's).
 	listener_fds []int
-	// Shared drain flag: the first drain() sets it, so an io_uring worker does
-	// not arm its accept again, and an IOCP acceptor stops; and run() on IOCP
-	// does not start after it. Unused by the epoll and poll backends, which stop
-	// accepting once the listener reports the shutdown (EPOLLHUP) or accept()
-	// says that it is gone (socket.listener_gone).
+	// Shared drain flag: the first drain() sets it, or listener_lost, so an
+	// io_uring worker does not arm its accept again, and an IOCP acceptor stops;
+	// and run() on IOCP does not start after it. The epoll and poll backends
+	// stop accepting once the listener reports the shutdown (EPOLLHUP) or
+	// accept() says that it is gone (socket.listener_gone).
 	draining &core.Counter = &core.Counter{}
-	// listener_state says which thread may close the listeners
-	// (socket.hold_listener): on epoll the acceptor, and on io_uring and
+	// listeners are listener_fds, and which thread may close them
+	// (socket.Listeners): on epoll the acceptor, and on io_uring and
 	// poll the last worker to stop accepting, while run() has them, so no number
 	// is freed under an accept (#163, #433). No acceptor of the other backends
 	// holds its own yet: there drain() closes it.
-	listener_state &core.Counter = &core.Counter{}
+	listeners &socket.Listeners = &socket.Listeners{}
 	// life says whether run() has workers (life_new and the states after it),
 	// where shutdown() can end them: everywhere but on kqueue.
 	life &core.Counter = &core.Counter{}
@@ -208,7 +208,7 @@ fn (s Server) drain_for(grace_ms int, close_wait_ms int) {
 	// as they all reach zero (or the grace deadline elapses).
 	for {
 		ms := sw.elapsed().milliseconds()
-		if !socket.listener_released(&s.listener_state.n) {
+		if !s.listeners.released() {
 			if ms >= i64(grace_ms) + close_wait_ms {
 				return
 			}
@@ -279,7 +279,7 @@ pub fn (s Server) shutdown(grace_ms int) bool {
 			u64(life_ending)) {
 			s.end_workers()
 		}
-		if socket.listener_released(&s.listener_state.n) {
+		if s.listeners.released() {
 			// Once only too. Before run(), which will find no listener to hold.
 			if stdatomic.compare_and_swap_u64(unsafe { &u64(&s.life.n) }, u64(life_new),
 				u64(life_ended)) {
@@ -356,7 +356,7 @@ fn (s Server) stop_listening() {
 	if s.unix_socket_path != '' {
 		socket.unlink_socket_path(s.unix_socket_path)
 	}
-	socket.shut_listeners(s.listener_fds, &s.listener_state.n)
+	s.listeners.shut()
 }
 
 // Certificates is unused: nothing reads ServerConfig.certificates (#287).
@@ -632,6 +632,7 @@ pub fn new_server(config ServerConfig) !Server {
 		threads:            []thread{len: n_workers, cap: n_workers}
 		inflight:           []&core.Counter{len: n_workers, init: &core.Counter{}}
 		listener_fds:       listener_fds
+		listeners:          socket.new_listeners(listener_fds)
 		mailboxes:          mailboxes
 		push_watermark:     config.push_watermark_bytes
 	}

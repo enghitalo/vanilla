@@ -279,7 +279,7 @@ pub fn close_socket(fd int) {
 // calls shutdown(SHUT_RDWR): unlike close(), that terminates an io_uring multishot
 // accept armed on the socket (the ring holds its own file reference, so close()
 // alone would not cancel the accept). For a listener that no thread accepts on
-// any more (shut_listeners). SHUT_RDWR is 2 on every platform.
+// any more (Listeners.close). SHUT_RDWR is 2 on every platform.
 pub fn shutdown_socket(fd int) {
 	$if !windows {
 		C.shutdown(fd, 2) // SHUT_RDWR
