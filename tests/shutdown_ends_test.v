@@ -23,7 +23,8 @@
 //   * a handler that does not return: false a second after the grace, true once
 //     it has returned; a shutdown() called by a handler gives false, and the
 //     server ends once that handler returns;
-//   * a hundred requests that wait for one worker do not hold it past the grace;
+//   * a hundred requests that wait for one worker do not hold it past the grace,
+//     nor do a hundred posts;
 //   * calls made at once: none gives true before the end;
 //   * a post through a handle that outlived its server writes to no fd;
 //   * a forked child, which has a copy of every fd, keeps no worker from ending
@@ -61,6 +62,7 @@ fn C.shutdown(fd int, how int) int
 
 const se_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
 const se_workers = 2
+const se_slow_post = u64(99) // its wake fn takes 20 ms
 const se_big = 6 * 1024 * 1024 // more than the sockets take
 
 // io_uring counts connections only where there is a limit.
@@ -200,9 +202,9 @@ fn se_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			el.watch_fd(testkit.timer_fd(5, 0, true), .readable, se_answer, unsafe { nil })
 			return .suspend
 		}
-		'/late' { // its park times out after a quarter of a second
+		'/late' { // its park times out after a second
 			el.watch_fd_deadline(testkit.signal_fd(false), .readable, se_late, unsafe { nil },
-				250)
+				1000)
 			stdatomic.add_i64(&st.entered, 1)
 			return .suspend
 		}
@@ -282,6 +284,12 @@ fn se_wake(mut out []u8, fd int, failed bool, payload voidptr, worker_state void
 	match el.reason() {
 		.shutdown {
 			stdatomic.add_i64(&st.shutdown, 1)
+		}
+		.posted {
+			if el.post_tag() == se_slow_post {
+				stdatomic.add_i64(&st.ticks, 1)
+				time.sleep(20 * time.millisecond)
+			}
 		}
 		.closed {
 			w.subs--
@@ -617,10 +625,10 @@ fn test_a_batch_of_slow_requests_is_cut() ! {
 
 // Two seconds of timeouts, due at about the same time.
 fn test_a_batch_of_timeouts_is_cut() ! {
+	$if windows {
+		return // #458: there all of them run first
+	}
 	for backend in se_watch_lanes()! {
-		if backend == se_default {
-			continue // #452: there all of them run first
-		}
 		se_check_a_batch_of_slow_requests_is_cut(backend, '/late')!
 	}
 }
@@ -659,7 +667,7 @@ fn se_check_a_batch_of_slow_requests_is_cut(backend server.IOBackend, path strin
 		stdatomic.store_i64(&st.hold, 1)
 		fds << se_client(h, '/hold')!
 		assert se_wait(&st.entered, 102)
-		time.sleep(300 * time.millisecond)
+		time.sleep(1100 * time.millisecond)
 		stdatomic.store_i64(&st.hold, 0)
 		assert se_wait(&st.ticks, 1)
 	}
@@ -670,6 +678,42 @@ fn se_check_a_batch_of_slow_requests_is_cut(backend server.IOBackend, path strin
 	for fd in fds {
 		assert se_ended(fd)
 	}
+	h.stop()
+}
+
+// Two seconds of posts, all in the worker's mailbox when it looks (#460).
+fn test_a_batch_of_posts_is_cut() ! {
+	$if tinyc || windows {
+		return // no server push under tcc (core/takeover_slot.h); windows: #458
+	}
+	mut st := &SeState{
+		hold: 1
+	}
+	mut h := vtest.start(server.ServerConfig{
+		workers:            1
+		handler:            se_handler
+		push_mailbox_slots: 128
+		make_state:         fn [st] () voidptr {
+			return voidptr(&SeWorker{
+				st: st
+			})
+		}
+	})!
+	sub := se_client(h, '/subscribe-keep')!
+	assert se_wait(&st.entered, 1)
+	held := se_client(h, '/hold')!
+	assert se_wait(&st.entered, 2)
+	for _ in 0 .. 100 {
+		assert st.handle.post_wake(se_slow_post) == .ok
+	}
+	stdatomic.store_i64(&st.hold, 0)
+	assert se_wait(&st.ticks, 1)
+	gave := h.server_ref().shutdown(100)
+	served := stdatomic.load_i64(&st.ticks)
+	assert gave, 'false, with no handler stuck: ${served} posts were delivered'
+	assert served < 100, 'none was cut'
+	assert stdatomic.load_i64(&st.closed) == 1
+	assert se_ended(sub) && se_ended(held)
 	h.stop()
 }
 
