@@ -11,10 +11,12 @@
 //     parked on its own socket and one on a fd of its own are cut, and a client
 //     whose parked request was answered does not hold its worker (not Windows);
 //   * parks that all time out at once are cut like a batch of requests;
-//   * a clientless watch on a UDP socket that has the server's port is closed
-//     (Linux);
-//   * a fd that the application closed under a clientless watch, whose number
-//     another worker's client has now: that client's worker closes it (Linux);
+//   * a clientless watch on another socket that has the server's port, or on the
+//     application's own unix listener, is closed; a fd of the application's own
+//     that a request waits on is not (not Windows);
+//   * a fd that the application closed under a watch, whose number a client has
+//     now, of the same worker or of another: that client sees the end too (not
+//     Windows);
 //   * 20 servers, one after another, with such clients: the process has as many
 //     threads and fds after the last as after the first (Linux: /proc);
 //   * drain() alone leaves the workers serving, and shutdown() after it ends
@@ -83,7 +85,7 @@ mut:
 	closed   i64             // .closed wakes
 	entered  i64             // requests inside /hold, /park or /subscribe
 	hold     i64             // /hold returns once this is 0, or after ten seconds
-	pair     i64             // what /pair watches: the server's end of a pair
+	pair     i64             // what /pair, /watch and /keep watch
 	inside   i64             // 1 + what a handler's own shutdown() gave
 	handle   core.ConnHandle // of the one /subscribe-keep, set before `entered`
 	server   &server.Server = unsafe { nil }
@@ -210,6 +212,11 @@ fn se_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		}
 		'/watch' {
 			el.watch_fd_background(int(stdatomic.load_i64(&st.pair)), .readable, se_never, unsafe { nil })
+		}
+		'/keep' { // its fd stays the application's
+			el.watch_fd_persistent(int(stdatomic.load_i64(&st.pair)), .readable, se_never, unsafe { nil })
+			stdatomic.add_i64(&st.entered, 1)
+			return .suspend
 		}
 		'/own' {
 			el.watch_fd(client_fd, .readable, se_never, unsafe { nil })
@@ -441,15 +448,15 @@ fn se_check_work_in_every_state_is_cut(backend server.IOBackend) ! {
 }
 
 // The program closed a watched fd, and an accept got its number.
-fn test_a_watch_on_another_workers_client() ! {
+fn test_a_watch_whose_number_a_client_got() ! {
 	$if !windows {
 		for backend in se_watch_lanes()! {
-			se_check_a_watch_on_another_workers_client(backend)!
+			se_check_a_watch_whose_number_a_client_got(backend)!
 		}
 	}
 }
 
-fn se_check_a_watch_on_another_workers_client(backend server.IOBackend) ! {
+fn se_check_a_watch_whose_number_a_client_got(backend server.IOBackend) ! {
 	mut st := &SeState{
 		hold: 1
 	}
@@ -457,17 +464,30 @@ fn se_check_a_watch_on_another_workers_client(backend server.IOBackend) ! {
 	mut peers := []int{}
 	mut clients := []int{}
 	mut taken := 0
+	mut parked := 0
 	for i in 0 .. 16 {
 		asker := se_client(h, '/')!
 		assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
 		clients << asker
+		if i % 4 > 1 {
+			// The acceptor deals them out in turn: with one between, the asker's
+			// own worker gets the next.
+			clients << se_client(h, '/')!
+			assert testkit.fd_read_until(clients.last(), 'ok', 5000).ends_with('ok')
+		}
 		hole := testkit.signal_fd(false) // the lowest free number, and then the pair's
 		mut sv := [i32(-1), -1]! // C ints
 		assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
 		peers << sv[1]
 		stdatomic.store_i64(&st.pair, sv[0])
-		assert testkit.fd_write_all(asker, 'GET /watch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
-		assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
+		if i % 8 == 7 {
+			assert testkit.fd_write_all(asker, 'GET /keep HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+			parked++
+			assert se_wait(&st.entered, parked)
+		} else {
+			assert testkit.fd_write_all(asker, 'GET /watch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+			assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
+		}
 		C.close(sv[0])
 		C.close(hole)
 		// Takes the hole, and its accept the pair's. Every other one is silent: no
@@ -477,14 +497,19 @@ fn se_check_a_watch_on_another_workers_client(backend server.IOBackend) ! {
 			assert testkit.fd_read_until(next, 'ok', 5000).ends_with('ok')
 		}
 		clients << next
-		assert se_wait(&h.server_ref().active_conns.n, clients.len)
+		for _ in 0 .. 1000 { // until it is accepted
+			if next != hole || socket.local_port(sv[0]) == h.port() {
+				break
+			}
+			time.sleep(time.millisecond)
+		}
 		if next == hole && socket.local_port(sv[0]) == h.port() {
 			taken++
 		}
 	}
 	// One worker is held, and the other ends first, with its watches.
 	clients << se_client(h, '/hold')!
-	assert se_wait(&st.entered, 1)
+	assert se_wait(&st.entered, parked + 1)
 	assert !h.server_ref().shutdown(50)
 	stdatomic.store_i64(&st.hold, 0)
 	sw := time.new_stopwatch()
@@ -501,27 +526,47 @@ fn se_check_a_watch_on_another_workers_client(backend server.IOBackend) ! {
 	h.stop()
 }
 
-fn test_a_watch_on_the_ports_udp_socket() ! {
-	$if linux {
+// A UDP socket and, on Linux (SO_REUSEPORT), a listener: neither is a connection
+// of the server.
+fn test_a_watch_on_the_ports_other_sockets() ! {
+	$if !windows {
 		for backend in se_watch_lanes()! {
-			mut st := &SeState{}
-			mut h := vtest.start(se_config(st, backend))!
-			udp := C.socket(C.AF_INET, C.SOCK_DGRAM, 0)
-			mut addr := [16]u8{} // sockaddr_in: 0.0.0.0, the server's port
-			unsafe {
-				*(&u16(&addr[0])) = u16(C.AF_INET)
+			se_check_a_watch_on_the_ports_other_socket(backend, se_udp_socket)!
+			$if linux {
+				se_check_a_watch_on_the_ports_other_socket(backend, socket.create_server_socket)!
 			}
-			addr[2], addr[3] = u8(h.port() >> 8), u8(h.port())
-			assert C.bind(udp, voidptr(&addr[0]), 16) == 0
-			stdatomic.store_i64(&st.pair, udp)
-			c := se_client(h, '/watch')!
-			assert testkit.fd_read_until(c, 'ok', 5000).ends_with('ok')
-			assert h.server_ref().shutdown(50)
-			assert !os.exists('/proc/self/fd/${udp}'), '${backend}: the watched socket is still open'
-			assert se_ended(c)
-			h.stop()
 		}
 	}
+}
+
+fn se_udp_socket(port int) !int {
+	fd := C.socket(C.AF_INET, C.SOCK_DGRAM, 0)
+	mut addr := [16]u8{} // sockaddr_in: 0.0.0.0 and the port
+	$if macos {
+		addr[0], addr[1] = 16, u8(C.AF_INET) // its length, its family
+	} $else {
+		unsafe {
+			*(&u16(&addr[0])) = u16(C.AF_INET)
+		}
+	}
+	addr[2], addr[3] = u8(port >> 8), u8(port)
+	assert C.bind(fd, voidptr(&addr[0]), 16) == 0
+	return fd
+}
+
+fn se_check_a_watch_on_the_ports_other_socket(backend server.IOBackend, open fn (int) !int) ! {
+	mut st := &SeState{}
+	mut h := vtest.start(se_config(st, backend))!
+	c := se_client(h, '/')! // before the listener, which could get it
+	assert testkit.fd_read_until(c, 'ok', 5000).ends_with('ok')
+	own := open(h.port())!
+	stdatomic.store_i64(&st.pair, own)
+	assert testkit.fd_write_all(c, 'GET /watch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+	assert testkit.fd_read_until(c, 'ok', 5000).ends_with('ok')
+	assert h.server_ref().shutdown(50)
+	assert C.fcntl(own, C.F_GETFD, 0) < 0, '${backend}: the watched socket is still open'
+	assert se_ended(c)
+	h.stop()
 }
 
 // It is not a connection of the server, though it is a unix socket too.
@@ -530,6 +575,7 @@ fn test_a_watch_on_the_programs_own_listener() ! {
 		for backend in se_watch_lanes()! {
 			path := os.join_path(os.temp_dir(), 'se_${os.getpid()}.sock')
 			own := socket.create_unix_server_socket(path + '2')!
+			kept := testkit.signal_fd(false)
 			mut st := &SeState{
 				pair: own
 			}
@@ -540,10 +586,14 @@ fn test_a_watch_on_the_programs_own_listener() ! {
 			c := transport.dial_unix(path)!
 			assert testkit.fd_write_all(c, 'GET /watch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
 			assert testkit.fd_read_until(c, 'ok', 5000).ends_with('ok')
+			stdatomic.store_i64(&st.pair, kept)
+			assert testkit.fd_write_all(c, 'GET /keep HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+			assert se_wait(&st.entered, 1)
 			silent := transport.dial_unix(path)!
 			assert se_wait(&h.server_ref().active_conns.n, 2)
 			assert h.server_ref().shutdown(50)
 			assert C.fcntl(own, C.F_GETFD, 0) < 0, '${backend}: the watched listener is still open'
+			assert C.close(kept) == 0, '${backend}: a fd of the program was closed'
 			assert se_ended(c)
 			assert se_ended(silent), '${backend}: a client was left open'
 			h.stop()
