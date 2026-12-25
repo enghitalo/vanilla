@@ -177,8 +177,8 @@ from a handler that takes the preface over, as this one does.
   (`ENHANCE_YOUR_CALM`). The worker closes a connection with 8 MiB unsent, and
   one read can complete 128 requests: once their answers near that, the rest of
   that read's requests get `REFUSED_STREAM`, so the client may ask again. A
-  burst that takes several reads (uploads that end together) can still pass it,
-  and the worker then closes the connection
+  burst that takes several reads (more than the read buffer holds, 8 KiB at
+  first) can still pass it, and the worker then closes the connection
   ([#435](https://github.com/enghitalo/vanilla/issues/435)).
 - **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
   naming the last stream the server will answer (RFC 9113 §6.8). The open

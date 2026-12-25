@@ -1350,6 +1350,30 @@ fn test_a_large_response_leaves_room_for_the_others() {
 	assert c.parked_bytes() == 2 * large.len
 }
 
+// Open bodies that were sent whole hold nothing: they leave the room to the
+// others while their trailers are still to come.
+fn test_an_open_body_sent_whole_holds_nothing() {
+	mut c := open_request_stream(0)
+	c.conn_send_window = 0
+	open_more_streams(mut c, 1, 2)
+	body := []u8{len: 5 * 1024 * 1024}
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	for id in [u32(1), 3] {
+		c.write_response_body(mut out, id, body, false)
+		mut wu := []u8{}
+		write_window_update(mut wu, 0, u32(body.len))
+		write_window_update(mut wu, id, u32(body.len))
+		c.consume(wu, mut out, mut reqs)
+	}
+	assert c.parked_bytes() == 0
+	assert c.held_bytes() <= 2 * kept_buffer_bytes
+	out.clear()
+	c.write_response_data(mut out, 5, body)
+	assert out.len == 0 && c.streams.has(5)
+	assert c.parked_bytes() == body.len
+}
+
 // held_bytes is what the pending buffers of a connection take, those of the
 // retired streams included.
 fn (c &ServerConn) held_bytes() int {

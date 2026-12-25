@@ -187,12 +187,12 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 	consumed, closing := conn.consume(buf, mut out, mut bridge.reqs)
 	mut must_close := closing
 	// One call can complete 128 requests, and the worker closes a connection
-	// that has core.max_pending_write_bytes unsent once it has read all there
-	// is, whether its client reads or not. So a request is refused
-	// (REFUSED_STREAM: not processed, the client may ask again) when an answer
-	// as large as this call's largest would pass that. It bounds one call, not
-	// what several add before the worker sends: nothing tells a ConnHandler how
-	// much of `out` went out already (vanilla#435).
+	// that has core.max_pending_write_bytes unsent after a call, whether its
+	// client reads or not. So a request is refused (REFUSED_STREAM: not
+	// processed, the client may ask again) when an answer as large as this
+	// call's largest would pass that. It bounds one call, not what several add
+	// before the worker sends, once it has read all there is: nothing tells a
+	// ConnHandler how much of `out` went out already (vanilla#435).
 	mut largest := 0
 	// Index, not `for x in bridge.reqs`: serve_http2_request takes `mut bridge`,
 	// and V forbids passing a container as mut while ranging over it. consume

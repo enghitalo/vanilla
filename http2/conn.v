@@ -1152,6 +1152,8 @@ fn (mut c ServerConn) flush_pending(mut out []u8, stream_id u32) {
 			// only after the block has been copied into out
 			s.trailers_pending = false
 			c.write_response_headers(mut out, stream_id, s.trailers, true)
+		} else {
+			s.drop_sent() // an open body: nothing of it waits
 		}
 	}
 }
