@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // A request parked on a watched fd (event_loop.watch_fd + .suspend), end to
 // end, on the backends that resume a client's request from a watch whatever
 // the platform offers: epoll on Linux, kqueue on macOS, IOCP on Windows. Only
@@ -34,6 +35,9 @@
 //   - a clientless watch armed in on_worker_start runs when its fd is ready,
 //     as often as it watches again, and its fd is closed once it is done;
 //   - one fd that every worker watches reports to every one of them.
+//
+// io_uring runs the checks of refused and second watches; it does not do the
+// rest yet.
 //
 // The raw-socket checks read until the server closes, with no deadline of
 // their own, like the rest of the suite: a hang is a failure, and the CI
@@ -1752,5 +1756,45 @@ fn test_iocp_second_watch_ends_the_first() ! {
 fn test_iocp_no_fd_keeps_the_first_watch() ! {
 	$if windows {
 		check_no_fd_keeps_the_first_watch(.iocp)!
+	}
+}
+
+// --- io_uring (Linux) --------------------------------------------------------
+// The rules of a watch that was refused, or that a second one ends.
+
+fn test_iouring_queued_head_whose_step_was_refused() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_queued_head_whose_step_was_refused(.io_uring)!
+	}
+}
+
+fn test_iouring_queued_head_moves_on_with_a_reply_due() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_queued_head_moves_on_with_a_reply_due(.io_uring, false)!
+		check_queued_head_moves_on_with_a_reply_due(.io_uring, true)!
+	}
+}
+
+fn test_iouring_second_watch_ends_the_first() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_second_watch_ends_the_first(.io_uring)!
+	}
+}
+
+fn test_iouring_no_fd_keeps_the_first_watch() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_no_fd_keeps_the_first_watch(.io_uring)!
 	}
 }
