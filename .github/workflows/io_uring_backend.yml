@@ -16,14 +16,14 @@ concurrency:
 jobs:
   # The only lane that runs the io_uring tests (#153): the others set
   # VANILLA_NO_IOURING. A kernel that charges rings to RLIMIT_MEMLOCK counts
-  # them per user, not per process, so here the test binaries run one at a time,
+  # them per user, not per process, so here the test files run one at a time,
   # with one worker per server.
   io-uring-tests:
     runs-on: ubuntu-latest
     name: io_uring tests
     # vtest has no client-side timeouts: a liveness regression hangs instead of
     # failing, and this is the backstop.
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       # Only a runner that refuses the syscall itself (a seccomp profile, or
@@ -63,7 +63,7 @@ jobs:
           sudo apt-get install -y linux-libc-dev
       # VANILLA_REQUIRE_IOURING turns a skip into a failure (vtest.iouring_ready),
       # so nothing here passes without having run.
-      - name: Run every test file that has io_uring checks, one at a time
+      - name: Run every test file that has io_uring checks
         if: steps.ring.outputs.ok
         shell: bash
         env:
@@ -72,14 +72,6 @@ jobs:
           VJOBS: '1'
         run: |
           rm -rf ./vlang
-          v -cc gcc -no-parallel test io_uring/
-          failed=()
-          for f in $(grep -l 'vtest\.iouring_ready()' tests/*_test.v); do
-            echo "::group::$f"
-            v -cc gcc -no-parallel -stats test "$f" || failed+=("$f")
-            echo "::endgroup::"
-          done
-          for f in "${failed[@]}"; do
-            echo "::error file=$f::failed on io_uring's lane"
-          done
-          [ ${#failed[@]} -eq 0 ]
+          v -cc gcc -no-parallel test io_uring/ server/iou_empty_ring_linux_test.v
+          # Each of them has the `one-at-a-time io_uring` mark (docs/VTEST.md).
+          v -cc gcc -no-parallel run suite $(grep -l 'vtest\.iouring_ready()' tests/*_test.v) -- -cc gcc -no-parallel
