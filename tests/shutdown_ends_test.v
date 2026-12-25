@@ -70,6 +70,7 @@ mut:
 
 fn se_config(st &SeState) server.ServerConfig {
 	return server.ServerConfig{
+		port:               0
 		workers:            se_workers
 		handler:            se_handler
 		push_mailbox_slots: 8
@@ -226,6 +227,10 @@ fn se_clients(h &vtest.Harness, st &SeState) ![]int {
 }
 
 fn test_shutdown_ends_everything() ! {
+	$if tinyc {
+		eprintln('[test] no server push under tcc; skipping') // core/takeover_slot.h
+		return
+	}
 	mut st := &SeState{}
 	mut h := vtest.start(se_config(st))!
 	fds := se_clients(h, st)!
@@ -248,6 +253,10 @@ fn test_shutdown_ends_everything() ! {
 }
 
 fn test_servers_one_after_another_leave_nothing() ! {
+	$if tinyc {
+		eprintln('[test] no server push under tcc; skipping') // core/takeover_slot.h
+		return
+	}
 	$if linux {
 		mut first := []int{}
 		mut last := []int{}
@@ -393,6 +402,10 @@ fn test_calls_at_once() ! {
 
 // Another thread posts all along: before, while and after the server ends.
 fn test_a_post_after_the_end_writes_nothing() ! {
+	$if tinyc {
+		eprintln('[test] no server push under tcc; skipping') // core/takeover_slot.h
+		return
+	}
 	for _ in 0 .. 10 {
 		mut st := &SeState{}
 		mut h := vtest.start(se_config(st))!

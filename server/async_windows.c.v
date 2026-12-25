@@ -300,7 +300,7 @@ fn win_would_block() bool {
 // completion port the accept loop hands this worker's connections to. Returns
 // once the server has stopped (win_key_exit).
 @[direct_array_access]
-fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int, on_worker_stop core.WorkerStopFn) {
+fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int, on_worker_stop core.WorkerStopFn, life &core.Counter) {
 	iocp.init_thread()
 	maybe_pin_worker(worker_id)
 	mut state := voidptr(unsafe { nil })
@@ -349,6 +349,7 @@ fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_s
 	sweep_on := sweep_ms > 0
 	sweep_ns := u64(sweep_ms) * 1_000_000
 	mut running := true
+	mut unserved := []iocp.Completion{}
 	for running {
 		mut taken := w.early.len
 		if taken > 0 {
@@ -415,7 +416,13 @@ fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_s
 			// atomic load when there are none).
 			w.drain_mailbox()
 		}
+		mut served := 0
 		for i in 0 .. taken {
+			// A handler may take long: shutdown() does not wait for a whole batch.
+			if stdatomic.load_i64(&life.n) == life_ending {
+				break
+			}
+			served++
 			ov := w.batch[i].overlapped
 			if unsafe { ov == nil } {
 				key := w.batch[i].key
@@ -466,6 +473,10 @@ fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_s
 				w.serve(cs.fd, mut cs, if data { int(w.batch[i].bytes) } else { -1 })
 			}
 		}
+		if stdatomic.load_i64(&life.n) == life_ending {
+			unserved = w.batch[served..taken].clone()
+			break
+		}
 		// Timers that are due (as of the batch clock): a park whose deadline
 		// passed gets its continuation, a wake_after its wake fn.
 		if timers_on && w.timers.len > 0 && w.timers[0].at <= w.now {
@@ -483,7 +494,7 @@ fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_s
 			w.notify_closed()
 		}
 	}
-	w.stop()
+	w.stop(mut unserved, !running)
 	if on_worker_stop != unsafe { nil } {
 		on_worker_stop(state)
 	}
@@ -494,8 +505,42 @@ fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_s
 // subscribed since .shutdown was delivered gets it now, the connections that
 // are left are closed, subscriptions get their .closed, clientless watches end,
 // and the worker waits for the kernel to give back every operation, whose
-// memory it would otherwise write to after the worker is gone.
-fn (mut w WinWorker) stop() {
+// memory it would otherwise write to after the worker is gone. unserved is what
+// it took off the port and did not serve; exited says it served win_key_exit.
+fn (mut w WinWorker) stop(mut unserved []iocp.Completion, exited bool) {
+	// The connections nobody took are this worker's to close with the others.
+	// win_key_exit comes behind the last one.
+	unserved << w.early
+	w.early.clear()
+	mut last := exited
+	mut seen := 0
+	mut idle_waits := 0
+	for {
+		for ; seen < unserved.len; seen++ {
+			c := unserved[seen]
+			if unsafe { c.overlapped != nil } || c.key == win_key_mailbox {
+				continue
+			}
+			if c.key == win_key_exit {
+				last = true
+			} else {
+				w.conn_for(int(c.key))
+			}
+		}
+		if last || idle_waits == 50 {
+			break
+		}
+		taken := iocp.wait(w.port, unsafe { &iocp.Completion(w.batch.data) }, win_max_completions,
+			100)
+		if taken <= 0 {
+			idle_waits++
+			continue
+		}
+		unsafe {
+			w.batch.len = taken
+		}
+		unserved << w.batch
+	}
 	if w.mbox != unsafe { nil } {
 		w.on_mailbox_wake() // the wake it was sent may be behind win_key_exit
 	}
@@ -520,9 +565,10 @@ fn (mut w WinWorker) stop() {
 		iocp.cancel(w.afd, unsafe { nil })
 	}
 	// Off the port already, so no wait below would return them.
+	w.give_back(unserved)
 	w.give_back(w.early)
 	// Cancelled, they complete at once: the bound is for a driver that does not.
-	mut idle_waits := 0
+	idle_waits = 0
 	for (w.free_conns.len < w.all_conns.len || w.free_ops.len < w.all_ops.len) && idle_waits < 50 {
 		taken := iocp.wait(w.port, unsafe { &iocp.Completion(w.batch.data) }, win_max_completions,
 			100)
