@@ -114,7 +114,9 @@ inherited. It is off by default, and it only fits a process that owns CPUs
 CPUs 0 and 1, outside the `taskset` mask. Inside a cgroup cpuset that does not
 contain CPU *i*, the pin fails and the worker stays unpinned (failure is
 non-fatal). Until [#290](https://github.com/enghitalo/vanilla/issues/290) is
-fixed, use `taskset` or a cpuset alone.
+fixed, use `taskset` or a cpuset alone. Windows honours the variable for the
+first 64 CPUs, and never leaves the mask the process was given
+(`start /affinity`): a worker whose CPU is outside it stays unpinned.
 
 ## 3. Choosing a backend
 
@@ -276,8 +278,9 @@ Buffers grow past that size when a request or a response needs it:
 - **Responses.** A response larger than 16 KiB grows the write buffer. A peer
   that lets more than 8 MiB of responses pile up unsent is disconnected.
   Large files bypass the buffer: `static_assets` hands files of at least
-  `sendfile_min_bytes` (256 KiB) to `sendfile(2)` on epoll and kqueue, and io_uring sends
-  preloaded assets straight from memory.
+  `sendfile_min_bytes` (256 KiB) to `sendfile(2)` on epoll and kqueue, io_uring
+  sends preloaded assets straight from memory, and IOCP reads the file from disk
+  a piece at a time.
 - **Retention differs by backend.** io_uring frees a grown buffer when its
   connection closes. The epoll worker keeps it in the pool, so on epoll
   every pooled connection keeps the largest size it ever needed. Measured
@@ -375,13 +378,13 @@ huge pages are `always`, RSS moves in 2 MiB steps with no allocation at all
 
 ## 8. TLS and kTLS
 
-- TLS is served by the **epoll** backend (Linux) and the **kqueue** backend
-  (macOS), and only in a build with `-d vanilla_tls`. `new_server` refuses a
-  `tls_config` on every other backend (io_uring, poll, IOCP). HTTPS
-  connections run on the same worker as plain ones, with the same buffers,
-  limits and async features. The rest of this section is Linux: macOS has no
-  kernel TLS, so the kqueue worker keeps every connection on userspace Mbed
-  TLS.
+- TLS is served by the **epoll** backend (Linux), the **kqueue** backend
+  (macOS) and the **IOCP** backend (Windows), and only in a build with
+  `-d vanilla_tls`. `new_server` refuses a `tls_config` on every other backend
+  (io_uring, poll). HTTPS connections run on the same worker as plain ones,
+  with the same buffers, limits and async features. The rest of this section is
+  Linux: macOS and Windows have no kernel TLS, so their workers keep every
+  connection on userspace Mbed TLS.
 - **Handshakes in parallel** need Mbed TLS built with `MBEDTLS_THREADING_C`
   and `MBEDTLS_THREADING_PTHREAD`. Distro packages usually are not, and then
   every worker takes turns in the crypto library. The server says so at

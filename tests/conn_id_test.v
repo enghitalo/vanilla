@@ -1,4 +1,3 @@
-// vtest build: !windows
 // A connection identity for plain HTTP/1.1 handlers (vanilla#350):
 // event_loop.conn_id() names the connection a handler or continuation
 // serves, so what belongs to the connection (peer credentials read once, the
@@ -22,10 +21,12 @@ import server
 import core
 import socket
 import sync.stdatomic
+import testkit
 import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include <fcntl.h>
 #include "@VMODROOT/core/libc_shim.h"
@@ -326,6 +327,22 @@ fn ci_dial(port int) !CiClient {
 	}
 }
 
+// ci_dial_numbered opens a connection that has fd number n on the server, which
+// one that the server is closing had, and gets a GET /id answered on it.
+fn ci_dial_numbered(port int, n u64) !CiClient {
+	for _ in 0 .. 8 {
+		testkit.next_accept_gets(int(n))
+		mut c := ci_dial(port)!
+		c.send(ci_get('/id'))!
+		c.reports(1, 3000)
+		if ci_fields(c.acc.bytestr(), ' fd=') == [n] {
+			return c
+		}
+		c.close()
+	}
+	return error('no connection got fd number ${n}, which the closed one had: nothing was checked')
+}
+
 // send writes all of s, waiting out a connect still in flight and a full
 // socket buffer (POST /big's body), for at most 10 s.
 fn (mut c CiClient) send(s string) ! {
@@ -449,6 +466,10 @@ fn ci_once(port int) !CiConn {
 // With a read timeout a connection's deadline (on epoll, its whole state: an
 // accept-time birth) is set before its first event: the same rule.
 fn check_conn_id_differs_on_a_reused_fd(backend server.IOBackend) ! {
+	testkit.one_cpu()
+	defer {
+		testkit.all_cpus()
+	}
 	for limits in [server.Limits{}, server.Limits{
 		read_timeout_ms: 5000
 	}] {
@@ -607,6 +628,10 @@ fn ci_queue_two(port int, pipe_w int) !(CiClient, CiClient) {
 // requests queued on and were answered from before, their connections still
 // open: the watch slot the tombstone takes has had a queue.
 fn check_conn_id_in_tombstone_run(backend server.IOBackend, after_queue bool) ! {
+	testkit.one_cpu()
+	defer {
+		testkit.all_cpus()
+	}
 	ci_reset()
 	mut fds := [2]i32{}
 	assert C.pipe(&fds[0]) == 0
@@ -651,16 +676,12 @@ fn check_conn_id_in_tombstone_run(backend server.IOBackend, after_queue bool) ! 
 		time.sleep(time.millisecond)
 	}
 	assert stdatomic.load_i64(&srv.active_conns.n) == open
-	mut d := ci_dial(h.port())!
+	mut d := ci_dial_numbered(h.port(), c_fd[0])!
 	defer {
 		d.close()
 	}
-	d.send(ci_get('/id'))!
 	dr := d.reports(1, 3000)
-	d_fd := ci_fields(d.acc.bytestr(), ' fd=')
-	assert dr.len == 1 && d_fd.len == 1, d.acc.bytestr()
-	assert d_fd[0] == c_fd[0], '${backend}: d did not get the number c freed: nothing was checked'
-	assert dr[0] != cr[0]
+	assert dr.len == 1 && dr[0] != cr[0], d.acc.bytestr()
 	one := u8(`c`)
 	assert C.vanilla_write(int(fds[1]), &one, 1) == 1
 	assert ci_until(&s.dead_runs, 1, 3000) == 1, '${backend}: the tombstone did not run'
@@ -674,6 +695,10 @@ fn check_conn_id_in_tombstone_run(backend server.IOBackend, after_queue bool) ! 
 // freed goes to the next connection, on the other worker. The ids never
 // repeat across them.
 fn check_conn_id_unique_across_workers(backend server.IOBackend) ! {
+	testkit.one_cpu()
+	defer {
+		testkit.all_cpus()
+	}
 	ci_reset()
 	mut h := vtest.start(ci_config(backend, 2, server.Limits{}, false))!
 	defer {
@@ -694,6 +719,10 @@ fn check_conn_id_unique_across_workers(backend server.IOBackend) ! {
 // Two servers in one process: the numbers one frees go to the other's next
 // connection, and the ids still never repeat.
 fn check_conn_id_unique_across_servers(backend server.IOBackend) ! {
+	testkit.one_cpu()
+	defer {
+		testkit.all_cpus()
+	}
 	ci_reset()
 	mut a := vtest.start(ci_config(backend, 1, server.Limits{}, false))!
 	defer {
@@ -822,5 +851,51 @@ fn test_kqueue_conn_id_unique_across_workers() ! {
 fn test_kqueue_conn_id_unique_across_servers() ! {
 	$if macos {
 		check_conn_id_unique_across_servers(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_conn_id_differs_on_a_reused_fd() ! {
+	$if windows {
+		check_conn_id_differs_on_a_reused_fd(.iocp)!
+	}
+}
+
+fn test_iocp_conn_id_is_one_per_keep_alive_connection() ! {
+	$if windows {
+		check_conn_id_is_one_per_keep_alive_connection(.iocp,
+			true)!
+	}
+}
+
+fn test_iocp_conn_id_in_queued_runs() ! {
+	$if windows {
+		check_conn_id_in_queued_runs(.iocp)!
+	}
+}
+
+fn test_iocp_conn_id_in_tombstone_run() ! {
+	$if windows {
+		check_conn_id_in_tombstone_run(.iocp, false)!
+	}
+}
+
+fn test_iocp_conn_id_in_tombstone_run_after_queued_ones() ! {
+	$if windows {
+		check_conn_id_in_tombstone_run(.iocp,
+			true)!
+	}
+}
+
+fn test_iocp_conn_id_unique_across_workers() ! {
+	$if windows {
+		check_conn_id_unique_across_workers(.iocp)!
+	}
+}
+
+fn test_iocp_conn_id_unique_across_servers() ! {
+	$if windows {
+		check_conn_id_unique_across_servers(.iocp)!
 	}
 }

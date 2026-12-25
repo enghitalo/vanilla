@@ -114,8 +114,8 @@ fn test_malformed_request_errors() {
 }
 
 // Where the connection cannot be kept (no takeover, or no subscriptions: any
-// backend but the epoll and kqueue workers, a tcc build, a plain test loop), GET /events
-// answers 501 and closes, and nothing is registered.
+// backend but the epoll, kqueue and IOCP workers, a tcc build, a plain test
+// loop), GET /events answers 501 and closes, and nothing is registered.
 fn test_events_without_push_is_501() {
 	mut hub := new_hub(15_000)
 	out, step := serve('GET /events HTTP/1.1\r\nHost: x\r\n\r\n', mut hub)

@@ -50,7 +50,8 @@ pub mut:
 	// Optional per-worker state; see ServerConfig. make_state runs once per worker
 	// thread, its result reaches every handler call as the worker_state parameter.
 	make_state fn () voidptr = unsafe { nil }
-	// on_worker_start runs once per epoll or kqueue worker (ServerConfig.on_worker_start).
+	// on_worker_start runs once per epoll, kqueue or IOCP worker
+	// (ServerConfig.on_worker_start).
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// Runs ONCE on the main thread the instant the server is accepting (all
 	// listeners bound + workers spawned), right before run() blocks. See
@@ -71,12 +72,14 @@ pub mut:
 	// Shared shutdown flag: shutdown() sets it so the io_uring accept handlers stop
 	// re-arming and the workers quit accepting. Unused by the epoll backend, whose
 	// acceptor stops once its listener reports the shutdown (EPOLLHUP) or accept()
-	// says the listener is gone (socket.listener_gone).
+	// says the listener is gone (socket.listener_gone). On Windows shutdown() also
+	// says here when its drain is over (win_drained): run() then ends the workers.
 	draining &core.Counter = &core.Counter{}
-	// Server push (vanilla#230): one mailbox per epoll or kqueue worker (empty
-	// on the other backends), opaque here and never freed (ConnHandles may outlive
-	// the server). Its ring exists when ServerConfig.push_mailbox_slots > 0;
-	// shutdown() signals .shutdown through it either way.
+	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
+	// (empty on the other backends), opaque here and never freed (ConnHandles
+	// may outlive the server). Its ring exists when
+	// ServerConfig.push_mailbox_slots > 0; shutdown() signals .shutdown through
+	// it either way.
 	mailboxes []voidptr
 	// push_watermark is the pending-write bound of a pushed connection
 	// (ServerConfig.push_watermark_bytes; 0 = the default, 1 MiB).
@@ -102,6 +105,9 @@ pub fn (s &Server) push_stats() PushStats {
 	$if darwin {
 		return push_stats_darwin(s.mailboxes)
 	}
+	$if windows {
+		return push_stats_windows(s.mailboxes)
+	}
 	return PushStats{}
 }
 
@@ -120,8 +126,8 @@ pub fn (s &Server) push_stats() PushStats {
 // grace_ms for the slowest parked operation (DB or upstream timeout); a
 // request parked for good (a stream that waits on a watch) holds the drain
 // for the whole grace. A parked client that disconnects stops counting at
-// once on epoll and kqueue; io_uring notices only when its request resumes.
-// A subscribed connection (epoll and kqueue, core.EventLoop.subscribe: an SSE stream, a
+// once on epoll, kqueue and IOCP; io_uring notices only when its request
+// resumes. A subscribed connection (core.EventLoop.subscribe: an SSE stream, a
 // WebSocket) is not parked: its wake fn gets .shutdown, and the drain waits
 // for that delivery, not for the connection.
 //
@@ -147,7 +153,7 @@ pub fn (s Server) shutdown(grace_ms int) {
 	stdatomic.store_i64(&s.draining.n, 1)
 	// Subscribed connections (vanilla#230) get .shutdown, to say goodbye; the
 	// drain below waits for those deliveries, not for the connections.
-	$if linux || darwin {
+	$if linux || darwin || windows {
 		signal_push_shutdown(s.mailboxes, s.inflight)
 	}
 	// UDS + io_uring wake poke (issue #122 §5): shutdown(2) on an AF_UNIX
@@ -177,8 +183,8 @@ pub fn (s Server) shutdown(grace_ms int) {
 	// Precise drain: poll the per-worker in-flight counters and return as soon
 	// as they all reach zero (or the grace deadline elapses). An idle server
 	// shuts down in ~1 ms instead of waiting the full grace.
-	mut waited := 0
-	for waited < grace_ms {
+	sw := time.new_stopwatch()
+	for sw.elapsed().milliseconds() < grace_ms {
 		mut active := i64(0)
 		for c in s.inflight {
 			active += stdatomic.load_i64(&c.n)
@@ -187,15 +193,17 @@ pub fn (s Server) shutdown(grace_ms int) {
 			break
 		}
 		time.sleep(time.millisecond)
-		waited++
 	}
 	// The socket file outlives the process unless removed; clean it up so the
 	// path is free for the next run (create_unix_server_socket also unlinks a
 	// stale one defensively).
-	$if !windows {
-		if s.unix_socket_path != '' {
-			socket.unlink_socket_path(s.unix_socket_path)
-		}
+	if s.unix_socket_path != '' {
+		socket.unlink_socket_path(s.unix_socket_path)
+	}
+	// The drain is over: the workers, and with them run(), may end
+	// (run_iocp_backend).
+	$if windows {
+		stdatomic.store_i64(&s.draining.n, win_drained)
 	}
 }
 
@@ -227,14 +235,14 @@ pub:
 	// max length socket.max_unix_path). Local IPC: ≈3× lower RTT than TCP
 	// loopback, filesystem permissions as access control. Works on the epoll,
 	// io_uring (single shared listener across workers — no SO_REUSEPORT for
-	// UDS) and kqueue backends; not on Windows/IOCP.
+	// UDS), kqueue and IOCP (Windows 10 1803 and later) backends.
 	unix_socket_path string
 	// handler is THE request handler — one contract for every use case, with
 	// every input as an explicit parameter (see core.Handler): it appends the
 	// raw response to `response` and returns .done, parks the request on an fd
 	// via event_loop.watch_fd(...) and returns .suspend (DB sockets, upstreams,
-	// timers — Linux epoll/io_uring and macOS/kqueue), or returns .close to
-	// flush-and-drop the connection.
+	// timers — Linux epoll/io_uring, macOS/kqueue and Windows/IOCP), or returns
+	// .close to flush-and-drop the connection.
 	handler core.Handler = unsafe { nil }
 	// make_state opts into lock-free per-worker state: each worker calls
 	// make_state ONCE (so the value is thread-local), then every handler call on
@@ -245,7 +253,7 @@ pub:
 	// on_worker_start runs once per worker (after make_state, before the loop) to
 	// arm CLIENTLESS background watches — e.g. a periodic timerfd that refreshes
 	// per-worker state with no shared state and no extra thread. Linux/epoll
-	// (with or without TLS) and macOS/kqueue. See core.WorkerStartFn.
+	// (with or without TLS), macOS/kqueue and Windows/IOCP. See core.WorkerStartFn.
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// after_server_start runs ONCE on the main thread the moment the server is
 	// accepting connections (all listeners bound + listening, workers spawned),
@@ -254,13 +262,13 @@ pub:
 	// to log readiness, register in service discovery, write a PID/ready file,
 	// notify a supervisor, or signal a channel in tests. See core.AfterStartFn.
 	after_server_start core.AfterStartFn = unsafe { nil }
-	// push_mailbox_slots > 0 gives every epoll or kqueue worker a mailbox of that many
-	// slots (rounded up to a power of two; ~280 B each: 4096 slots are ~1.1 MiB
-	// per worker), through which any thread can post to a subscribed
+	// push_mailbox_slots > 0 gives every epoll, kqueue or IOCP worker a mailbox
+	// of that many slots (rounded up to a power of two; ~280 B each: 4096 slots
+	// are ~1.1 MiB per worker), through which any thread can post to a subscribed
 	// connection (core.ConnHandle.post_wake / post_bytes, vanilla#230). 0 (the
 	// default) = off: posts report .unsupported; subscriptions, wake_after,
-	// .shutdown and .closed still work. The epoll and kqueue backends, with
-	// or without TLS.
+	// .shutdown and .closed still work. The epoll, kqueue and IOCP backends,
+	// with or without TLS.
 	push_mailbox_slots int
 	// push_watermark_bytes bounds what a subscribed connection may have
 	// waiting to be sent after its wake fn ran: past it the connection is
@@ -274,9 +282,9 @@ pub:
 	// (core.Limits); the zero value arms no timeout.
 	limits Limits
 	// tls_config, when set, serves HTTPS (e.g. tls.new_self_signed()); the
-	// program must be built with `-d vanilla_tls`. The Linux epoll backend
-	// and the macOS kqueue one (userspace TLS there: macOS has no kTLS):
-	// new_server rejects it on io_uring, poll, IOCP and a unix socket.
+	// program must be built with `-d vanilla_tls`. The Linux epoll backend,
+	// and the macOS kqueue and Windows IOCP ones (userspace TLS there: neither
+	// has kTLS): new_server rejects it on io_uring, poll and a unix socket.
 	tls_config &tls.Config = unsafe { nil }
 	// workers sets how many worker threads THIS server runs. 0 (default) =
 	// `VANILLA_WORKERS` env → `runtime.nr_cpus()` (the process-wide default). Set it
@@ -308,24 +316,21 @@ pub fn new_server(config ServerConfig) !Server {
 		return error('provide a handler')
 	}
 	// on_worker_start arms clientless background watches on the epoll worker's
-	// reactor (plain HTTP or HTTPS) and on the kqueue worker's; no other
-	// backend runs it.
+	// reactor, the kqueue worker's and the IOCP worker's (plain HTTP or HTTPS);
+	// no other backend runs it.
 	if config.on_worker_start != unsafe { nil } {
 		$if linux {
 			if config.io_multiplexing != .epoll {
 				return error('on_worker_start requires the epoll backend')
 			}
-		} $else $if darwin {
-			// kqueue, the only backend here (checked below), runs it.
+		} $else $if darwin || windows {
+			// kqueue or IOCP, the only backend here (checked below), runs it.
 		} $else {
-			return error('on_worker_start is only supported on the Linux epoll and macOS kqueue backends')
+			return error('on_worker_start is only supported on the Linux epoll, macOS kqueue and Windows IOCP backends')
 		}
 	}
 
 	if config.unix_socket_path != '' {
-		$if windows {
-			return error('unix_socket_path is not supported on Windows/IOCP')
-		}
 		if config.tls_config != unsafe { nil } {
 			return error('TLS over a unix socket is not supported')
 		}
@@ -340,9 +345,7 @@ pub fn new_server(config ServerConfig) !Server {
 		if io_multiplexing != .iocp {
 			return error('Windows only supports IOCP backend')
 		}
-		if config.tls_config != unsafe { nil } {
-			return error('TLS is not yet supported on the Windows/IOCP backend')
-		}
+		// The IOCP worker serves TLS (tls_windows.c.v): tls_config is accepted.
 	} $else $if linux {
 		$if vanilla_poll ? {
 			if io_multiplexing !in [.epoll, .io_uring, .poll] {
@@ -384,15 +387,10 @@ pub fn new_server(config ServerConfig) !Server {
 	// EMFILE…) is returned to the caller after closing every listener already
 	// opened: a leaked SO_REUSEPORT listener would take a share of the port's
 	// connections and never accept them.
-	mut socket_fd := 0
-	$if !windows {
-		if config.unix_socket_path != '' {
-			socket_fd = socket.create_unix_server_socket(config.unix_socket_path)!
-		} else {
-			socket_fd = socket.create_server_socket(config.port)!
-		}
-	} $else {
-		socket_fd = socket.create_server_socket(config.port)!
+	socket_fd := if config.unix_socket_path != '' {
+		socket.create_unix_server_socket(config.unix_socket_path)!
+	} else {
+		socket.create_server_socket(config.port)!
 	}
 
 	// port: 0 = ephemeral. The kernel picked a free port at bind time; read it back
@@ -433,18 +431,19 @@ pub fn new_server(config ServerConfig) !Server {
 		}
 	}
 
-	// Server push mailboxes (vanilla#230): one per epoll or kqueue worker,
+	// Server push mailboxes (vanilla#230): one per epoll, kqueue or IOCP worker,
 	// built once the listeners are open, here so shutdown() can reach them;
 	// never freed. With push_mailbox_slots = 0 one has no ring and no wake
-	// (eventfd; EVFILT_USER on kqueue) until its worker's first subscription,
-	// only what shutdown() needs to deliver .shutdown.
+	// (eventfd; EVFILT_USER on kqueue; a message to its port on IOCP) until its
+	// worker's first subscription, only what shutdown() needs to deliver
+	// .shutdown.
 	mut mailboxes := []voidptr{}
 	$if linux {
 		if io_multiplexing == .epoll {
 			mailboxes = new_push_mailboxes(n_workers, config.push_mailbox_slots)
 		}
 	}
-	$if darwin {
+	$if darwin || windows {
 		mailboxes = new_push_mailboxes(n_workers, config.push_mailbox_slots)
 	}
 

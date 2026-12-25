@@ -9,6 +9,7 @@ import time
 import sync.stdatomic
 import core
 import http1_1.request_parser
+import testkit
 
 #include <sys/stat.h>
 #include "@VMODROOT/core/libc_shim.h"
@@ -783,11 +784,11 @@ fn test_disk_backed_etag_is_stable_across_replicas() {
 	}
 	a := new(Config{ root: a_dir, sendfile_min_bytes: fd_threshold })!
 	b := new(Config{ root: b_dir, sendfile_min_bytes: fd_threshold })!
-	$if linux || macos {
+	$if linux || macos || windows {
 		assert !snap_of(a, 'f.bin', slot_identity).in_memory // disk-backed: not hashed from the bytes
 	}
 	assert a.etag_for('f.bin')! == b.etag_for('f.bin')!
-	$if linux || macos {
+	$if linux || macos || windows {
 		// ... but from size and mtime, so another mtime is another ETag.
 		os.utime(os.join_path(b_dir, 'f.bin'), mtime + 1, mtime + 1)!
 		b2 := new(Config{ root: b_dir, sendfile_min_bytes: fd_threshold })!
@@ -796,9 +797,6 @@ fn test_disk_backed_etag_is_stable_across_replicas() {
 }
 
 fn test_disk_backed_file_truncated_in_place_stays_framed() {
-	$if windows {
-		return // every body is in RAM on Windows
-	}
 	dir := fd_dir('truncated')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -814,7 +812,7 @@ fn test_disk_backed_file_truncated_in_place_stays_framed() {
 	assert header_value(r, 'Content-Length') == '${a.len}'
 	body := body_of(r)
 	assert body.len == a.len
-	$if linux || macos {
+	$if linux || macos || windows {
 		assert body[..1000] == a[..1000]
 		assert body[1000..].all(it == 0)
 	} $else {
@@ -854,7 +852,7 @@ fn pattern(n int, seed int) []u8 {
 fn replace(dir string, name string, content []u8) {
 	tmp := os.join_path(dir, '.tmp-' + name)
 	os.write_file_array(tmp, content) or { panic(err) }
-	os.rename(tmp, os.join_path(dir, name)) or { panic(err) }
+	testkit.replace_file(tmp, os.join_path(dir, name)) or { panic(err) }
 }
 
 fn follow_server(dir string, memory_fallback bool) AssetServer {
@@ -897,11 +895,14 @@ fn check_same_length_rename(tag string, size int, memory_fallback bool) {
 	s := follow_server(dir, memory_fallback)
 	r1 := get(s, '/f.bin')
 	assert body_of(r1) == a
-	$if linux || macos {
+	$if linux || macos || windows {
 		snap := snap_of(s, 'f.bin', slot_identity)
 		assert snap.in_memory == (size < fd_threshold || memory_fallback)
 		assert (snap.file_fd >= 0) == (size >= fd_threshold)
 	}
+	// Served from disk only, B has another ETag because it has another mtime,
+	// and file times advance in ticks (1-4 ms; up to 16 ms on Windows).
+	time.sleep(20 * time.millisecond)
 	replace(dir, 'f.bin', b)
 	r2 := get(s, '/f.bin')
 	assert body_of(r2) == b
@@ -911,9 +912,6 @@ fn check_same_length_rename(tag string, size int, memory_fallback bool) {
 }
 
 fn test_follow_same_length_rename() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	check_same_length_rename('small', 1000, false)
 	check_same_length_rename('large', 40 * 1024, false)
 	check_same_length_rename('large_mem', 40 * 1024, true)
@@ -939,22 +937,16 @@ fn check_restore_with_older_mtime(tag string, size int) {
 	tmp := os.join_path(dir, '.restore')
 	os.write_file_array(tmp, a) or { panic(err) }
 	os.utime(tmp, old_mtime, old_mtime) or { panic(err) }
-	os.rename(tmp, path) or { panic(err) }
+	testkit.replace_file(tmp, path) or { panic(err) }
 	assert body_of(get(s, '/f.bin')) == a
 }
 
 fn test_follow_restore_with_older_mtime() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	check_restore_with_older_mtime('restore_small', 1000)
 	check_restore_with_older_mtime('restore_large', 40 * 1024)
 }
 
 fn test_follow_in_place_same_size() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	dir := fd_dir('inplace')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -967,7 +959,8 @@ fn test_follow_in_place_same_size() {
 	s := follow_server(dir, false)
 	assert body_of(get(s, '/f.txt')) == a
 	// Same inode, same size: only mtime_ns/ctime_ns change. Kernel timestamps
-	// are coarse (a tick is 1-4 ms), so the writes are 20 ms apart.
+	// are coarse (a tick is 1-4 ms, on Windows up to 16), so the writes are
+	// 20 ms apart.
 	time.sleep(20 * time.millisecond)
 	os.write_file_array(path, b) or { panic(err) }
 	assert os.stat(path) or { panic(err) }.inode == ino
@@ -994,7 +987,7 @@ fn check_same_size_same_mtime(tag string, size int) {
 	tmp := os.join_path(dir, '.same')
 	os.write_file_array(tmp, b) or { panic(err) }
 	os.utime(tmp, mtime, mtime) or { panic(err) }
-	os.rename(tmp, path) or { panic(err) }
+	testkit.replace_file(tmp, path) or { panic(err) }
 	// Only the inode and ctime tell the two versions apart.
 	mut st := C.vanilla_sa_sig{}
 	rc := C.vanilla_sa_stat(&char(path.str), &st)
@@ -1013,9 +1006,6 @@ fn check_same_size_same_mtime(tag string, size int) {
 }
 
 fn test_follow_same_size_same_mtime_new_inode() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	check_same_size_same_mtime('same_mtime_small', 1000)
 	check_same_size_same_mtime('same_mtime_large', 40 * 1024)
 }
@@ -1043,17 +1033,11 @@ fn check_sibling_only(ext string, token string) {
 }
 
 fn test_follow_sibling_only() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	check_sibling_only('.br', 'br')
 	check_sibling_only('.gz', 'gzip')
 }
 
 fn test_follow_range_does_not_revalidate_encoded_representations() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	dir := fd_dir('range_enc')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -1083,9 +1067,6 @@ fn test_follow_range_does_not_revalidate_encoded_representations() {
 }
 
 fn test_follow_size_change_and_threshold_crossing() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	dir := fd_dir('cross')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -1102,7 +1083,7 @@ fn test_follow_size_change_and_threshold_crossing() {
 	r2 := get(s, '/f.bin')
 	assert body_of(r2) == large
 	assert header_value(r2, 'Content-Length') == '${40 * 1024}'
-	$if linux || macos {
+	$if linux || macos || windows {
 		assert !snap_of(s, 'f.bin', slot_identity).in_memory // now disk-backed
 	}
 	replace(dir, 'f.bin', smaller)
@@ -1122,9 +1103,6 @@ fn test_follow_size_change_and_threshold_crossing() {
 }
 
 fn test_follow_deleted_file_keeps_serving() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	dir := fd_dir('deleted')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -1141,9 +1119,6 @@ fn test_follow_deleted_file_keeps_serving() {
 }
 
 fn test_follow_replaced_file_is_not_a_version() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	dir := fd_dir('unlinked')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -1172,8 +1147,12 @@ fn test_follow_replaced_file_is_not_a_version() {
 // type that differs per OS, and V refuses a second declaration with another signature.
 fn C.vanilla_mkfifo(path &char, mode u32) int
 
+// make_fifo puts a FIFO at path. Windows has none in a directory: a directory
+// stands in for it there.
 fn make_fifo(path string) {
-	$if !windows {
+	$if windows {
+		os.mkdir(path) or { panic(err) }
+	} $else {
 		// Not inside the assert: -prod builds drop asserts, call included.
 		rc := C.vanilla_mkfifo(&char(path.str), 0o644)
 		assert rc == 0
@@ -1181,9 +1160,6 @@ fn make_fifo(path string) {
 }
 
 fn test_follow_non_regular_file_keeps_serving() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	dir := fd_dir('fifo')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -1200,8 +1176,14 @@ fn test_follow_non_regular_file_keeps_serving() {
 	// A FIFO renamed over the file: no request blocks on it, and the last good
 	// version keeps being served.
 	make_fifo(os.join_path(dir, '.fifo'))
+	$if windows {
+		os.rm(os.join_path(dir, 'f.bin'))! // nothing renames a directory over a file
+	}
 	os.rename(os.join_path(dir, '.fifo'), os.join_path(dir, 'f.bin')) or { panic(err) }
 	assert get(s, '/f.bin') == r1
+	$if windows {
+		os.rmdir(os.join_path(dir, 'f.bin'))!
+	}
 	// A regular file in its place again is followed.
 	b := pattern(1000, 22)
 	replace(dir, 'f.bin', b)
@@ -1209,9 +1191,6 @@ fn test_follow_non_regular_file_keeps_serving() {
 }
 
 fn test_follow_disk_off_stays_immutable() {
-	$if windows {
-		return // replace() renames over an existing file, which Windows refuses
-	}
 	dir := fd_dir('immutable')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -1226,22 +1205,29 @@ fn test_follow_disk_off_stays_immutable() {
 	assert isnil(snap_of(s, 'f.bin', slot_identity).prev)
 }
 
-fn test_follow_disk_is_refused_on_windows() {
-	$if windows {
-		dir := fd_dir('windows')
-		defer {
-			os.rmdir_all(dir) or {}
-		}
-		if _ := new(Config{ root: dir, follow_disk: true }) {
-			assert false, 'follow_disk must be refused on Windows'
-		}
+// The file of a disk-backed snapshot is open, and a rename does not replace an
+// open file on Windows (MoveFileEx, os.rename): deleting it first does, while the
+// server still has the old one.
+fn test_follow_file_deleted_then_renamed() {
+	dir := fd_dir('del_ren')
+	defer {
+		os.rmdir_all(dir) or {}
 	}
+	path := os.join_path(dir, 'f.bin')
+	a := pattern(40 * 1024, 27)
+	b := pattern(40 * 1024, 28)
+	os.write_file_array(path, a) or { panic(err) }
+	s := follow_server(dir, false)
+	assert body_of(get(s, '/f.bin')) == a
+	os.rm(path) or { panic(err) }
+	assert body_of(get(s, '/f.bin')) == a
+	tmp := os.join_path(dir, '.next')
+	os.write_file_array(tmp, b) or { panic(err) }
+	os.rename(tmp, path) or { panic(err) }
+	assert body_of(get(s, '/f.bin')) == b
 }
 
 fn test_follow_revalidate_window() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	dir := fd_dir('window')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -1264,9 +1250,6 @@ fn test_follow_revalidate_window() {
 }
 
 fn test_follow_revalidate_window_serves_the_old_version_until_it_ends() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	dir := fd_dir('long_window')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -1326,9 +1309,7 @@ fn handoff_probe(s &AssetServer) HandoffProbe {
 	}
 	if qf := core.take_queued_file() {
 		mut bytes := []u8{}
-		$if !windows {
-			core.append_file_region(mut bytes, qf.file_fd, qf.off, qf.len)
-		}
+		core.append_file_region(mut bytes, qf.file_fd, qf.off, qf.len)
 		p = HandoffProbe{
 			...p
 			queued:     true
@@ -1369,7 +1350,7 @@ fn check_handoff(tag string, memory_fallback bool) {
 	// by pread without it. Either way it is B, complete.
 	assert !probe.refused_queued
 	assert body_of(probe.refused_full) == b
-	$if (linux || macos) && !tinyc {
+	$if (linux || macos || windows) && !tinyc {
 		assert probe.queued
 		assert probe.head_only
 		assert probe.file_fd >= 0 && probe.file_fd != boot.file_fd
@@ -1378,15 +1359,12 @@ fn check_handoff(tag string, memory_fallback bool) {
 	} $else {
 		assert !probe.queued
 	}
-	$if linux || macos {
+	$if linux || macos || windows {
 		assert snap_of(s, 'f.bin', slot_identity).in_memory == memory_fallback
 	}
 }
 
 fn test_follow_sendfile_handoff() {
-	$if windows {
-		return // no follow_disk on Windows
-	}
 	check_handoff('handoff', false)
 	check_handoff('handoff_mem', true)
 }

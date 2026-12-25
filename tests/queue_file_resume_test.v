@@ -1,8 +1,7 @@
-// vtest build: !windows
 // core.queue_file and the calls of the watch runtime that are no handler call,
-// on the two workers that send a queued region with sendfile(2): epoll (Linux)
-// and kqueue (macOS). The worker takes the hand-off slot after a core.Handler
-// call only, so a region queued anywhere else would follow the next handler's
+// on the workers that send a queued region: epoll (Linux), kqueue (macOS) and
+// IOCP (Windows). The worker takes the hand-off slot after a core.Handler call
+// only, so a region queued anywhere else would follow the next handler's
 // response, to another client. queue_file must refuse it there, and the caller
 // writes the bytes itself (core.append_file_region).
 // tests/backend_behaviors_test.v checks a continuation that runs on readiness
@@ -22,7 +21,8 @@
 //
 // queue_file is inert under tcc (core/sendfile_slot.h): every caller writes
 // the bytes then, and the checks pass without testing the gate. Run with a
-// real compiler, as CI does (v -cc clang on macOS, v -cc gcc on Linux).
+// real compiler, as CI does (v -cc clang on macOS, v -cc gcc on Linux and
+// Windows).
 import os
 import server
 import core
@@ -32,6 +32,7 @@ import transport
 import testkit
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -92,7 +93,7 @@ fn qr_open() ! {
 	}
 	os.write_file_array(file, content)!
 	fd := C.open(&char(file.str), C.O_RDONLY)
-	os.rm(file) or {}
+	testkit.remove_open(file, -1) or {}
 	if fd < 0 {
 		return error('cannot open ${file}')
 	}
@@ -214,8 +215,8 @@ fn qr_bg_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voi
 
 fn qr_on_worker_start(worker_state voidptr, mut el core.EventLoop) {
 	mut s := unsafe { qr }
-	// on_worker_start is no handler call either: both workers run it before
-	// they enable the hand-off.
+	// on_worker_start is no handler call either: the workers run it before they
+	// enable the hand-off.
 	if core.queue_file(qr_load(&s.file_fd), 0, qr_body.len) {
 		stdatomic.add_i64(&s.accepted, 1)
 	}
@@ -508,5 +509,37 @@ fn test_epoll_region_behind_queued_waiters() ! {
 fn test_epoll_no_region_from_a_clientless_watch() ! {
 	$if linux {
 		check_no_region_from_a_clientless_watch(.epoll)!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_no_region_from_a_timed_out_park() ! {
+	$if windows {
+		check_no_region_from_a_timed_out_park(.iocp)!
+	}
+}
+
+fn test_iocp_no_region_from_queued_waiters() ! {
+	$if windows {
+		check_no_region_from_queued_waiters(.iocp)!
+	}
+}
+
+fn test_iocp_region_behind_a_timed_out_park() ! {
+	$if windows {
+		check_region_behind_a_timed_out_park(.iocp)!
+	}
+}
+
+fn test_iocp_region_behind_queued_waiters() ! {
+	$if windows {
+		check_region_behind_queued_waiters(.iocp)!
+	}
+}
+
+fn test_iocp_no_region_from_a_clientless_watch() ! {
+	$if windows {
+		check_no_region_from_a_clientless_watch(.iocp)!
 	}
 }

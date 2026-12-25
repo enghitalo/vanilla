@@ -18,8 +18,9 @@ never from source.
 | File | What |
 |---|---|
 | [main.v](src/main.v) | routes, argon2 verify, JWT mint/verify, API-key check, per-worker `AuthState` |
-| [offload_nix.c.v](src/offload_nix.c.v) | Linux/macOS: the per-worker argon2 pool and the `.suspend` resume (`token_done`) |
-| [offload_windows.c.v](src/offload_windows.c.v) | Windows stub: no pool, logins verify inline |
+| [offload.v](src/offload.v) | the per-worker argon2 pool and the `.suspend` resume (`token_done`) |
+| [wake_nix.c.v](src/wake_nix.c.v) | Linux/macOS: what a pool thread wakes the worker with, a pipe |
+| [wake_windows.c.v](src/wake_windows.c.v), [wake_windows.h](src/wake_windows.h) | Windows: a pair of connected sockets instead, since a request cannot park on a pipe there |
 
 ## Run
 
@@ -102,14 +103,14 @@ A wrong or missing key gets a plain `401 Unauthorized`; any other path `404`.
   string (random salt and parameters inside it) made by
   `argon2.generate_from_password`; `verify_password` re-derives and compares
   in constant time. Slow and memory-hard is the security property.
-- **The slow login does not block the worker.** On epoll/kqueue,
-  `try_offload` copies the password out of the request buffer, queues it on
-  this worker's `HashPool` (`hash_pool_size` = 2 threads, `hash_queue_cap` =
-  64 pending), watches a pipe with `event_loop.watch_fd` and returns
-  `.suspend`. A pool thread runs argon2 and writes a one-byte verdict;
+- **The slow login does not block the worker.** `try_offload` copies the
+  password out of the request buffer, queues it on this worker's `HashPool`
+  (`hash_pool_size` = 2 threads, `hash_queue_cap` = 64 pending), watches a pipe
+  (on Windows, a pair of connected sockets) with `event_loop.watch_fd` and
+  returns `.suspend`. A pool thread runs argon2 and writes a one-byte verdict;
   `token_done` resumes the connection on the worker thread. A full queue sheds
-  load with `503` instead of blocking. Windows has no watch reactor, so it
-  verifies inline ([BEST_PRACTICES §5](../../docs/BEST_PRACTICES.md#5-side-effects-go-through-the-async-runtime--pools-off-the-hot-path)).
+  load with `503` instead of blocking
+  ([BEST_PRACTICES §5](../../docs/BEST_PRACTICES.md#5-side-effects-go-through-the-async-runtime--pools-off-the-hot-path)).
 - **Per-worker crypto state.** `make_auth_state` (the `make_state` hook)
   builds one `AuthState` per worker: the HMAC keyed with `jwt_secret`, the
   API-key SHA-256 digest, a bounded payload decode scratch, and the pool.
@@ -152,7 +153,7 @@ base64url, tamper, non-canonical signature, expiry, missing `exp`, oversized
 payload and garbage rejection, argon2 verify, the API-key check, and that
 `/protected`, `/service`, 404 and 405 (and the login's response writer)
 allocate nothing over 20k rounds. [server_end_to_end_test.v](src/server_end_to_end_test.v)
-(Linux) drives a one-worker server through `vtest` and shows that a login in
+drives a one-worker server through `vtest` and shows that a login in
 flight does not hold up `/protected`, against an inline-argon2 handler that does.
 
 ## See also

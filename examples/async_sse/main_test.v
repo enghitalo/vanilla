@@ -1,7 +1,7 @@
-// vtest build: !windows
-// The stream runs on the subscriptions of the epoll worker (Linux) and the
-// kqueue worker (macOS): the platform's default backend.
 module main
+
+// The stream runs on the subscriptions of the epoll worker (Linux), the kqueue
+// worker (macOS) and the IOCP worker (Windows): the platform's default backend.
 
 import core
 import server
@@ -31,7 +31,7 @@ mut:
 	wake_ms    int
 }
 
-// record_subscribe and record_wake_after stand in for the epoll worker's
+// record_subscribe and record_wake_after stand in for the worker's
 // subscribe and wake_after: they record the state and the timer, and arm
 // nothing.
 fn record_subscribe(mut el core.EventLoop, wake_fn core.WakeFn, sub_state voidptr) core.ConnHandle {
@@ -204,7 +204,7 @@ fn test_events_subscribes_and_arms_the_first_tick() {
 	$if tinyc {
 		return
 	}
-	core.enable_takeover() // this thread may queue a takeover, as an epoll worker does
+	core.enable_takeover() // this thread may queue a takeover, as a worker does
 	mut r := &Recorded{}
 	mut el := recording_loop(r)
 	mut out := []u8{}

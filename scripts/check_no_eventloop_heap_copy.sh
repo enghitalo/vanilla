@@ -12,8 +12,9 @@
 # brings the copy back without failing any test.
 #
 # Two checks on the -prod C of examples/simple and examples/http2_cleartext,
-# and of examples/simple as generated for macOS (`-os macos`: the kqueue
-# worker, server/async_darwin.c.v, which no Linux build compiles):
+# and of examples/simple as generated for macOS and for Windows (`-os macos`,
+# `-os windows`: the kqueue worker, server/async_darwin.c.v, and the IOCP one,
+# server/async_windows.c.v, which no Linux build compiles):
 #   - positive: each worker function below declares its EventLoop local by
 #     value (`core__EventLoop event_loop = `), and http2_cleartext's
 #     bridge_wake its WatchCapture. A copy in any shape V may emit (memdup,
@@ -60,6 +61,18 @@ kqueue_locals=(
     server__KqWorker__notify_closed:el
     server__KqWorker__run_background:bg_loop
     server__KqWorker__start_background:startup_loop
+)
+# The IOCP worker's, in the C generated for Windows.
+iocp_locals=(
+    server__WinWorker__drain_requests:event_loop
+    server__WinWorker__start_body_drain:event_loop
+    server__WinWorker__resume:event_loop
+    server__WinWorker__run_orphan:event_loop
+    server__WinWorker__drain_takeover:event_loop
+    server__WinWorker__deliver_wake:el
+    server__WinWorker__notify_closed:el
+    server__WinWorker__run_background:bg_loop
+    server__WinWorker__start_background:startup_loop
 )
 
 status=0
@@ -156,7 +169,11 @@ gen simple macos
 by_value simple_macos core__EventLoop "${kqueue_locals[@]}"
 no_memdup simple_macos 'core__EventLoop'
 
+gen simple windows
+by_value simple_windows core__EventLoop "${iocp_locals[@]}"
+no_memdup simple_windows 'core__EventLoop'
+
 if [ "$status" -eq 0 ]; then
-    echo "no EventLoop heap copy in the -prod C ($((${#eventloop_locals[@]} + ${#kqueue_locals[@]})) worker locals and bridge_wake's capture on the stack)"
+    echo "no EventLoop heap copy in the -prod C ($((${#eventloop_locals[@]} + ${#kqueue_locals[@]} + ${#iocp_locals[@]})) worker locals and bridge_wake's capture on the stack)"
 fi
 exit "$status"

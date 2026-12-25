@@ -51,7 +51,13 @@ module static_assets
 // Replace files atomically (write a temporary file in the same directory,
 // then rename it over the old one): an in-place rewrite can be caught half
 // written, and two same-size in-place writes within one kernel timestamp tick
-// look identical to stat(2).
+// (1-4 ms; up to 16 ms on Windows) look identical to stat(2).
+//
+// WINDOWS: the server holds the file of every disk-backed snapshot open, with or
+// without follow_disk, and there MoveFileEx, the usual rename, does not replace a
+// file that is open (access denied). Replace one with a rename that has POSIX
+// semantics (FileRenameInfoEx), or delete it first and then rename; or set
+// `sendfile_min_bytes: 0`, which keeps every body in RAM and no file open.
 //
 // ETAGS: a body kept in RAM is hashed by content. A representation served
 // from disk only (sendfile, without memory_fallback) hashes its size and
@@ -106,11 +112,11 @@ pub:
 	// negotiate, in preference order (default: prefer `.br`, then `.gz`).
 	precompressed []Encoding = [Encoding.br, Encoding.gzip]
 	// sendfile_min_bytes: files at least this large are served straight from
-	// disk with sendfile(2) (Linux, macOS) instead of being preloaded into RAM,
-	// so the body is never copied through userspace. 0 disables it (preload
-	// everything). Only takes effect on Linux and macOS; other OSes always
-	// preload (no behavior change).
-	// Use respond_into() (not respond()) to get the sendfile fast path.
+	// disk instead of being preloaded into RAM: with sendfile(2) on Linux and
+	// macOS, where the body is never copied through userspace, and in pieces
+	// through the connection's write buffer on Windows. 0 disables it (preload
+	// everything). Other OSes always preload.
+	// Use respond_into() (not respond()) to get this path.
 	sendfile_min_bytes i64 = 256 * 1024
 	// url_prefix mounts the bundle under a request-path prefix (e.g. '/static/').
 	// When set, route() requires the request path to start with it and strips it
@@ -122,7 +128,7 @@ pub:
 	// follow_disk: re-check each served representation against its file and
 	// rebuild it when (dev, ino, size, mtime_ns, ctime_ns) differs, so a
 	// replaced file is served without a restart. Off (default): every
-	// representation is immutable after new(). Not supported on Windows.
+	// representation is immutable after new().
 	follow_disk bool
 	// revalidate_ms: with follow_disk, one stat(2) per representation per
 	// window, made by the first request after the window opens; requests
@@ -218,17 +224,11 @@ const max_ram_body = i64(max_int) - 65536
 
 // new loads every file under `config.root`, computes its content type, cache
 // policy, ETag and precompressed variants, and precomputes a ready-to-send HTTP
-// response for each. Errors if the root does not exist or is not a directory,
-// or if follow_disk is set on Windows.
+// response for each. Errors if the root does not exist or is not a directory.
 pub fn new(config Config) !AssetServer {
 	root_abs := os.abs_path(config.root)
 	if !os.is_dir(root_abs) {
 		return error('static_assets: root is not a directory: ${config.root}')
-	}
-	$if windows {
-		if config.follow_disk {
-			return error('static_assets: follow_disk is not supported on Windows')
-		}
 	}
 	mut formats := config.precompressed.clone()
 	if formats.len == 0 {
@@ -728,49 +728,38 @@ fn sig_eq(a C.vanilla_sa_sig, b C.vanilla_sa_sig) bool {
 // it has. A disk-backed snapshot keeps its fd open forever; any other closes it.
 fn load_snap(v &Variant, prev &Snap) ?&Snap {
 	mut sig := C.vanilla_sa_sig{}
-	$if windows {
-		// No follow_disk on Windows (new() refuses it): the file is read once.
-		body := os.read_bytes(v.path) or { return none }
-		sig.size = body.len
-		mut resp := []u8{cap: head_room + v.ctype.len + v.cache.len + body.len}
-		tag_at := write_200_head(mut resp, v, sig.size)
-		header_len := resp.len
-		resp << body
-		return finish_snap(v, prev, sig, mut resp, tag_at, header_len, true, -1)
-	} $else {
-		fd := C.vanilla_sa_open(&char(v.path.str))
-		if fd < 0 {
-			return none
-		}
-		if C.vanilla_sa_fstat(fd, &sig) != 0 {
-			C.vanilla_sa_close(fd)
-			return none
-		}
-		large := is_large(v.threshold, sig.size)
-		in_memory := (!large || v.keep_memory) && sig.size <= max_ram_body
-		mut resp := []u8{cap: head_room + v.ctype.len + v.cache.len + if in_memory {
-			int(sig.size)
-		} else {
-			0
-		}}
-		tag_at := write_200_head(mut resp, v, sig.size)
-		header_len := resp.len
-		if in_memory {
-			got := core.append_file_region(mut resp, fd, 0, sig.size)
-			mut again := C.vanilla_sa_sig{}
-			if got != sig.size || C.vanilla_sa_fstat(fd, &again) != 0 || !sig_eq(sig, again) {
-				C.vanilla_sa_close(fd)
-				unsafe { resp.free() }
-				return none
-			}
-		}
-		mut keep_fd := fd
-		if in_memory && !large {
-			C.vanilla_sa_close(fd)
-			keep_fd = -1
-		}
-		return finish_snap(v, prev, sig, mut resp, tag_at, header_len, in_memory, keep_fd)
+	fd := C.vanilla_sa_open(&char(v.path.str))
+	if fd < 0 {
+		return none
 	}
+	if C.vanilla_sa_fstat(fd, &sig) != 0 {
+		C.vanilla_sa_close(fd)
+		return none
+	}
+	large := is_large(v.threshold, sig.size)
+	in_memory := (!large || v.keep_memory) && sig.size <= max_ram_body
+	mut resp := []u8{cap: head_room + v.ctype.len + v.cache.len + if in_memory {
+		int(sig.size)
+	} else {
+		0
+	}}
+	tag_at := write_200_head(mut resp, v, sig.size)
+	header_len := resp.len
+	if in_memory {
+		got := core.append_file_region(mut resp, fd, 0, sig.size)
+		mut again := C.vanilla_sa_sig{}
+		if got != sig.size || C.vanilla_sa_fstat(fd, &again) != 0 || !sig_eq(sig, again) {
+			C.vanilla_sa_close(fd)
+			unsafe { resp.free() }
+			return none
+		}
+	}
+	mut keep_fd := fd
+	if in_memory && !large {
+		C.vanilla_sa_close(fd)
+		keep_fd = -1
+	}
+	return finish_snap(v, prev, sig, mut resp, tag_at, header_len, in_memory, keep_fd)
 }
 
 // finish_snap writes the ETag into its placeholder and wraps `resp`. The ETag
@@ -911,28 +900,25 @@ fn write_416(mut out []u8, snap &Snap) {
 // append_body appends bytes [off, off+length) of a disk-backed snapshot's body
 // to `out`, read from its fd with no allocation once `out` has the room. A
 // short read (the file shrank under a Content-Length already written) is
-// zero-filled so the response stays framed. Never reached on Windows, where
-// every body is in RAM.
+// zero-filled so the response stays framed.
 fn append_body(mut out []u8, snap &Snap, off i64, length i64) {
-	$if !windows {
-		got := core.append_file_region(mut out, snap.file_fd, off, length)
-		missing := length - got
-		if missing > 0 && missing <= i64(max_int) - i64(out.len) {
-			start := out.len
-			unsafe {
-				out.grow_len(int(missing))
-				vmemset(&u8(out.data) + start, 0, int(missing))
-			}
+	got := core.append_file_region(mut out, snap.file_fd, off, length)
+	missing := length - got
+	if missing > 0 && missing <= i64(max_int) - i64(out.len) {
+		start := out.len
+		unsafe {
+			out.grow_len(int(missing))
+			vmemset(&u8(out.data) + start, 0, int(missing))
 		}
 	}
 }
 
 // is_large reports whether a file of `size` bytes should be served from disk
-// with sendfile(2). Only Linux and macOS are disk-backed (their epoll and
-// kqueue workers take core.queue_file); other OSes always preload, so their
-// behavior is unchanged regardless of the threshold.
+// rather than from RAM. Only the OSes whose workers take core.queue_file (epoll,
+// kqueue, IOCP) are disk-backed; the others always preload, whatever the
+// threshold.
 fn is_large(threshold i64, size i64) bool {
-	$if linux || macos {
+	$if linux || macos || windows {
 		return threshold > 0 && size >= threshold
 	}
 	return false

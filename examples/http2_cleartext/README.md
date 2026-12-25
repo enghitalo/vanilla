@@ -21,11 +21,11 @@ is untouched.
 v -prod run examples/http2_cleartext/src
 ```
 
-It listens on `:3000` (fixed in [main.v](src/main.v)) and needs Linux or
-macOS: the epoll and kqueue workers can take a connection over. Elsewhere, and in a build
-compiled with tcc (the usual compiler without `-prod`), the preface gets
-`501 Not Implemented`. The client needs HTTP/2 support (`curl -V` lists
-`HTTP2`).
+It listens on `:3000` (fixed in [main.v](src/main.v)). The epoll (Linux),
+kqueue (macOS) and IOCP (Windows) workers can take a connection over. On other
+backends, and in a build compiled with tcc (the usual compiler without
+`-prod`), the preface gets `501 Not Implemented`. The client needs HTTP/2
+support (`curl -V` lists `HTTP2`).
 
 | Route | Answer |
 |---|---|
@@ -59,7 +59,8 @@ ping
 ```
 
 The async route parks the stream on a timer fd (a timerfd on Linux, a kqueue
-holding one timer on macOS) and resumes it when the timer fires:
+holding one timer on macOS) and resumes it when the timer fires. Windows has no
+such fd: `/slow` answers `501` there.
 
 ```sh
 curl -i --http2-prior-knowledge -w 'time_total=%{time_total}\n' http://localhost:3000/slow
@@ -149,9 +150,10 @@ stream that parks and resumes, a second parker refused with `RST_STREAM`, a
 partial frame), and checks that parking and resuming a stream allocate
 nothing (`bridge_park` and `bridge_wake` driven directly, 20k times).
 [server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real
-server (epoll on Linux, kqueue on macOS) through `vtest`: the preface, requests and a PING on one connection,
-HTTP/1.1 on another connection to the same port, and `/slow` over both
-protocols, with `/` on another stream not waiting behind the parked one.
+server (epoll on Linux, kqueue on macOS, IOCP on Windows) through `vtest`: the
+preface, requests and a PING on one connection, HTTP/1.1 on another connection
+to the same port, and (not on Windows) `/slow` over both protocols, with `/` on
+another stream not waiting behind the parked one.
 
 CI also runs the [h2spec](https://github.com/summerwind/h2spec) conformance
 suite against this server

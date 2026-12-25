@@ -82,6 +82,12 @@ fn test_uds_epoll() {
 	}
 }
 
+fn test_uds_iocp() {
+	$if windows {
+		check_uds_serve_shutdown_rebind(.iocp) or { assert false, err.msg() }
+	}
+}
+
 fn test_uds_io_uring() {
 	$if linux {
 		if !server.iou_backend_available() {
@@ -93,7 +99,7 @@ fn test_uds_io_uring() {
 }
 
 fn test_dial_unix_absent_path_errors() {
-	$if linux {
+	$if linux || windows {
 		if _ := transport.dial_unix('/nonexistent/vanilla_${os.getpid()}.sock') {
 			assert false, 'dial_unix to an absent path must error'
 		}
@@ -151,7 +157,7 @@ fn uds_keep_handler(req []u8, mut res []u8, client_fd int, worker_state voidptr,
 // 5th, the other is a plain request — and drive()'s shutdown must leave
 // nothing in flight and unlink the socket file.
 fn test_uds_vtest_scripts() {
-	$if linux {
+	$if linux || windows {
 		path := uds_socket_path('vtest')
 		mut pipelined := []u8{cap: uds_req.len * 4}
 		for _ in 0 .. 4 {
@@ -159,7 +165,6 @@ fn test_uds_vtest_scripts() {
 		}
 		out := vtest.drive(server.ServerConfig{
 			unix_socket_path: path
-			io_multiplexing:  .epoll
 			handler:          uds_keep_handler
 		}, [
 			vtest.Script{
@@ -209,15 +214,17 @@ const cred_forbidden = 'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnectio
 // lives in the same process). That is the §6 trust model end-to-end — the
 // path gates who may connect, peer_cred says who each connection is.
 fn cred_handler(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
-	cred := socket.peer_cred(client_fd) or {
-		res << cred_forbidden
-		return .close
-	}
-	if cred.uid == os.getuid() && cred.gid >= 0 && cred.pid == os.getpid() {
-		// Same-process client (this test) ⇒ pid must be OUR pid — the
-		// strictest assertion available without spawning a child.
-		res << cred_ok
-		return .close
+	$if !windows { // which has no peer_cred
+		cred := socket.peer_cred(client_fd) or {
+			res << cred_forbidden
+			return .close
+		}
+		if cred.uid == os.getuid() && cred.gid >= 0 && cred.pid == os.getpid() {
+			// Same-process client (this test) ⇒ pid must be OUR pid — the
+			// strictest assertion available without spawning a child.
+			res << cred_ok
+			return .close
+		}
 	}
 	res << cred_forbidden
 	return .close
