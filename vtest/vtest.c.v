@@ -237,8 +237,7 @@ pub fn (mut h Harness) send(group Group, bytes []u8, until fn (acc []u8) bool) !
 // stop closes every client connection, then ends the server (Server.shutdown,
 // draining in-flight up to grace_ms). Idempotent. A server that cannot be ended
 // (a handler that does not return) panics here, in the test that made it: the
-// next one must not run beside its workers. Not on a backend whose workers
-// shutdown() cannot end yet, which always leaves them.
+// next one must not run beside its workers.
 pub fn (mut h Harness) stop() {
 	if h.stopped {
 		return
@@ -250,18 +249,9 @@ pub fn (mut h Harness) stop() {
 			c.fd = -1
 		}
 	}
-	if !h.server.shutdown(h.grace_ms) && ends_workers() {
+	if !h.server.shutdown(h.grace_ms) {
 		panic('vtest: the server did not end within ${h.grace_ms} ms and a second: a handler, a continuation or make_state has not returned, or a connection was left open')
 	}
-}
-
-// ends_workers reports whether Server.shutdown() ends the workers here:
-// everywhere but on kqueue.
-fn ends_workers() bool {
-	$if linux || windows {
-		return true
-	}
-	return false
 }
 
 // drive is the one-shot form: start → fire → stop, with the Outcome's server

@@ -1,4 +1,3 @@
-// vtest build: linux || windows
 // suite: one-at-a-time io_uring
 // Server.shutdown() ends the server: when it gives true nothing of it is left,
 // so a process can run one server after another, and a program can clean up
@@ -10,7 +9,7 @@
 //     worker, with the worker's own fd still open; run() returns;
 //   * a response nobody reads, an upload that stalls, half a request, a request
 //     parked on its own socket and one on a fd of its own are cut, and a client
-//     whose parked request was answered does not hold its worker (Linux);
+//     whose parked request was answered does not hold its worker (not Windows);
 //   * parks that all time out at once are cut like a batch of requests;
 //   * a clientless watch on a UDP socket that has the server's port is closed
 //     (Linux);
@@ -23,14 +22,16 @@
 //   * a handler that does not return: false a second after the grace, true once
 //     it has returned; a shutdown() called by a handler gives false, and the
 //     server ends once that handler returns;
-//   * a hundred requests that wait for one worker do not hold it past the grace;
+//   * forty slow requests that wait for one worker do not hold it past the grace,
+//     nor do a hundred posts;
 //   * calls made at once: none gives true before the end;
 //   * a post through a handle that outlived its server writes to no fd;
 //   * a forked child, which has a copy of every fd, keeps no worker from ending
 //     (Linux);
 //   * shutdown() with no run(), or before it, gives true, leaves no fd (Linux),
 //     and run() returns; run() returns after a drain() too;
-//   * a listener that dies with no drain() or shutdown() ends the server.
+//   * a listener that dies with no drain() or shutdown() ends the server (not
+//     macOS, where shutdown(2) does nothing to a listener).
 // Each on the platform's default backend and, on Linux, on io_uring, but for
 // what needs a subscription; and with `-d vanilla_poll` on the poll reactor,
 // but for what needs a watch. There a client in the middle of an upload stands
@@ -61,6 +62,7 @@ fn C.shutdown(fd int, how int) int
 
 const se_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
 const se_workers = 2
+const se_slow_post = u64(99) // its wake fn takes 20 ms
 const se_big = 6 * 1024 * 1024 // more than the sockets take
 
 // io_uring counts connections only where there is a limit.
@@ -184,7 +186,7 @@ fn se_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			}
 		}
 		'/slow' {
-			time.sleep(20 * time.millisecond)
+			time.sleep(60 * time.millisecond)
 			stdatomic.add_i64(&st.ticks, 1)
 		}
 		'/shutdown' {
@@ -200,9 +202,9 @@ fn se_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			el.watch_fd(testkit.timer_fd(5, 0, true), .readable, se_answer, unsafe { nil })
 			return .suspend
 		}
-		'/late' { // its park times out after a quarter of a second
+		'/late' { // its park times out after a second
 			el.watch_fd_deadline(testkit.signal_fd(false), .readable, se_late, unsafe { nil },
-				250)
+				1000)
 			stdatomic.add_i64(&st.entered, 1)
 			return .suspend
 		}
@@ -256,7 +258,7 @@ fn se_late(mut out []u8, fd int, failed bool, payload voidptr, worker_state void
 	mut w := unsafe { &SeWorker(worker_state) }
 	mut st := unsafe { w.st }
 	stdatomic.add_i64(&st.ticks, 1)
-	time.sleep(20 * time.millisecond)
+	time.sleep(60 * time.millisecond)
 	return se_answer(mut out, fd, failed, payload, worker_state, mut el)
 }
 
@@ -282,6 +284,12 @@ fn se_wake(mut out []u8, fd int, failed bool, payload voidptr, worker_state void
 	match el.reason() {
 		.shutdown {
 			stdatomic.add_i64(&st.shutdown, 1)
+		}
+		.posted {
+			if el.post_tag() == se_slow_post {
+				stdatomic.add_i64(&st.ticks, 1)
+				time.sleep(20 * time.millisecond)
+			}
 		}
 		.closed {
 			w.subs--
@@ -390,7 +398,7 @@ fn se_check_shutdown_ends_everything(backend server.IOBackend) ! {
 }
 
 fn test_work_in_every_state_is_cut() ! {
-	$if linux {
+	$if !windows {
 		for backend in se_watch_lanes()! {
 			se_check_work_in_every_state_is_cut(backend)!
 		}
@@ -432,8 +440,9 @@ fn se_check_work_in_every_state_is_cut(backend server.IOBackend) ! {
 	h.stop()
 }
 
+// The program closed a watched fd, and an accept got its number.
 fn test_a_watch_on_another_workers_client() ! {
-	$if linux {
+	$if !windows {
 		for backend in se_watch_lanes()! {
 			se_check_a_watch_on_another_workers_client(backend)!
 		}
@@ -448,7 +457,7 @@ fn se_check_a_watch_on_another_workers_client(backend server.IOBackend) ! {
 	mut peers := []int{}
 	mut clients := []int{}
 	mut taken := 0
-	for _ in 0 .. 16 {
+	for i in 0 .. 16 {
 		asker := se_client(h, '/')!
 		assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
 		clients << asker
@@ -461,11 +470,15 @@ fn se_check_a_watch_on_another_workers_client(backend server.IOBackend) ! {
 		assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
 		C.close(sv[0])
 		C.close(hole)
-		next := se_client(h, '/')! // takes the hole, and its accept the pair's
-		assert testkit.fd_read_until(next, 'ok', 5000).ends_with('ok')
+		// Takes the hole, and its accept the pair's. Every other one is silent: no
+		// worker hears of it.
+		next := se_client(h, if i % 2 == 0 { '/' } else { '' })!
+		if i % 2 == 0 {
+			assert testkit.fd_read_until(next, 'ok', 5000).ends_with('ok')
+		}
 		clients << next
-		target := os.readlink('/proc/self/fd/${sv[0]}') or { '' }
-		if next == hole && target.starts_with('socket:') {
+		assert se_wait(&h.server_ref().active_conns.n, clients.len)
+		if next == hole && socket.local_port(sv[0]) == h.port() {
 			taken++
 		}
 	}
@@ -507,6 +520,34 @@ fn test_a_watch_on_the_ports_udp_socket() ! {
 			assert !os.exists('/proc/self/fd/${udp}'), '${backend}: the watched socket is still open'
 			assert se_ended(c)
 			h.stop()
+		}
+	}
+}
+
+// It is not a connection of the server, though it is a unix socket too.
+fn test_a_watch_on_the_programs_own_listener() ! {
+	$if !windows {
+		for backend in se_watch_lanes()! {
+			path := os.join_path(os.temp_dir(), 'se_${os.getpid()}.sock')
+			own := socket.create_unix_server_socket(path + '2')!
+			mut st := &SeState{
+				pair: own
+			}
+			mut h := vtest.start(server.ServerConfig{
+				...se_config(st, backend)
+				unix_socket_path: path
+			})!
+			c := transport.dial_unix(path)!
+			assert testkit.fd_write_all(c, 'GET /watch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+			assert testkit.fd_read_until(c, 'ok', 5000).ends_with('ok')
+			silent := transport.dial_unix(path)!
+			assert se_wait(&h.server_ref().active_conns.n, 2)
+			assert h.server_ref().shutdown(50)
+			assert C.fcntl(own, C.F_GETFD, 0) < 0, '${backend}: the watched listener is still open'
+			assert se_ended(c)
+			assert se_ended(silent), '${backend}: a client was left open'
+			h.stop()
+			os.rm(path + '2')!
 		}
 	}
 }
@@ -608,19 +649,17 @@ fn se_check_a_held_worker_gives_false(backend server.IOBackend) ! {
 }
 
 // Their requests come while the worker is held, so it takes them in one batch:
-// two seconds of handlers.
+// 2.4 s of handlers. (Few and slow: a macOS shell allows 256 fds, and each may
+// take four.)
 fn test_a_batch_of_slow_requests_is_cut() ! {
 	for backend in se_lanes()! {
 		se_check_a_batch_of_slow_requests_is_cut(backend, '/slow')!
 	}
 }
 
-// Two seconds of timeouts, due at about the same time.
+// As many timeouts, due at about the same time.
 fn test_a_batch_of_timeouts_is_cut() ! {
 	for backend in se_watch_lanes()! {
-		if backend == se_default {
-			continue // #452: there all of them run first
-		}
 		se_check_a_batch_of_slow_requests_is_cut(backend, '/late')!
 	}
 }
@@ -643,10 +682,10 @@ fn se_check_a_batch_of_slow_requests_is_cut(backend server.IOBackend, path strin
 	// Connected before: a poll or io_uring worker is its own acceptor, and the
 	// drain refuses what it did not accept yet.
 	mut fds := []int{}
-	for _ in 0 .. 101 {
+	for _ in 0 .. 41 {
 		fds << se_client(h, '')!
 	}
-	assert se_wait(&h.server_ref().active_conns.n, 101)
+	assert se_wait(&h.server_ref().active_conns.n, 41)
 	for i, fd in fds {
 		target := if i == 0 { '/hold' } else { path }
 		assert testkit.fd_write_all(fd, 'GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
@@ -655,21 +694,57 @@ fn se_check_a_batch_of_slow_requests_is_cut(backend server.IOBackend, path strin
 	stdatomic.store_i64(&st.hold, 0)
 	if path == '/late' {
 		// Held until every deadline has passed, so they are all due at once.
-		assert se_wait(&st.entered, 101)
+		assert se_wait(&st.entered, 41)
 		stdatomic.store_i64(&st.hold, 1)
 		fds << se_client(h, '/hold')!
-		assert se_wait(&st.entered, 102)
-		time.sleep(300 * time.millisecond)
+		assert se_wait(&st.entered, 42)
+		time.sleep(1100 * time.millisecond)
 		stdatomic.store_i64(&st.hold, 0)
 		assert se_wait(&st.ticks, 1)
 	}
 	gave := h.server_ref().shutdown(100)
 	served := stdatomic.load_i64(&st.ticks)
 	assert gave, 'false, with no handler stuck: ${served} requests were served'
-	assert served < 100, 'none was cut'
+	assert served < 40, 'none was cut'
 	for fd in fds {
 		assert se_ended(fd)
 	}
+	h.stop()
+}
+
+// Two seconds of posts, all in the worker's mailbox when it looks (#460).
+fn test_a_batch_of_posts_is_cut() ! {
+	$if tinyc {
+		return // no server push under tcc (core/takeover_slot.h)
+	}
+	mut st := &SeState{
+		hold: 1
+	}
+	mut h := vtest.start(server.ServerConfig{
+		workers:            1
+		handler:            se_handler
+		push_mailbox_slots: 128
+		make_state:         fn [st] () voidptr {
+			return voidptr(&SeWorker{
+				st: st
+			})
+		}
+	})!
+	sub := se_client(h, '/subscribe-keep')!
+	assert se_wait(&st.entered, 1)
+	held := se_client(h, '/hold')!
+	assert se_wait(&st.entered, 2)
+	for _ in 0 .. 100 {
+		assert st.handle.post_wake(se_slow_post) == .ok
+	}
+	stdatomic.store_i64(&st.hold, 0)
+	assert se_wait(&st.ticks, 1)
+	gave := h.server_ref().shutdown(100)
+	served := stdatomic.load_i64(&st.ticks)
+	assert gave, 'false, with no handler stuck: ${served} posts were delivered'
+	assert served < 100, 'none was cut'
+	assert stdatomic.load_i64(&st.closed) == 1
+	assert se_ended(sub) && se_ended(held)
 	h.stop()
 }
 
@@ -834,6 +909,9 @@ fn test_a_forked_child() ! {
 // shutdown() does nothing to a listener): with nobody there to call shutdown(),
 // the server must end, not go on with its port closed (#470).
 fn test_a_lost_listener_ends_the_server() ! {
+	$if macos {
+		return
+	}
 	for backend in se_lanes()! {
 		mut st := &SeState{}
 		mut h := vtest.start(se_config(st, backend))!

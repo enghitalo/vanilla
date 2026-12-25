@@ -246,10 +246,10 @@ pipelining are family-agnostic. What changed:
    listener wakes `epoll_wait` with `EPOLLIN|EPOLLHUP`, and `accept()` then
    fails `EAGAIN` (TCP fails `EINVAL` instead) — which the acceptor already
    reads as "backlog drained". The epoll acceptor stops on that `EPOLLHUP`
-   and closes the listener itself (#163; on kqueue `Server.shutdown` closes
-   it right after `shutdown(2)`), so it goes quiet: 0 ms of CPU in the 2 s
-   after shutdown, TCP and UDS alike (measured 2026-10, Linux 7.1, epoll and
-   io_uring). The one family
+   and closes the listener itself (#163), so it goes quiet: 0 ms of CPU in the
+   2 s after shutdown, TCP and UDS alike (measured 2026-10, Linux 7.1, epoll and
+   io_uring). On kqueue, where `shutdown(2)` does nothing to a listener,
+   `Server.drain` wakes the acceptor with a user event. The one family
    branch epoll did grow came later and off the accept path: the idle reaper's
    leftover-fd check (`PlainState.leftover_fd`, #151) recognises a socket
    accepted on the listener by its local address, which for UDS means
@@ -264,7 +264,11 @@ pipelining are family-agnostic. What changed:
    `socket.peer_cred` (§6).
 6. **Lifecycle**: `Server.shutdown` unlinks the socket file before it closes
    the listener, so the path is free for the next server from then on; the
-   unlink-before-bind (item 1) covers non-graceful exits. `bind()` creates
+   unlink-before-bind (item 1) covers non-graceful exits. A server that ends
+   after another has bound the path leaves the other's file there, so in a
+   rolling restart the new one can come up first (#481; not on Windows, where
+   the old one still removes it). One whose listener was closed behind its
+   back leaves its file, for the next bind. `bind()` creates
    the file as `0777 & ~umask` and there is no `unix_socket_mode` option:
    set a restrictive umask before `new_server`, or — portable, and what §6
    recommends anyway — gate access with the socket's directory.
@@ -411,7 +415,8 @@ would be a natural `ServerConfig.listener_fd` follow-up.
 
 - **Stale socket after crash** → unlink-before-bind (what §5 does, and what
   V's own `net.unix.listen_stream` does). The unlink can steal a *live*
-  socket's name if you run two instances by mistake; if that matters,
+  socket's name if you run two instances by mistake (the older one, when it
+  ends, does not remove the newer one's file: §5, item 6); if that matters,
   connect-probe first (`ECONNREFUSED` ⇒ stale) or flock a sidecar lockfile
   (PostgreSQL's `.lock` pattern).
 - **Full backlog behaves differently**: no SYN queue — a non-blocking

@@ -201,11 +201,6 @@ pub fn (mut srv Server) run() {
 	stdatomic.store_i64(&life.n, life_ended)
 }
 
-// ends_workers reports whether shutdown() can end the workers of `_backend`.
-fn ends_workers(_backend IOBackend) bool {
-	return true
-}
-
 // end_workers has nothing to add: run_iocp_backend looks at Server.life.
 fn (s Server) end_workers() {}
 

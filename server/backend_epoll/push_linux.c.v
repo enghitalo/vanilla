@@ -282,11 +282,13 @@ fn (r &Reactor) holds_watch(ext_fd int, fd int) bool {
 // to its connection only if that is still the connection the handle was taken
 // for (same close stamp), still subscribed and not closing; otherwise it is
 // dropped and counted as stale. Each slot is freed after its delivery: the
-// wake fn's post_data() is a view into it.
+// wake fn's post_data() is a view into it. Once Server.shutdown() stopped the
+// workers what is left is not delivered: a ring of slow wake fns would run long
+// past the grace (#460).
 @[direct_array_access]
-fn drain_mailbox(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr) {
+fn drain_mailbox(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr, stop &core.Counter) {
 	mut m := st.mbox
-	for n := 0; n < mailbox_drain_max && m.ready(); n++ {
+	for n := 0; n < mailbox_drain_max && m.ready() && stdatomic.load_i64(&stop.n) >= 0; n++ {
 		pos := m.head
 		mut slot := unsafe { &m.slots[int(pos & m.mask)] }
 		fd := slot.fd

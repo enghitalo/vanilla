@@ -29,8 +29,16 @@ module core
 //     parked requests do. When one is done the next runs at once, since its
 //     reply may be there too: read a fd that does not block, and register
 //     again when there is nothing. One that waits on keeps its turn, and the
-//     others wait behind it. They share one interest too: the last one
-//     registered (vanilla#445).
+//     others wait behind it.
+//   - Such a fd is watched for what its FIRST wait asked for, .readable or
+//     .writable; parked requests there count as waits (watch_fd_persistent).
+//     The interest of one that is behind changes nothing until its turn comes.
+//     Then the fd is watched for that, and it runs when the fd is ready for it:
+//     at once only if it waits for the same as the one before (vanilla#445). An
+//     error or a hang-up runs them all, up to one that waits on. A wait that
+//     is owed only its last call, or a request whose client left, keeps its
+//     turn and its interest. (The kqueue workers still watch the fd for what the
+//     last one asked for.)
 //
 // Whose the fd is, is as for a parked request. By default it is the wait's:
 // the continuation closes it when it is done with it, and the runtime closes
@@ -57,7 +65,8 @@ module core
 //                                          that consumes the late reply
 //   cancel_stream, or the connection       .cancelled: the fd is closed
 //   closed; the wait's fd
-//   the same, persistent fd                .orphaned, when the reply comes
+//   the same, persistent fd                .orphaned, when its turn comes and
+//                                          the fd is ready for it
 //   Server.shutdown() ended the worker     .cancelled, for either fd
 //
 // Free the payload, or use it for another wait, there and not before: one that

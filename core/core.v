@@ -300,6 +300,12 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // close, and the continuation still runs once the file is ready, though the
 // number is closed or another file's by then, unless this worker has given it
 // to a client meanwhile, or to a watch that is not persistent.
+// Requests that share the fd run in the order they parked. On the epoll workers
+// it is watched for what the first of them waits for, and the interest of one
+// behind counts once its turn comes (core/stream_watch.v has the rule). The other
+// workers still watch it for what the last one asked for, so a request that waits
+// for .writable may never run there once one behind it waits for .readable
+// (vanilla#445).
 // On the epoll and io_uring workers a request that shares the fd with others
 // keeps its turn even if its continuation suspends without watching anything.
 // Once the peer has closed, the fd is ready for good: a continuation that reads
@@ -501,7 +507,7 @@ pub type WorkerStartFn = fn (worker_state voidptr, mut event_loop EventLoop)
 // (a pool, whose connections are watched with watch_fd_persistent). The fd of
 // a clientless watch_fd watch is closed already, and so is a request's, except
 // one that several requests waited on at once: the runtime takes that for a
-// pool's connection, and leaves it open. Every backend but kqueue.
+// pool's connection, and leaves it open.
 pub type WorkerStopFn = fn (worker_state voidptr)
 
 // AfterStartFn runs ONCE, on the main thread, the moment the server is accepting

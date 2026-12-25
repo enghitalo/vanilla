@@ -4,8 +4,9 @@ module backend_epoll
 //
 // The server has one stop eventfd, in every worker's epoll, which wakes them
 // all. Its number is in a core.Counter (Server.stop_fd), -1 once shutdown()
-// signalled: what a busy worker looks at between two events. (Not between two
-// requests that one client pipelined, which are one event.)
+// signalled: what a busy worker looks at between two events, two timers or two
+// posts. (Not between two requests that one client pipelined, which are one
+// event.)
 // Every fd is closed by the thread that uses it: a worker closes its
 // connections and its request-owned watches on its own thread (end_worker);
 // what the accept thread uses too (the workers' epoll fds and birth queues) is

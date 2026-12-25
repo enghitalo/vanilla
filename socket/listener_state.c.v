@@ -1,5 +1,6 @@
 module socket
 
+import os
 import sync.stdatomic
 
 fn C.getsockopt(fd int, level int, optname int, optval voidptr, optlen &u32) int
@@ -18,17 +19,44 @@ const listener_closed = i64(3)
 // Listeners are a server's listeners, one or several, under one state.
 @[heap]
 pub struct Listeners {
-	fds []int
-	ids []u64 // listener_id of each when the server got it
+	fds  []int
+	ids  []u64  // listener_id of each when the server got it
+	path string // the unix socket's, '' on TCP
+	file [2]u64 // file_id of path, as bind made it
 mut:
 	state i64 // listener_idle, and the ones after it
 }
 
-// new_listeners takes the listeners that fds are.
-pub fn new_listeners(fds []int) &Listeners {
+// new_listeners takes the listeners that fds are, just bound: to `path`, if it
+// is a unix socket ('' on TCP).
+pub fn new_listeners(fds []int, path string) &Listeners {
 	return &Listeners{
-		fds: fds
-		ids: fds.map(listener_id(it))
+		fds:  fds
+		ids:  fds.map(listener_id(it))
+		path: path
+		file: file_id(path)
+	}
+}
+
+// file_id is the device and the inode of what `path` names; zeros for nothing.
+// On Windows the inode always is 0.
+fn file_id(path string) [2]u64 {
+	st := os.lstat(path) or { return [u64(0), 0]! }
+	return [st.dev, st.inode]!
+}
+
+// unlink_path removes the unix socket's file, unless another server has taken
+// the path since: in a rolling restart the new one binds it before the old one
+// ends (#481). Call it before shut: a file system may give the next file the
+// inode of a closed socket's, so the comparison says something only while the
+// listener is open, and is the server's. If its number was lost the file stays,
+// for the next bind to remove. On Windows, with no inode to compare, the file of
+// the server that took the path is removed too. So is that of one that takes it
+// between the comparison and the unlink, microseconds: only a lock file would
+// tell.
+pub fn (l &Listeners) unlink_path() {
+	if l.path != '' && listener_id(l.fds[0]) == l.ids[0] && file_id(l.path) == l.file {
+		unlink_socket_path(l.path)
 	}
 }
 
@@ -55,7 +83,9 @@ pub fn (l &Listeners) release() {
 
 // shut makes the kernel refuse new connections on the listeners, and has them
 // closed: by their acceptor, which shutdown(2) wakes (EPOLLHUP), or here when no
-// thread holds them. A second call does nothing.
+// thread holds them. (On macOS shutdown(2) does nothing to a listener: its
+// acceptor is woken by kq_signal_stop, and only the close refuses clients.) A
+// second call does nothing.
 pub fn (l &Listeners) shut() {
 	for stdatomic.load_i64(&l.state) < listener_shut {
 		if stdatomic.load_i64(&l.state) == listener_held {
