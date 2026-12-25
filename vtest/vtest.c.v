@@ -250,16 +250,15 @@ pub fn (mut h Harness) stop() {
 			c.fd = -1
 		}
 	}
-	if !h.server.shutdown(h.grace_ms) && ends_workers(h.server.io_multiplexing) {
+	if !h.server.shutdown(h.grace_ms) && ends_workers() {
 		panic('vtest: the server did not end within ${h.grace_ms} ms and a second: a handler, a continuation or make_state has not returned, or a connection was left open')
 	}
 }
 
-// ends_workers reports whether Server.shutdown() ends the workers of `backend`.
-fn ends_workers(backend server.IOBackend) bool {
-	$if linux {
-		return backend != .poll
-	} $else $if windows {
+// ends_workers reports whether Server.shutdown() ends the workers here:
+// everywhere but on kqueue.
+fn ends_workers() bool {
+	$if linux || windows {
 		return true
 	}
 	return false

@@ -105,6 +105,22 @@ jobs:
           VANILLA_NO_IOURING: '1'
         run: |
           v -cc gcc -no-parallel -d vanilla_poll -run-only 'test_poll_*' test tests/listener_gone_test.v
+      # shutdown() ends the workers: run() returns, and no thread, connection or
+      # fd of the server is left.
+      - name: Shutdown ends the server, with the poll reactor
+        shell: bash
+        env:
+          VANILLA_NO_IOURING: '1'
+        run: |
+          v -cc gcc -no-parallel -d vanilla_poll test tests/shutdown_ends_test.v
+      # The last worker to stop accepting closes the listener, not drain(): its
+      # number is never the next server's while a worker may accept on it.
+      - name: The listener's owner, with the poll reactor
+        shell: bash
+        env:
+          VANILLA_NO_IOURING: '1'
+        run: |
+          v -cc gcc -no-parallel -d vanilla_poll -run-only 'test_poll_*' test tests/listener_owner_test.v
       # No takeover, hence no server push (#230): an upgrade is refused and
       # nothing breaks.
       - name: Server push unsupported, with the poll reactor

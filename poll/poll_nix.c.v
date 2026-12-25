@@ -3,9 +3,9 @@ module poll
 // Thin wrapper over POSIX poll(2) — the portability floor every Unix (and
 // QNX/VxWorks, later) provides. Mirrors the shape of the other event-wrapper
 // modules (epoll/, kqueue/, iocp/): C bindings + tiny helpers, no policy.
-// The reactor that uses it lives in server/backend_poll/. Per-OS wake
-// primitives (wake_qnx.c.v self-pipe, wake_vxworks.c.v pipe device) land
-// here with their consumers when those ports arrive (issue #122).
+// The reactor that uses it lives in server/backend_poll/. What wakes it is a
+// pipe (wake_nix.c.v); an OS without pipe(2) (VxWorks: a pipe device) brings
+// its own when its port arrives (issue #122).
 // `_nix` suffix: every Unix, never Windows.
 
 #include "@VMODROOT/poll/poll_shim.h"

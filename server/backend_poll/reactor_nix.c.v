@@ -62,11 +62,22 @@ mut:
 	eof               bool // closing, and the peer's EOF was read: POLLIN is no longer asked for (level-triggered, it would report that EOF on every poll)
 }
 
+// SharedListener is the one listener that every worker polls. The last worker
+// to stop accepting closes it, so its number is not freed while another may
+// still call accept() on it.
+@[heap]
+struct SharedListener {
+	fd    int
+	state &core.Counter // Server.listener_state
+mut:
+	accepting core.Counter // the workers that may still accept
+}
+
 struct WorkerState {
 mut:
 	conns      []&PollConn        // live connections (dense — index is NOT the fd)
 	free_conns []&PollConn        // retired states, buffers kept (same pooling as epoll)
-	pfds       []C.vanilla_pollfd // rebuilt each iteration: [listener?] + conns
+	pfds       []C.vanilla_pollfd // rebuilt each iteration: the stop pipe + [listener?] + conns
 	parked     int                // armed deadlines, read + write (gates the sweep)
 	idle_ns    u64                // Limits.idle_ms() in ns; 0 = no idle deadlines
 	now        u64                // monotonic ns, read once per wake (only when a timeout is set) and reused by every arm and the sweep
@@ -92,9 +103,20 @@ fn (mut w WorkerState) conn_for(fd int) &PollConn {
 	return cs
 }
 
+// stop_accepting is the end of this worker's use of the listener.
+fn (mut w WorkerState) stop_accepting(mut l SharedListener) {
+	if !w.accepting {
+		return
+	}
+	w.accepting = false
+	if stdatomic.add_i64(&l.accepting.n, -1) == 0 {
+		socket.release_listener(l.fd, &l.state.n)
+	}
+}
+
 // accept_pause_wait runs before each poll while accepting is paused because
 // accept() ran out of fds (see the accept burst, #256). It keeps the listener
-// at pfds[0], so a shutdown still shows (POLLNVAL/POLLHUP are reported
+// at pfds[1], so a shutdown still shows (POLLHUP is reported
 // whatever the events), but drops POLLIN until the pause ends, and returns
 // the poll timeout capped at what is left of the pause. Out of line: the
 // serving loop pays one compare for it.
@@ -105,7 +127,7 @@ fn (mut w WorkerState) accept_pause_wait(wait_ms int) int {
 		w.accept_resume = 0
 		return wait_ms
 	}
-	w.pfds[0].events = 0
+	w.pfds[1].events = 0
 	left := int((w.accept_resume - now + 999_999) / 1_000_000)
 	return if wait_ms < 0 || left < wait_ms { left } else { wait_ms }
 }
@@ -626,9 +648,13 @@ fn sweep_timeouts(mut w WorkerState, active_conns &core.Counter) {
 }
 
 // poll_worker is one shared-nothing worker loop: every worker polls the ONE
-// shared listener plus its own accepted connections, level-triggered.
-@[direct_array_access]
-fn poll_worker(listener int, handler core.Handler, make_state fn () voidptr, limits core.Limits, counter &core.Counter, active_conns &core.Counter) {
+// shared listener plus its own accepted connections, level-triggered. It ends
+// once Server.shutdown() stored -1 in `stop`, which a busy worker looks at
+// between two connections (not between two requests that one client
+// pipelined); an idle one is woken by stop_fd, the read end of a
+// pipe (poll.wake_pipe), readable from then on.
+@[direct_array_access; manualfree]
+fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn () voidptr, on_worker_stop core.WorkerStopFn, limits core.Limits, counter &core.Counter, active_conns &core.Counter, stop_fd int, stop &core.Counter) {
 	mut state := voidptr(unsafe { nil })
 	if make_state != unsafe { nil } {
 		state = make_state()
@@ -643,16 +669,20 @@ fn poll_worker(listener int, handler core.Handler, make_state fn () voidptr, lim
 	sweep_ms := limits.sweep_interval_ms()
 	sweep_on := sweep_ms > 0
 	sweep_ns := u64(sweep_ms) * 1_000_000
-	for {
+	for stdatomic.load_i64(&stop.n) >= 0 {
 		// Rebuild the pollfd set from connection state — O(nfds), the floor's
 		// documented cost (poll(2) itself is O(nfds) anyway). Interest derives
 		// from state: write pending ⇒ POLLOUT, everything but a closing
 		// connection whose peer's EOF was read ⇒ POLLIN (POLLERR and POLLHUP
 		// are reported whatever the events).
 		w.pfds.clear()
+		w.pfds << C.vanilla_pollfd{
+			fd:     stop_fd
+			events: poll.pollin
+		}
 		if w.accepting {
 			w.pfds << C.vanilla_pollfd{
-				fd:     listener
+				fd:     listener.fd
 				events: poll.pollin
 			}
 		}
@@ -665,11 +695,6 @@ fn poll_worker(listener int, handler core.Handler, make_state fn () voidptr, lim
 				fd:     cs.fd
 				events: ev
 			}
-		}
-		if w.pfds.len == 0 {
-			// Listener gone (shutdown) and no live connections: this worker is
-			// done — exiting beats spinning on an empty poll set.
-			return
 		}
 		// With a deadline armed, block only until the next scan is due (at most
 		// one interval): a traffic wake just before next_sweep skips the scan,
@@ -702,25 +727,26 @@ fn poll_worker(listener int, handler core.Handler, make_state fn () voidptr, lim
 				continue
 			}
 			C.perror(c'poll')
-			return
+			break
 		}
 		if sweep_on {
 			w.now = time.sys_mono_now()
 		}
-		mut idx := 0
+		mut idx := 1
 		if w.accepting {
-			rl := w.pfds[0].revents
+			rl := w.pfds[1].revents
 			if rl & (poll.pollnval | poll.pollhup | poll.pollerr) != 0 {
-				// Server.shutdown() closed the shared listener — poll flags the
-				// dead fd on EVERY worker (the portability floor's wake: no CQE
-				// or edge semantics needed). Stop accepting; drain what's live.
-				w.accepting = false
+				// Server.drain() shut the listener down, and Linux flags that on
+				// EVERY worker. Not every OS does (macOS: ENOTCONN, and it goes on
+				// accepting): a port to one needs its own wake here. Stop
+				// accepting; drain what's live.
+				w.stop_accepting(mut listener)
 			} else if rl & poll.pollin != 0 {
 				// EAGAIN-tolerant accept burst: every worker may wake for the
 				// same connection (shared listener, herd) — whoever accepts
 				// first wins, the rest see EAGAIN and move on.
 				for {
-					client_fd := socket.accept_client(listener)
+					client_fd := socket.accept_client(listener.fd)
 					if client_fd < 0 {
 						// EAGAIN/EWOULDBLOCK or a racing worker won. Out of fds (or
 						// socket buffers, or memory) the connection stays in the
@@ -731,10 +757,8 @@ fn poll_worker(listener int, handler core.Handler, make_state fn () voidptr, lim
 							w.accept_resume = time.sys_mono_now() + u64(socket.accept_pause)
 							w.accept_log = socket.note_accept_pause(err, w.accept_log)
 						} else if socket.listener_gone(err) {
-							// Closed after this poll returned (Server.shutdown), and
-							// the number may name a file that polls readable for
-							// good: stop accepting, as on POLLNVAL (#163).
-							w.accepting = false
+							// Shut down after this poll returned (Server.drain).
+							w.stop_accepting(mut listener)
 						}
 						break
 					}
@@ -760,7 +784,7 @@ fn poll_worker(listener int, handler core.Handler, make_state fn () voidptr, lim
 					}
 				}
 			}
-			idx = 1
+			idx = 2
 		}
 		// Serve connections. close_conn_at swap-removes from w.conns, so walk
 		// the SNAPSHOT in w.pfds and re-locate each fd (O(n) per event — the
@@ -769,6 +793,10 @@ fn poll_worker(listener int, handler core.Handler, make_state fn () voidptr, lim
 			rev := w.pfds[pi].revents
 			if rev == 0 {
 				continue
+			}
+			// A handler may take long: shutdown() does not wait for all of them.
+			if stdatomic.load_i64(&stop.n) < 0 {
+				break
 			}
 			fd := w.pfds[pi].fd
 			mut ci := -1
@@ -806,24 +834,58 @@ fn poll_worker(listener int, handler core.Handler, make_state fn () voidptr, lim
 			sweep_timeouts(mut w, active_conns)
 		}
 	}
+	w.stop_accepting(mut listener)
+	for w.conns.len > 0 {
+		w.close_conn_at(w.conns.len - 1, active_conns)
+	}
+	if on_worker_stop != unsafe { nil } {
+		on_worker_stop(state)
+	}
+	unsafe {
+		for cs in w.free_conns {
+			cs.read_buf.free()
+			cs.write_buf.free()
+			free(cs)
+		}
+		w.free_conns.free()
+		w.conns.free()
+		w.pfds.free()
+	}
 }
 
 // run_poll_backend spawns the workers (all sharing the one listener) and
-// fires after_server_start, mirroring the other backends' facades.
-pub fn run_poll_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, after_server_start core.AfterStartFn, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, mut threads []thread) {
+// fires after_server_start, mirroring the other backends' facades. It returns
+// once the workers have ended (stop_fd and stop: see poll_worker). The caller
+// holds the listener (socket.hold_listener on listener_state); they release it.
+@[manualfree]
+pub fn run_poll_backend(socket_fd int, listener_state &core.Counter, handler core.Handler, make_state fn () voidptr, on_worker_stop core.WorkerStopFn, after_server_start core.AfterStartFn, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, stop_fd int, stop &core.Counter, mut threads []thread) {
 	if socket_fd < 0 {
 		eprintln('[poll] invalid listener fd')
 		return
 	}
+	mut listener := &SharedListener{
+		fd:        socket_fd
+		state:     unsafe { listener_state }
+		accepting: core.Counter{
+			n: threads.len
+		}
+	}
+	mut workers := []thread{cap: threads.len}
 	for i in 0 .. threads.len {
-		threads[i] = spawn poll_worker(socket_fd, handler, make_state, limits, inflight[i],
-			active_conns)
+		t := spawn poll_worker(mut listener, handler, make_state, on_worker_stop, limits, inflight[i],
+			active_conns, stop_fd, stop)
+		threads[i] = t
+		workers << t
 	}
 	println('listening (poll backend, portability floor — O(nfds), not a throughput default)')
 	if after_server_start != unsafe { nil } {
 		after_server_start()
 	}
-	for {
-		time.sleep(time.second)
+	for t in workers {
+		t.wait()
+	}
+	unsafe {
+		workers.free()
+		free(listener)
 	}
 }
