@@ -35,12 +35,13 @@ import core
 import vtest
 
 #include <sys/socket.h>
+#include "@VMODROOT/core/libc_shim.h"
 
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.dup2(oldfd int, newfd int) int
 fn C.close(fd int) int
-fn C.write(fd int, buf voidptr, count usize) int
-fn C.read(fd int, buf voidptr, count usize) int
+fn C.vanilla_write(fd int, buf voidptr, n u64) int
+fn C.vanilla_read(fd int, buf voidptr, count u64) int
 
 const lo_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const lo_a = 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\nA'
@@ -228,9 +229,9 @@ fn check_second_shutdown_leaves_number_alone(uds bool) ! {
 	}
 	h.stop() // shutdown() again
 	// Still open, and not shut down: a byte written on the other end reads.
-	sent := moved && C.write(sv[1], c'x', 1) == 1
+	sent := moved && C.vanilla_write(sv[1], c'x', 1) == 1
 	mut got := u8(0)
-	read := sent && C.read(lfd, &got, 1) == 1 && got == `x`
+	read := sent && C.vanilla_read(lfd, &got, 1) == 1 && got == `x`
 	if moved {
 		C.close(lfd)
 	}
