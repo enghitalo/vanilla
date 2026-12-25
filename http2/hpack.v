@@ -278,6 +278,14 @@ pub fn new_decoder(max_size int) HpackDecoder {
 	}
 }
 
+// reset empties the dynamic table and restores its limit, as for a new
+// connection, keeping its buffers (a pooled decoder; see clear_buffer).
+pub fn (mut d HpackDecoder) reset() {
+	d.cur_max = d.max_size
+	d.evict(0)
+	clear_buffer(mut d.arena)
+}
+
 // decode decompresses one complete header block (the concatenated fragments
 // of HEADERS/CONTINUATION frames). Errors are connection-fatal per RFC 7541
 // §5.3 / RFC 9113 §4.3: the caller must tear the connection down (GOAWAY
