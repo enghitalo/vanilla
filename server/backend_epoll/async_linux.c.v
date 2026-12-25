@@ -1367,6 +1367,20 @@ fn pending_own(cs &ConnState) int {
 	return cs.write_buf.len - from
 }
 
+// cut_slow_reader closes a parked connection whose peer does not read what the
+// request goes on writing, once a flush has sent what it could: the cap that
+// drain_requests and drain_takeover hold a pipelining peer to (vanilla#471).
+// True: the connection is closed, its watch with it.
+@[inline]
+fn cut_slow_reader(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainState, cs &ConnState) bool {
+	if cs.write_buf.len <= core.max_pending_write_bytes
+		|| pending_own(cs) <= core.max_pending_write_bytes {
+		return false
+	}
+	close_conn(epoll_fd, fd, active_conns, mut st)
+	return true
+}
+
 // drain_takeover feeds the buffered bytes to the connection's ConnHandler until
 // it stops consuming (partial frame), parks on a watch (.suspend), or the
 // buffer empties. Mirrors drain_requests' shape: consumed bytes are compacted
@@ -1437,6 +1451,9 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 				update_read_deadline(limits, mut st, mut cs) // parked ⇒ clears any armed deadline
 				if cs.write_buf.len > cs.write_off
 					&& !flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) {
+					return false
+				}
+				if cut_slow_reader(epoll_fd, fd, active_conns, mut st, cs) {
 					return false
 				}
 				if cs.fin && cs.awaiting_fd != fd {
@@ -1792,6 +1809,10 @@ fn on_watch_ready(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int,
 	// the queue array header per resume for nothing), then clear the slot; the
 	// continuation re-arms if it needs more.
 	parked_client := reactor.watches[ext_fd].client_fd
+	if ext_fd == parked_client && !room_for_watch(mut reactor, epoll_fd, ext_fd, ev, active_conns, mut
+		st) {
+		return
+	}
 	cont := reactor.watches[ext_fd].cont
 	entry_udata := reactor.watches[ext_fd].udata
 	reactor.reactor_clear(ext_fd)
@@ -1860,6 +1881,35 @@ fn on_watch_ready(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int,
 	core.set_queue_file_allowed(true)
 	resume_step(h, mut reactor, epoll_fd, ext_fd, client_fd, cont_step, mut event_loop, limits,
 		active_conns, mut st, mut cs, state)
+}
+
+// room_for_watch gives the room an event of the client's own socket tells of to
+// the flush that waits for it, before the watch a request parked there. True:
+// that request runs now. A .writable one waits until all it wrote before is out:
+// woken by the first room, it would write its next piece on top, faster than the
+// client reads, up to the cap (cut_slow_reader).
+@[direct_array_access; noinline]
+fn room_for_watch(mut reactor Reactor, epoll_fd int, fd int, ev u32, active_conns &core.Counter, mut st PlainState) bool {
+	if ev & u32(C.EPOLLOUT) == 0 || ev & (u32(C.EPOLLERR) | u32(C.EPOLLHUP)) != 0
+		|| fd >= st.conns.len {
+		return true
+	}
+	mut cs := st.conns[fd]
+	if unsafe { cs == nil } || cs.write_deadline == 0 {
+		return true
+	}
+	if !handle_writable_plain(epoll_fd, fd, cs, active_conns, mut st) {
+		return false // closed, its watch with it
+	}
+	if reactor.watches[fd].events != u32(C.EPOLLOUT) {
+		return true
+	}
+	if cs.write_deadline == 0 {
+		// All out, but its last bytes may have filled the socket: the watch gets
+		// its registration back, and runs when there is room for it.
+		epoll.mod_fd_in_epoll(epoll_fd, fd, u32(C.EPOLLOUT))
+	}
+	return false
 }
 
 // on_unmet_event is an event that does not bring what the fd's watch waits for:
@@ -1994,6 +2044,7 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 				}
 			}
 			park_conn(mut st, mut cs, client_fd, event_loop.last_watched, event_loop.timeout_ms) // re-armed (multi-step); stay parked
+			cut_slow_reader(epoll_fd, client_fd, active_conns, mut st, cs)
 		}
 		.close {
 			flush_then_close(epoll_fd, client_fd, limits, active_conns, mut st, mut cs)
@@ -2246,6 +2297,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 						}
 					}
 					park_conn(mut st, mut cs, client_fd, stepped, event_loop.timeout_ms)
+					cut_slow_reader(epoll_fd, client_fd, active_conns, mut st, cs)
 					continue
 				}
 				// Front query not ready yet. The continuation re-armed ext_fd in place
@@ -2265,6 +2317,7 @@ fn drain_pipelined(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int
 					}
 				}
 				park_conn(mut st, mut cs, client_fd, ext_fd, event_loop.timeout_ms)
+				cut_slow_reader(epoll_fd, client_fd, active_conns, mut st, cs) // the head, then, is a tombstone
 				break
 			}
 			.close {
