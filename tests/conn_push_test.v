@@ -1489,6 +1489,44 @@ fn check_parked_takeover_fin_sends_what_is_owed(backend server.IOBackend, one_ev
 	assert stdatomic.load_i64(&c.park_runs) == 0, 'the continuation of a closed park ran'
 }
 
+// The frame that parks has frames behind it that nobody has read yet, and the
+// FIN comes with them all. What was answered before the park goes out whole: a
+// close with bytes unread in the socket would reset the connection, and drop
+// what the client has not taken yet.
+fn check_parked_takeover_fin_with_frames_unread(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	defer {
+		cp_close_park()
+	}
+	mut h := vtest.start(cp_config(backend, 1, 1024, 8 * 1024 * 1024))!
+	defer {
+		h.stop()
+	}
+	mut a, _, _ := cp_sub(h.port(), '/sub?small')!
+	defer {
+		a.close()
+	}
+	small := i32(4096) // most of the answers wait on the server's side
+	C.setsockopt(a.fd, C.SOL_SOCKET, C.SO_RCVBUF, &small, 4)
+	answers := 8_000 // more than the client takes, less than fills the server's socket
+	mut busy := cp_dial(h.port(), 'GET /busy HTTP/1.1\r\nHost: x\r\n\r\n')!
+	time.sleep(50 * time.millisecond) // the worker is in /busy
+	a.send('x\n'.repeat(answers) + 'park\n' + 'y\n'.repeat(10_000))!
+	C.shutdown(a.fd, C.SHUT_WR)
+	assert busy.until('busy', 3000)
+	busy.close()
+	time.sleep(50 * time.millisecond)
+	assert a.eof(10_000), 'the connection did not close'
+	got := a.acc.bytestr()
+	assert got.count('echo:x') == answers, '${got.count('echo:x')} of ${answers} answers'
+	c := unsafe { cp }
+	assert cp_until(&c.closed, 1, 2000) == 1
+	assert stdatomic.load_i64(&c.park_runs) == 0, 'the continuation of a closed park ran'
+}
+
 // While parked the connection keeps taking its client's bytes into its
 // buffer, and its ConnHandler gets them, in order, once the park ends.
 fn check_parked_takeover_buffers_frames_for_the_resume(backend server.IOBackend) ! {
@@ -2240,6 +2278,12 @@ fn test_epoll_parked_takeover_fin_sends_what_is_owed() ! {
 	$if linux {
 		check_parked_takeover_fin_sends_what_is_owed(.epoll, false)!
 		check_parked_takeover_fin_sends_what_is_owed(.epoll, true)!
+	}
+}
+
+fn test_epoll_parked_takeover_fin_with_frames_unread() ! {
+	$if linux {
+		check_parked_takeover_fin_with_frames_unread(.epoll)!
 	}
 }
 

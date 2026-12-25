@@ -716,6 +716,8 @@ fn wp_send_then_fin(backend server.IOBackend, port int, fd int, writes [][]u8, o
 //     theirs;
 //   - not the answer of a request with nothing behind it: its client looks
 //     like one that left. The request is dropped at once, its fd closed;
+//   - the answer of a request parked on the client's own socket ('self'),
+//     though: it waits for room to go on answering;
 //   - the close, always.
 // `waits` is how many of the requests, in a row, park; the check ends each of
 // those parks but the last when `dropped`.
@@ -729,7 +731,8 @@ fn check_half_close_while_parked(backend server.IOBackend) ! {
 	mut big := wp_big_head.clone()
 	big << []u8{len: wp_big_len, init: `b`}
 	mut wrong := []string{}
-	for name in ['wait', 'big wait', 'wait ok', 'wait wait', 'big wait ok', 'big ok wait wait ok'] {
+	for name in ['wait', 'big wait', 'wait ok', 'wait wait', 'big wait ok', 'big ok wait wait ok',
+		'self', 'big self'] {
 		mut reqs := [][]u8{}
 		mut want := []u8{}
 		words := name.split(' ')
@@ -739,6 +742,7 @@ fn check_half_close_while_parked(backend server.IOBackend) ! {
 			reqs << match word {
 				'wait' { wp_wait_req }
 				'big' { wp_big_req }
+				'self' { wp_self_req }
 				else { wp_ok_req }
 			}
 			if word == 'wait' {
@@ -747,7 +751,11 @@ fn check_half_close_while_parked(backend server.IOBackend) ! {
 					to_end++
 				}
 			} else {
-				want << if word == 'big' { big } else { wp_ok }
+				want << match word {
+					'big' { big }
+					'self' { wp_self }
+					else { wp_ok }
+				}
 			}
 		}
 		mut joined := []u8{}

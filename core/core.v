@@ -242,8 +242,9 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // Limits.park_timeout_ms when that is set (see watch_fd_deadline).
 // It also ends when the client leaves. A client that only closes its half (a
 // FIN after its last request) looks the same, so on the epoll worker the
-// request it sent last is dropped if it parks, with no answer; the requests
-// before it, parked or not, are answered first.
+// request it sent last is dropped if it parks, with no answer (unless on the
+// client's own socket, to go on with one); the requests before it, parked or
+// not, are answered first.
 // Watch one fd per call of the handler or continuation: the request parks on
 // one. On the epoll, kqueue and IOCP workers a second watch, on another fd,
 // ends the first, as if the request had left it: a request-owned fd is closed,
