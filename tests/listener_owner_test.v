@@ -35,6 +35,8 @@ import time
 import sync.stdatomic
 import server
 import core
+import testkit
+import transport
 import vtest
 
 #include <sys/socket.h>
@@ -519,5 +521,39 @@ fn test_iouring_stopped_server_takes_no_connection_of_the_next() ! {
 fn test_poll_stopped_server_takes_no_connection_of_the_next() ! {
 	$if vanilla_poll ? {
 		check_stopped_server_takes_no_connection_of_the_next(.poll)!
+	}
+}
+
+// Another server's listener takes the number of A's, which A's worker polls and
+// accepts on: once A is drained it leaves it alone. Nobody else accepts there, so
+// an answer would be A's.
+fn test_poll_drained_server_leaves_the_listener_that_took_the_number() ! {
+	$if vanilla_poll ? {
+		config := server.ServerConfig{
+			io_multiplexing: .poll
+			port:            0
+			workers:         1
+			handler:         lo_handler_a
+		}
+		mut a := vtest.start(config)!
+		b := server.new_server(config)!
+		lfd := a.server_ref().socket_fd
+		own := transport.dial_tcp('127.0.0.1', a.port())!
+		for _ in 0 .. 2 {
+			// The second time the worker polls B's listener from then on.
+			assert testkit.fd_write_all(own, lo_req, 2000)
+			assert testkit.fd_read_until(own, 'A', 2000).ends_with('A')
+			assert C.dup2(b.socket_fd, lfd) == lfd
+		}
+		time.sleep(20 * time.millisecond)
+		a.server_ref().drain(0)
+		client := transport.dial_tcp('127.0.0.1', b.port)!
+		assert testkit.fd_write_all(client, lo_req, 2000)
+		got := testkit.fd_read_until(client, 'A', 200)
+		a.stop()
+		for fd in [client, own, lfd, b.socket_fd] {
+			C.close(fd)
+		}
+		assert got == '', 'the drained server answered: ${got}'
 	}
 }

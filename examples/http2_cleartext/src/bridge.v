@@ -8,27 +8,15 @@ module main
 import core
 import http1_1.client
 import http2
-import transport
 
 // BridgeState is the per-connection takeover_state: the http2 protocol state
-// plus the bridge's one-parked-stream bookkeeping (the engine's contract
-// allows one armed watch per parked connection).
+// and the waits of its streams.
 struct BridgeState {
 mut:
 	conn &http2.ServerConn
-	// The parked stream, if any. bridge_park parks at most one stream per
-	// connection, so its state lives here and the bridge itself is the watch
-	// payload: parking allocates nothing. While `parked`: which stream to
-	// answer, the app's continuation and payload, and the h1 response bytes
-	// accumulated so far (streamed across multi-hop suspends) in park_res, a
-	// buffer of its own because h1_res serves the next request in the burst.
-	parked         bool
-	park_shared    bool // the app watches a caller-owned fd (watch_fd_persistent)
-	shared_due     bool // a park on one timed out: its reply still wakes this state
-	park_stream_id u32
-	park_cont      core.WakeFn = unsafe { nil }
-	park_udata     voidptr
-	park_res       []u8
+	// The streams that wait, and the streams that are over whose reply is
+	// still due on a fd the application owns (stream_wait.v).
+	waits []&StreamWait
 	// Reused across bursts: consume() appends completed requests here, and we
 	// clear it each call instead of allocating a fresh slice per readable
 	// burst (which would leak under `-gc none`).
@@ -51,14 +39,27 @@ mut:
 // worker has seen its peak of concurrent h2 connections: the state keeps its
 // buffers, its ServerConn its stream table, stream states and HPACK table.
 // Only its worker thread touches it: no lock.
+//
+// free_waits is the same for the streams that wait: a stream takes one when it
+// parks, and the runtime's last call gives it back.
 @[heap]
 struct Worker {
+	app core.Handler = handle // the application behind the bridge
 mut:
 	free_bridges []&BridgeState
+	free_waits   []&StreamWait
 }
 
 fn make_worker() voidptr {
 	return &Worker{}
+}
+
+// app_of is the handler that serves the requests of HTTP/2 connections.
+fn app_of(worker_state voidptr) core.Handler {
+	if worker_state == unsafe { nil } {
+		return handle
+	}
+	return unsafe { &Worker(worker_state) }.app
 }
 
 // take_bridge is a connection's state: a pooled one, or a new one
@@ -92,13 +93,12 @@ fn give_back_bridge(worker_state voidptr, mut b BridgeState) {
 // every buffer cleared, its capacity kept unless a large message grew it.
 fn (mut b BridgeState) reset() {
 	b.conn.reset()
-	b.parked = false
-	b.park_shared = false
-	b.shared_due = false
-	b.park_stream_id = 0
-	b.park_cont = unsafe { nil }
-	b.park_udata = unsafe { nil }
-	http2.clear_buffer(mut b.park_res)
+	// What is still due on the application's fds comes for nobody.
+	for mut w in b.waits {
+		w.bridge = unsafe { nil }
+		w.stream_id = 0
+	}
+	b.waits.clear()
 	b.reqs.clear()
 	http2.clear_buffer(mut b.h1_req)
 	http2.clear_buffer(mut b.h1_res)
@@ -124,17 +124,21 @@ fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 			return if bridge.finished() { core.Step.close } else { core.Step.suspend }
 		}
 		.closed {
-			// A stream parked, or timed out, on a caller-owned fd that others
-			// wait on: the worker still runs bridge_wake for it, to consume its
-			// reply in order, so the state cannot be another connection's. It
-			// is left out of the pool.
-			if !(bridge.shared_due || (bridge.parked && bridge.park_shared)) {
-				give_back_bridge(worker_state, mut bridge)
-			}
+			give_back_bridge(worker_state, mut bridge)
 		}
 		else {}
 	}
 	return .done
+}
+
+// leave says GOAWAY: the application asked to close the connection after a
+// response (.close). The other requests are answered first (finished), but for
+// those still arriving: their client could take as long as it likes.
+fn (mut b BridgeState) leave(mut out []u8) {
+	if !b.conn.going_away() {
+		b.conn.goaway(mut out, .no_error)
+	}
+	b.conn.refuse_incomplete(mut out)
 }
 
 // finished reports whether the connection said GOAWAY and has answered every
@@ -143,50 +147,20 @@ fn (b &BridgeState) finished() bool {
 	return b.conn.going_away() && b.conn.open_streams() == 0
 }
 
-// WatchCapture records the ONE watch an app handler arms while served over
-// http2. The bridge hands the app a capture EventLoop whose register writes
-// here instead of arming anything — the real watch is armed by the bridge
-// with its own continuation, so the app's resumed output is re-framed for
-// the stream that parked instead of leaking raw h1 bytes onto the wire.
-//
-// Watch request-owned fds (watch_fd) from a handler served over http2. The
-// bridge re-arms a caller-owned one (watch_fd_persistent, a pooled database
-// connection) with watch_fd too, so the worker closes it when the client
-// leaves: #143.
-struct WatchCapture {
-mut:
-	fd         int = -1
-	interest   core.WatchInterest
-	cont       core.WakeFn = unsafe { nil }
-	udata      voidptr
-	persistent bool
-}
-
-// capture_register is the RegisterFn installed on the capture loop: it
-// records the app's watch instead of arming it (el.reactor smuggles the
-// WatchCapture — the capture loop never reaches a real reactor).
-fn capture_register(mut el core.EventLoop, ext_fd int, interest core.WatchInterest, cont core.WakeFn, udata voidptr) {
-	mut capture := unsafe { &WatchCapture(el.reactor) }
-	capture.fd = ext_fd
-	capture.interest = interest
-	capture.cont = cont
-	capture.udata = udata
-	capture.persistent = el.persistent
-	el.last_watched = ext_fd
-}
-
 // http2_takeover_conn is the core.ConnHandler for a flipped connection: the
 // ServerConn consumes frames (answering acks/pings/window updates itself)
-// and surfaces complete requests, which are served through `handle`. A
-// stream that parks (async route) suspends the connection; the bridge's
-// continuation resumes it when the watched fd fires.
+// and surfaces complete requests, which are served through the worker's
+// application. A stream that parks (async route) waits on its own: the
+// connection goes on, and bridge_wake answers the stream (stream_wait.v).
 fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker_state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
 	mut bridge := unsafe { &BridgeState(takeover_state) }
 	mut conn := bridge.conn
 	bridge.reqs.clear()
 	call_start := out.len
 	consumed, closing := conn.consume(buf, mut out, mut bridge.reqs)
-	mut must_close := closing
+	if bridge.waits.len > 0 && conn.streams_ended() {
+		bridge.cancel_ended_waits(mut event_loop)
+	}
 	// One call can complete 128 requests, and the worker closes a connection
 	// that has core.max_pending_write_bytes unsent after a call, whether its
 	// client reads or not. So a request is refused (REFUSED_STREAM: not
@@ -200,9 +174,9 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 	// already finished appending, so the length is fixed here.
 	for i in 0 .. bridge.reqs.len {
 		req := bridge.reqs[i]
-		if conn.refuses(req.stream_id) {
-			// Sent before the client read the GOAWAY, which told it this
-			// stream was not processed: it may be retrying it elsewhere.
+		if bridge.waits.len >= http2.max_concurrent_streams {
+			// Replies are still due to streams the client has reset. Before
+			// the application runs: past it, one more would be.
 			conn.abort_stream(mut out, req.stream_id, .refused_stream)
 			continue
 		}
@@ -211,22 +185,16 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 			conn.abort_stream(mut out, req.stream_id, .refused_stream)
 			continue
 		}
-		if !serve_http2_request(mut bridge, req, mut out, client_fd, worker_state, mut event_loop) {
-			must_close = true
-		}
+		serve_http2_request(mut bridge, req, mut out, client_fd, worker_state, mut event_loop)
 		if out.len - answer_start > largest {
 			largest = out.len - answer_start
 		}
 	}
-	if must_close || bridge.finished() {
-		// The engine tears down any watch armed by a parked stream in this
-		// same call (a .close with a live watch never leaks it).
-		return consumed, core.Step.close
+	return consumed, if closing || bridge.finished() {
+		core.Step.close
+	} else {
+		core.Step.done
 	}
-	if bridge.parked {
-		return consumed, core.Step.suspend
-	}
-	return consumed, core.Step.done
 }
 
 // serve_http2_request bridges one http2 request through the h1 handler:
@@ -234,8 +202,7 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 // (connection-specific ones dropped, RFC 9113 §8.2.2), the response head is
 // parsed back with the client codec and re-framed as HEADERS + DATA. An app
 // handler that suspends parks the stream via bridge_park.
-// Returns false when the connection must close afterwards.
-fn serve_http2_request(mut bridge BridgeState, req http2.Http2Request, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) bool {
+fn serve_http2_request(mut bridge BridgeState, req http2.Http2Request, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) {
 	mut conn := bridge.conn
 	mut method := ''
 	mut path := ''
@@ -256,7 +223,7 @@ fn serve_http2_request(mut bridge BridgeState, req http2.Http2Request, mut out [
 		http2.encode_status(mut bridge.resp_block, 400)
 		blk := bridge.resp_block
 		conn.write_response_headers(mut out, req.stream_id, blk, true)
-		return true
+		return
 	}
 	if authority == '' {
 		authority = 'localhost'
@@ -299,124 +266,47 @@ fn serve_http2_request(mut bridge BridgeState, req http2.Http2Request, mut out [
 	// h1_req avoids passing a bridge field alongside `mut bridge.h1_res`.
 	req_bytes := bridge.h1_req
 	bridge.h1_res.clear()
-	mut capture := WatchCapture{}
-	mut probe_loop := core.EventLoop{
+	mut capture := WatchCapture{
+		worker_loop:  unsafe { &event_loop }
+		client_fd:    client_fd
+		worker_state: worker_state
+		bridge:       unsafe { &bridge }
+	}
+	mut app_loop := core.EventLoop{
 		client_fd: client_fd
 		reactor:   unsafe { voidptr(&capture) }
 		register:  capture_register
 		conn_id:   event_loop.conn_id()
 	}
-	step := handle(req_bytes, mut bridge.h1_res, client_fd, worker_state, mut probe_loop)
+	step := call_app(app_of(worker_state), req_bytes, mut bridge.h1_res, client_fd, worker_state, mut
+		app_loop)
 	if step == .suspend {
-		return bridge_park(mut bridge, req.stream_id, capture, mut out, mut event_loop)
+		bridge_park(mut bridge, req.stream_id, mut capture, mut out, mut event_loop)
+		return
 	}
+	capture.end_watch() // it may have watched a fd, and then answered
 	res := bridge.h1_res
-	if !frame_h1_response(mut bridge, req.stream_id, res, mut out) {
-		return false
-	}
-	return step == .done
-}
-
-// bridge_park parks one stream: the app's captured watch is re-armed on the
-// REAL event loop with bridge_wake as its continuation, and the connection
-// suspends (http2_takeover_conn returns .suspend). One parked stream per
-// connection — the engine's close-path teardown tracks exactly one watch —
-// so a second parker is refused (RST_STREAM) and the client retries.
-// Returns false when the connection must close.
-fn bridge_park(mut bridge BridgeState, stream_id u32, capture WatchCapture, mut out []u8, mut event_loop core.EventLoop) bool {
-	if capture.fd < 0 || capture.cont == unsafe { nil } {
-		// Suspended without arming a watch — nothing would resume the stream.
-		bridge.conn.goaway(mut out, .internal_error)
-		return false
-	}
-	if bridge.parked {
-		// Release the app's request-owned fd (e.g. a timer fd).
-		transport.close_fd(capture.fd)
-		mut conn := bridge.conn
-		conn.abort_stream(mut out, stream_id, .refused_stream)
-		return true
-	}
-	bridge.park_stream_id = stream_id
-	bridge.park_shared = capture.persistent
-	bridge.park_cont = capture.cont
-	bridge.park_udata = capture.udata
-	// The parked stream owns its partial response: bridge.h1_res is reused by
-	// the next request on this connection, so copy (not alias) it, into the
-	// connection's park buffer (cleared, capacity kept).
-	bridge.park_res.clear()
-	if bridge.h1_res.len > 0 {
-		unsafe { bridge.park_res.push_many(bridge.h1_res.data, bridge.h1_res.len) }
-	}
-	bridge.parked = true
-	event_loop.watch_fd(capture.fd, capture.interest, bridge_wake, voidptr(&bridge))
-	return true
-}
-
-// bridge_wake is the continuation the bridge arms for a parked stream (its
-// payload is the BridgeState): it runs the app's continuation against the
-// stream's PRIVATE h1 buffer, park_res (again under a capture loop, so
-// multi-hop suspends re-park cleanly), then re-frames the finished h1
-// response for exactly that stream.
-fn bridge_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
-	mut bridge := unsafe { &BridgeState(watch_payload) }
-	if event_loop.timed_out() && bridge.park_shared {
-		bridge.shared_due = true
-	}
-	mut capture := WatchCapture{}
-	mut probe_loop := core.EventLoop{
-		client_fd: event_loop.client_fd
-		reactor:   unsafe { voidptr(&capture) }
-		register:  capture_register
-		conn_id:   event_loop.conn_id()
-	}
-	step := call_wake(bridge.park_cont, mut bridge.park_res, ready_fd, ready_fd_error, bridge.park_udata,
-		worker_state, mut probe_loop)
-	if step == .suspend {
-		if capture.fd < 0 || capture.cont == unsafe { nil } {
-			bridge.parked = false
-			bridge.conn.goaway(mut out, .internal_error)
-			return .close
-		}
-		// Multi-hop park: the same stream stays parked, on the app's next fd.
-		bridge.park_shared = capture.persistent
-		bridge.park_cont = capture.cont
-		bridge.park_udata = capture.udata
-		event_loop.watch_fd(capture.fd, capture.interest, bridge_wake, watch_payload)
-		return .suspend
-	}
-	bridge.parked = false
-	// A local view of park_res avoids passing a bridge field alongside `mut bridge`.
-	res := bridge.park_res
-	if !frame_h1_response(mut bridge, bridge.park_stream_id, res, mut out) {
-		return .close
-	}
+	frame_h1_response(mut bridge, req.stream_id, res, mut out)
 	if step == .close {
-		// The app asked to drop the connection after its response — say so in
-		// the protocol the peer speaks.
-		bridge.conn.goaway(mut out, .no_error)
-		return .close
+		bridge.leave(mut out)
 	}
-	return if bridge.finished() { core.Step.close } else { core.Step.done }
 }
 
-// call_wake calls the app's parked continuation. Through a function whose
-// parameter is the callback, not straight from bridge.park_cont: V since
-// 2026-11 copies the capture (probe_loop points at it) to the heap on every
-// resume when the callback comes from a struct field (vlang/v#34103).
+// call_app calls the application, for the reason call_wake gives.
 @[inline]
-fn call_wake(cont core.WakeFn, mut out []u8, ready_fd int, ready_err bool, udata voidptr, state voidptr, mut event_loop core.EventLoop) core.Step {
-	return cont(mut out, ready_fd, ready_err, udata, state, mut event_loop)
+fn call_app(app core.Handler, req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	return app(req, mut res, client_fd, worker_state, mut event_loop)
 }
 
 // frame_h1_response re-frames a complete h1 response as HEADERS + DATA for
-// `stream_id`. Returns false (after a GOAWAY) when the response is unusable —
-// connection-fatal, since the stream would otherwise hang forever.
-fn frame_h1_response(mut bridge BridgeState, stream_id u32, h1_res []u8, mut out []u8) bool {
+// `stream_id`, and resets the stream when the response is unusable: it would
+// otherwise hang forever.
+fn frame_h1_response(mut bridge BridgeState, stream_id u32, h1_res []u8, mut out []u8) {
 	total := client.frame_response(h1_res)
 	status := client.status_code(h1_res)
 	if total <= 0 || status < 0 {
-		bridge.conn.goaway(mut out, .internal_error)
-		return false
+		bridge.conn.abort_stream(mut out, stream_id, .internal_error)
+		return
 	}
 	head := client.head_len(h1_res)
 	bstart, blen := client.body_bounds(h1_res, total)
@@ -430,7 +320,6 @@ fn frame_h1_response(mut bridge BridgeState, stream_id u32, h1_res []u8, mut out
 		body := unsafe { (&h1_res[bstart]).vbytes(blen) }
 		conn.write_response_data(mut out, stream_id, body)
 	}
-	return true
 }
 
 // append_response_fields HPACK-encodes the h1 response head's fields (after

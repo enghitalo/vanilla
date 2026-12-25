@@ -237,7 +237,9 @@ fn (s Server) drain_for(grace_ms int, close_wait_ms int) {
 //     handler, and gives false;
 //   - on epoll, a connection that never sent a byte could not be found, and
 //     stays open: they are listed in /proc, which is not mounted, or the
-//     process is out of fds.
+//     process is out of fds;
+//   - on epoll, the program closed the listener's number itself: nothing wakes
+//     the thread in run(), which never returns.
 //
 // Call it from an ordinary thread, never from a signal handler (see drain),
 // and clean up after run(), not after shutdown(): the main thread leaves run()

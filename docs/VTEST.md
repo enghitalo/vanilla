@@ -237,9 +237,9 @@ is still shared, so the runner looks for what one file does to another:
   (`setsid`) escapes this, and the check for processes left behind.
 
 A file that does not compile with the others gets a program of its own, and fails
-if it does not compile there either; the others run. A
-line of a test's output that says it skipped something is shown even when the
-file passes.
+if it does not compile there either; the others run. The round starts with the
+names of those files and the first error of each. A line of a test's output that
+says it skipped something is shown even when the file passes.
 
 What a file needs, it says at its top, under its `// vtest build:` line:
 
@@ -253,13 +253,16 @@ What a file needs, it says at its top, under its `// vtest build:` line:
 Some files get a program of their own without asking, the same one that `v test`
 makes: those of a module other than `main`, or with other sources beside them (the
 test of an example), and those with something only V's own test program does
-(`before_each`, `init()`, `// vtest vflags:`, a test function inside a `$if`).
+(`before_each`, `init()`, `// vtest vflags:`, a test function inside a `$if`, one
+that declares no result and is called by another function).
 `v test` is as good for those.
 
 What differs from `v test`:
 
-- The first failed `assert` ends the file: its other tests do not run, nor does
-  `testsuite_end`.
+- The first failed `assert` or `!` ends the file: its other tests do not run, nor
+  does `testsuite_end`.
+- A `!` that fails in a test is reported at the line of the test function, not at
+  that of the `!`. (A test may use `!` without declaring a result, as in `v test`.)
 - `-prod` is refused: V drops the asserts of a `-prod` program that `v test` did
   not build, so nothing could fail. Use `-- -cflags -O2`.
 - A file is a module of its own: `typeof(x).name` and `@MOD` say so.

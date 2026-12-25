@@ -685,6 +685,24 @@ fn test_rst_stream_drops_state() {
 	assert c.streams.len == 0
 }
 
+// A server whose streams wait for something finds those that nobody waits for.
+fn test_streams_ended_and_is_open() {
+	mut c := open_request_stream(100)
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	mut ping := []u8{}
+	write_frame_header(mut ping, .ping, 0, 0, 8)
+	ping << []u8{len: 8}
+	c.consume(ping, mut out, mut reqs)
+	assert !c.streams_ended() && c.is_open(1) && !c.is_open(3)
+	mut rst := []u8{}
+	write_rst_stream(mut rst, 1, .cancel)
+	c.consume(rst, mut out, mut reqs)
+	assert c.streams_ended() && !c.is_open(1)
+	c.consume(ping, mut out, mut reqs)
+	assert !c.streams_ended()
+}
+
 // trailers_block builds a `grpc-status: 0` trailer block (a literal field).
 fn trailers_block() []u8 {
 	mut block := []u8{}
@@ -1052,8 +1070,9 @@ fn test_goaway_keeps_its_last_stream() {
 	out.clear()
 	_, closing := c.consume(rest, mut out, mut reqs)
 	assert closing
-	assert reqs.len == 2 && c.open_streams() == 2
+	assert reqs.len == 1 && c.open_streams() == 1 // the stream 3 was refused
 	frames := frames_of(out)
+	assert frames[0].fh.type_ == .rst_stream && frames[0].fh.stream_id == 3
 	last := frames.last()
 	assert last.fh.type_ == .goaway
 	assert last.payload[..4] == [u8(0), 0, 0, 1]
@@ -1992,4 +2011,101 @@ fn test_body_held_is_the_sum() {
 		}
 		assert u.conn.body_held == 0 && !u.conn.above_bound
 	}
+}
+
+// After its GOAWAY a server refuses the streams the client goes on opening,
+// whose bodies may be on their way: they end quietly, count as no open stream,
+// and the ones up to the GOAWAY are served.
+fn test_streams_above_the_goaway_are_refused() {
+	mut c := open_request_stream(100)
+	mut out := []u8{}
+	c.goaway(mut out, .no_error)
+	out.clear()
+	mut input := []u8{}
+	block := get_request_block()
+	for id in [u32(3), 5] {
+		write_frame_header(mut input, .headers, flag_end_headers, id, block.len)
+		input << block
+		write_data_header(mut input, id, 5, false)
+		input << 'hello'.bytes()
+	}
+	write_data_header(mut input, 3, 3, true)
+	input << 'end'.bytes()
+	mut reqs := []Http2Request{}
+	_, closing := c.consume(input, mut out, mut reqs)
+	assert !closing && reqs.len == 0
+	rst := frames_of(out).filter(it.fh.type_ == .rst_stream)
+	assert rst.map(it.fh.stream_id) == [u32(3), 5]
+	assert rst.all(read_u32(it.payload, 0) == u32(ErrorCode.refused_stream))
+	assert c.open_streams() == 1 && !c.is_open(3) && c.body_held == 0
+	c.write_response_data(mut out, 1, 'ok'.bytes())
+	assert c.open_streams() == 0
+}
+
+// refuse_incomplete resets the requests still arriving, and no other: what the
+// client sent of them before it read that is dropped as it comes.
+fn test_refuse_incomplete() {
+	mut c := open_request_stream(100)
+	mut input := []u8{}
+	block := get_request_block()
+	for id in [u32(3), 5] {
+		write_frame_header(mut input, .headers, flag_end_headers, id, block.len)
+		input << block
+		write_data_header(mut input, id, 5, id == 5)
+		input << 'hello'.bytes()
+	}
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	c.consume(input, mut out, mut reqs)
+	assert reqs.len == 1 && c.open_streams() == 3 && c.body_held == 10
+	out.clear()
+	c.refuse_incomplete(mut out)
+	c.refuse_incomplete(mut out) // once each
+	frames := frames_of(out)
+	assert frames.len == 1 && frames[0].fh.stream_id == 3
+	assert read_u32(frames[0].payload, 0) == u32(ErrorCode.refused_stream)
+	assert c.open_streams() == 2 && c.body_held == 5
+	input.clear()
+	write_data_header(mut input, 3, 5, false)
+	input << 'world'.bytes()
+	write_data_header(mut input, 3, 0, true)
+	out.clear()
+	_, closing := c.consume(input, mut out, mut reqs)
+	assert !closing && reqs.len == 1
+	assert !c.is_open(3) && c.body_held == 5
+	// The connection's window comes back, for the other streams. Its own does not.
+	assert frames_of(out).all(it.fh.type_ == .window_update && it.fh.stream_id == 0)
+}
+
+// A request whose header block has not ended is still arriving too: it counts
+// as no open stream any more, and is refused when the block ends.
+fn test_refuse_incomplete_header_block() {
+	mut c := open_request_stream(100)
+	block := get_request_block()
+	mut input := []u8{}
+	write_frame_header(mut input, .headers, 0, 3, 1)
+	input << block[..1]
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	c.consume(input, mut out, mut reqs)
+	assert c.open_streams() == 2
+	c.goaway(mut out, .no_error)
+	assert c.open_streams() == 2 // up to the GOAWAY: it would be served
+	c.refuse_incomplete(mut out)
+	assert c.open_streams() == 1
+	out.clear()
+	input.clear()
+	write_frame_header(mut input, .continuation, flag_end_headers, 3, block.len - 1)
+	input << block[1..]
+	write_data_header(mut input, 3, 5, true)
+	input << 'hello'.bytes()
+	// One above the GOAWAY counts for nothing from its first frame.
+	write_frame_header(mut input, .headers, 0, 5, 1)
+	input << block[..1]
+	_, closing := c.consume(input, mut out, mut reqs)
+	assert !closing && reqs.len == 0
+	rst := frames_of(out).filter(it.fh.type_ == .rst_stream)
+	assert rst.len == 1 && rst[0].fh.stream_id == 3
+	assert read_u32(rst[0].payload, 0) == u32(ErrorCode.refused_stream)
+	assert c.open_streams() == 1
 }
