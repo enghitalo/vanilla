@@ -55,7 +55,7 @@ pub mut:
 	// (ServerConfig.on_worker_start).
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// on_worker_stop runs once per epoll, io_uring or IOCP worker, as shutdown()
-	// ends it 	// (ServerConfig.on_worker_stop).
+	// ends it (ServerConfig.on_worker_stop).
 	on_worker_stop core.WorkerStopFn = unsafe { nil }
 	// Runs ONCE on the main thread the instant the server is accepting (all
 	// listeners bound + workers spawned), right before run() blocks. See
