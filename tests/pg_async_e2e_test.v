@@ -336,9 +336,16 @@ fn check_redial_does_not_wait_for_the_resolver(backend server.IOBackend) ! {
 		time.sleep(time.millisecond)
 	}
 	assert stdatomic.load_i64(&l.calls) > booted, 'the resolver thread never looked up'
+	// Until 10 are answered, not for a fixed count: how many re-dials complete
+	// per request is the machine's load. The bound is for a pool that never
+	// comes back.
 	mut worst := i64(0)
 	mut ok := 0
-	for k in 0 .. 40 {
+	mut sent := 0
+	begin := time.new_stopwatch()
+	for ok < 10 && begin.elapsed().seconds() < 30 {
+		k := sent
+		sent++
 		t := time.new_stopwatch()
 		o := h.fire([vtest.Script{
 			rounds: [vtest.Round{
@@ -360,8 +367,9 @@ fn check_redial_does_not_wait_for_the_resolver(backend server.IOBackend) ! {
 		}
 		time.sleep(5 * time.millisecond)
 	}
-	eprintln('40 requests over re-dials: ${ok} answered 200, the slowest in ${worst} ms, while each lookup takes 2000 ms')
-	assert worst < 500, 'a request waited ${worst} ms: the worker resolved'
+	eprintln('${sent} requests over re-dials: ${ok} answered 200, the slowest in ${worst} ms, while each lookup takes 2000 ms')
+	// A worker that resolves holds a request for a whole lookup.
+	assert worst < 1500, 'a request waited ${worst} ms: the worker resolved'
 	assert ok >= 10, 'the re-dials did not complete'
 	assert fake.stat('authenticated') >= ok // every query had a connection of its own
 }

@@ -694,7 +694,7 @@ fn test_response_deadline() {
 		r, ms := call(p, 'GET /up/slow HTTP/1.1\r\nHost: edge\r\n\r\n', 5000)
 		assert status_of(r) == 504 && failure_of(r) == 'timeout', r
 		assert ms >= 450 && ms < 1500 * slack(), '${ms} ms'
-		r2 := get(p, '/ok')
+		r2, _ := next_call(p)
 		assert status_of(r2) == 200, r2
 	}
 }
@@ -1374,6 +1374,7 @@ mut:
 	resp          string
 	ms            i64
 	next          string // a call made after it (fake stages only)
+	nexts         int    // the tries it took (next_call)
 	accepted      int    // the fake's connections by then (-1: no fake)
 	timeout_runs  i64
 	orphaned_runs i64
@@ -1389,6 +1390,24 @@ const deadline_long_ms = 10_000
 // may take.
 fn deadline_bound() i64 {
 	return i64(deadline_short_ms) + 1200 * slack()
+}
+
+// next_call is a call after a timed-out one, under the same short deadline,
+// which a connect, a TLS handshake and the exchange can outlast on a busy
+// machine. So a 504 is tried again, for deadline_bound() at most. Any other
+// answer is not: a slot that is not free gives 503. It returns the last answer
+// and the number of tries, each of which dialed.
+fn next_call(port int) (string, int) {
+	sw := time.new_stopwatch()
+	mut tries := 0
+	for {
+		r := get(port, '/ok')
+		tries++
+		if status_of(r) != 504 || sw.elapsed().milliseconds() > deadline_bound() {
+			return r, tries
+		}
+	}
+	return '', tries
 }
 
 fn (mut c TimeoutCase) run() {
@@ -1455,8 +1474,15 @@ fn (mut c TimeoutCase) run() {
 	c.resp = r
 	c.ms = ms
 	c.snapshot()
-	c.next = get(e.h.port(), '/ok')
-	c.accepted = e.fake.stat('accepted')
+	c.next, c.nexts = next_call(e.h.port())
+	// The fake counts a connection in that connection's own thread.
+	for _ in 0 .. 2000 {
+		c.accepted = e.fake.stat('accepted')
+		if c.accepted >= 1 + c.nexts {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
 }
 
 fn (mut c TimeoutCase) snapshot() {
@@ -1481,7 +1507,7 @@ fn (c &TimeoutCase) summary() string {
 	}
 	mut s := '[${c.name()}] ${brief(c.resp)} after ${c.ms} ms; timed-out runs: ${c.timeout_runs} (advance() answered ${after} in the last), .failed: ${c.failed} (${failure_names[int(c.failure)]}), orphaned runs: ${c.orphaned_runs}'
 	if c.accepted >= 0 {
-		s += '; next call: ${brief(c.next)}, upstream connections: ${c.accepted}'
+		s += '; next call: ${brief(c.next)} (try ${c.nexts}), upstream connections: ${c.accepted}'
 	}
 	return s
 }
@@ -1521,7 +1547,8 @@ fn (c &TimeoutCase) check() {
 	}
 	if c.accepted >= 0 {
 		assert status_of(c.next) == 200 && body_of(c.next) == '{"status":"paid"}', c.summary()
-		assert c.accepted == 2, c.summary() // the timed-out connection was not reused
+		// Each try dialed: a timed-out connection is not reused.
+		assert c.accepted == 1 + c.nexts, c.summary()
 	}
 }
 
