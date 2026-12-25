@@ -613,10 +613,11 @@ fn on_writable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev u32
 // with tls_config, HTTPS. It prints the listening line and calls
 // after_server_start, then blocks: once the listener is gone it closes it, or
 // leaves it to Server.shutdown() (`listener`, which the caller holds:
-// socket.hold_listener), and after signal_stop(stop) it joins the workers
-// (each runs on_worker_stop) and returns. exit(1) when the epoll or eventfd
+// socket.Listeners.hold), calls listener_lost(server), which ends the server if
+// nobody else did, and after signal_stop(stop) it joins the workers (each runs
+// on_worker_stop) and returns. exit(1) when the epoll or eventfd
 // setup fails.
-pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, listener &core.Counter, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, stop &core.Counter, on_worker_stop core.WorkerStopFn, mut threads []thread) {
+pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, listener &socket.Listeners, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, stop &core.Counter, on_worker_stop core.WorkerStopFn, listener_lost fn (voidptr), server voidptr, mut threads []thread) {
 	stop_fd := int(stdatomic.load_i64(&stop.n))
 	// Create main epoll instance
 	// the function of the main_epoll_fd is to monitor the listening socket for incoming connections
@@ -703,7 +704,8 @@ pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () v
 	handle_accept_loop(socket_fd, main_epoll_fd, epoll_fds, limits, active_conns, accept_events(limits),
 		queues)
 	socket.close_socket(main_epoll_fd)
-	socket.release_listener(socket_fd, &listener.n)
+	listener.release()
+	listener_lost(server)
 	end_workers(stop_fd, workers, epoll_fds, queues, active_conns)
 	unsafe {
 		workers.free()
