@@ -256,9 +256,9 @@ mut:
 
 // Kernel ABI constants (include/uapi/linux/io_uring.h).
 const ioring_op_poll_add = u8(6)
-const ioring_op_poll_remove = u8(7)
 const ioring_op_timeout = u8(11)
 const ioring_op_accept = u8(13)
+const ioring_op_async_cancel = u8(14)
 const ioring_op_send = u8(26)
 const ioring_op_recv = u8(27)
 const ioring_accept_multishot = u16(1 << 0)
@@ -1091,6 +1091,9 @@ fn queue_poll(ring &Ring, fd int, poll_mask u32, flags u32, user_data u64) bool 
 // file, so the other end of a socket or a pipe never hears of it. Both
 // completions (the poll's -ECANCELED, and this one's, op_ignored) say
 // nothing. Returns false if the SQ stays full (next_sqe).
+//
+// It is an ASYNC_CANCEL: POLL_REMOVE gives up (-EALREADY) on a poll that has an
+// event to report, and a lasting one then stays armed, and holds the file.
 pub fn prepare_poll_remove(ring &Ring, fd int, tag u16) bool {
 	return queue_poll_remove(ring, encode_poll(fd, tag))
 }
@@ -1102,7 +1105,7 @@ fn queue_poll_remove(ring &Ring, user_data u64) bool {
 	}
 	unsafe {
 		*sqe = Sqe{
-			opcode:    ioring_op_poll_remove
+			opcode:    ioring_op_async_cancel
 			fd:        -1
 			addr:      user_data
 			user_data: encode_user_data(op_ignored, nil)

@@ -30,6 +30,8 @@
 //     room to write to it is not told of any before there is;
 //   * a client that closed its half with requests unanswered, and then resets:
 //     its parked request ends at once;
+//   * a client that closes its half while a handler runs, on a connection that
+//     has parked before: it hears of the server's close;
 //   * a pooled fd whose queue never empties: a reply runs the continuations
 //     that wait for it, however many requests went before.
 import core
@@ -125,6 +127,11 @@ fn wq_handler(req []u8, mut out []u8, client_fd int, _ voidptr, mut event_loop c
 			event_loop.watch_fd(fd, .readable, wq_old, unsafe { nil })
 			stdatomic.add_i64(&s.parked, 1)
 			return .suspend
+		}
+		`e` { // /e: closes the connection, a while later
+			stdatomic.add_i64(&s.parked, 1)
+			time.sleep(30 * time.millisecond)
+			return .close
 		}
 		`v` { // /v: parks on it, for room to write
 			event_loop.watch_fd(fd, .writable, wq_new, unsafe { nil })
@@ -539,6 +546,24 @@ fn check_a_reset_after_the_fin(backend server.IOBackend) ! {
 	assert wq_idle(mut h), '${backend}: the client is gone, and its request still waits'
 }
 
+fn check_a_fin_while_the_handler_runs(backend server.IOBackend) ! {
+	mut h := wq_start(backend)!
+	mut s := unsafe { wq }
+	fd, peer := wq_pair()
+	stdatomic.store_i64(&s.fd, i64(fd))
+	c := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(c)
+		h.stop()
+		C.close(peer)
+	}
+	wq_get(c, 'v')!
+	wq_ask(c, 'e')!
+	assert wq_until(&s.parked, 2)
+	C.shutdown(c, C.SHUT_WR)
+	assert wq_hears_close(c), '${backend}: the server closed it, and the client does not hear of it'
+}
+
 fn check_a_request_that_waits_elsewhere(backend server.IOBackend) ! {
 	for route in ['x', 'y'] {
 		mut h := wq_start(backend)!
@@ -849,5 +874,20 @@ fn test_iouring_a_reset_after_the_fin() ! {
 			return
 		}
 		check_a_reset_after_the_fin(.io_uring)!
+	}
+}
+
+fn test_epoll_a_fin_while_the_handler_runs() ! {
+	$if linux {
+		check_a_fin_while_the_handler_runs(.epoll)!
+	}
+}
+
+fn test_iouring_a_fin_while_the_handler_runs() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_fin_while_the_handler_runs(.io_uring)!
 	}
 }
