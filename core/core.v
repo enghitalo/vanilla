@@ -293,7 +293,7 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // it. On io_uring the watch holds the file open, so the peer is not told of the
 // close, and the continuation still runs once the file is ready, though the
 // number is closed or another file's by then, unless this worker has given it
-// to a client or to another watch meanwhile.
+// to a client meanwhile, or to a watch that is not persistent.
 // On the epoll and io_uring workers a request that shares the fd with others
 // keeps its turn even if its continuation suspends without watching anything.
 // Once the peer has closed, the fd is ready for good: a continuation that reads
