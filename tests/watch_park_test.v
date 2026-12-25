@@ -16,7 +16,7 @@
 //   - a caller-owned fd whose peer hangs up while nobody waits on it is left
 //     alone;
 //   - a request parked on its own socket's writability resumes, and the
-//     worker sleeps afterwards;
+//     worker sleeps afterwards; an upload pipelined behind it is read whole;
 //   - a .suspend that armed no watch sends what was appended, then closes;
 //   - unless it is a continuation's, with other requests parked behind it on
 //     its fd: it keeps its place there, and its reply stays its own;
@@ -774,6 +774,34 @@ fn check_park_on_own_writability(backend server.IOBackend) ! {
 	assert again.conns[0].frames.len == 3 && !again.conns[0].eof
 }
 
+// Behind such a request, an upload that is streamed (a body above 1 MiB), its
+// body still coming when the park ends: the connection's socket is no longer
+// the watch's by then, so the rest of the body is read and both are answered.
+// On epoll it still was, for writability alone (#428): the worker never read
+// the rest, and used all of a CPU.
+fn check_upload_behind_park_on_own_socket(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut first := wp_self_req.clone()
+	first << 'POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: 2000000\r\n\r\n'.bytes()
+	first << []u8{len: 100_000, init: `u`}
+	o := h.fire([
+		vtest.Script{
+			rounds: [vtest.Round{
+				send: first
+				want: 0
+			}]
+		},
+	])!
+	time.sleep(100 * time.millisecond) // the worker has read that much
+	rest := []u8{len: 1_900_000, init: `u`}
+	c := h.send(o.group, rest, vtest.frames(2))!.conns[0]
+	assert c.frames.len == 2, '${backend}: ${c.frames.len} of 2 responses'
+	assert c.frames[0] == wp_self && c.frames[1] == wp_ok
+}
+
 // A .suspend that armed no watch can never be resumed: what the handler
 // appended is sent, then the connection closes, with an orderly close.
 fn check_suspend_without_watch(backend server.IOBackend) ! {
@@ -1251,6 +1279,12 @@ fn test_kqueue_park_on_own_writability() ! {
 	}
 }
 
+fn test_kqueue_upload_behind_park_on_own_socket() ! {
+	$if macos {
+		check_upload_behind_park_on_own_socket(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_suspend_without_watch() ! {
 	$if macos {
 		check_suspend_without_watch(unsafe { server.IOBackend(0) })!
@@ -1350,6 +1384,12 @@ fn test_epoll_park_on_own_writability() ! {
 	}
 }
 
+fn test_epoll_upload_behind_park_on_own_socket() ! {
+	$if linux {
+		check_upload_behind_park_on_own_socket(.epoll)!
+	}
+}
+
 fn test_epoll_suspend_without_watch() ! {
 	$if linux {
 		check_suspend_without_watch(.epoll)!
@@ -1446,6 +1486,12 @@ fn test_iocp_idle_persistent_fd_hangup() ! {
 fn test_iocp_park_on_own_writability() ! {
 	$if windows {
 		check_park_on_own_writability(.iocp)!
+	}
+}
+
+fn test_iocp_upload_behind_park_on_own_socket() ! {
+	$if windows {
+		check_upload_behind_park_on_own_socket(.iocp)!
 	}
 }
 

@@ -1714,6 +1714,13 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 	qt := core.take_queued_takeover() or { core.QueuedTakeover{} }
 	match cont_step {
 		.done {
+			if ext_fd == client_fd {
+				// It waited on the client's own socket, still registered for that
+				// one event, level-triggered. Give the connection its registration
+				// back first: with a body yet to come (start_body_drain) the worker
+				// would never read it, and spin on a socket that stays writable.
+				epoll.mod_fd_in_epoll(epoll_fd, client_fd, client_in())
+			}
 			if qt.cont != unsafe { nil } && cs.takeover == unsafe { nil } {
 				if !install_takeover(mut cs, qt) {
 					flush_then_close(epoll_fd, client_fd, limits, active_conns, mut st, mut cs)
