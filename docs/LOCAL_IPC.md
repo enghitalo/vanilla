@@ -246,10 +246,10 @@ pipelining are family-agnostic. What changed:
    listener wakes `epoll_wait` with `EPOLLIN|EPOLLHUP`, and `accept()` then
    fails `EAGAIN` (TCP fails `EINVAL` instead) — which the acceptor already
    reads as "backlog drained". The epoll acceptor stops on that `EPOLLHUP`
-   and closes the listener itself (#163; on kqueue `Server.shutdown` closes
-   it right after `shutdown(2)`), so it goes quiet: 0 ms of CPU in the 2 s
-   after shutdown, TCP and UDS alike (measured 2026-10, Linux 7.1, epoll and
-   io_uring). The one family
+   and closes the listener itself (#163), so it goes quiet: 0 ms of CPU in the
+   2 s after shutdown, TCP and UDS alike (measured 2026-10, Linux 7.1, epoll and
+   io_uring). On kqueue, where `shutdown(2)` does nothing to a listener,
+   `Server.drain` wakes the acceptor with a user event. The one family
    branch epoll did grow came later and off the accept path: the idle reaper's
    leftover-fd check (`PlainState.leftover_fd`, #151) recognises a socket
    accepted on the listener by its local address, which for UDS means

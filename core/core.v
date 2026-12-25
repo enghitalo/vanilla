@@ -507,7 +507,7 @@ pub type WorkerStartFn = fn (worker_state voidptr, mut event_loop EventLoop)
 // (a pool, whose connections are watched with watch_fd_persistent). The fd of
 // a clientless watch_fd watch is closed already, and so is a request's, except
 // one that several requests waited on at once: the runtime takes that for a
-// pool's connection, and leaves it open. Every backend but kqueue.
+// pool's connection, and leaves it open.
 pub type WorkerStopFn = fn (worker_state voidptr)
 
 // AfterStartFn runs ONCE, on the main thread, the moment the server is accepting

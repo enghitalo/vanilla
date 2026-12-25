@@ -1236,8 +1236,7 @@ fn test_epoll_stream_watches() ! {
 }
 
 // Kqueue only: epoll gives the wait 0 a second last call, and the wait 4 its own
-// after the connection's .closed. First, as an earlier check's connections would
-// count as closed here: a kqueue worker outlives its server.
+// after the connection's .closed.
 fn test_kqueue_a_connection_on_a_closed_fd() ! {
 	$if macos && !tinyc {
 		check_a_connection_on_a_closed_fd(.kqueue)!
@@ -1250,9 +1249,14 @@ fn test_kqueue_stream_watches() ! {
 	}
 }
 
-// Epoll only: the kqueue workers do not end with the server yet.
 fn test_epoll_shutdown_cancels_stream_watches() ! {
 	$if linux && !tinyc {
 		check_shutdown_cancels(.epoll)!
+	}
+}
+
+fn test_kqueue_shutdown_cancels_stream_watches() ! {
+	$if macos && !tinyc {
+		check_shutdown_cancels(.kqueue)!
 	}
 }

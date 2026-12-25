@@ -21,35 +21,36 @@ pub enum IOBackend {
 fn C.perror(s &char)
 fn C.close(fd int) int
 fn C.open(path &char, flags int) int
-fn C.pause() int
 
 // handle_accept_loop is the accept thread: it takes every pending connection
 // when the listener is readable and hands each one, round-robin, to a
 // worker's kqueue. Limits.max_connections is enforced here (a connection over
 // the cap is closed unanswered), and a connection is counted in active_conns
 // before its worker can see it, so the worker's close can never run ahead of
-// the count. Returns only when waiting on main_kq fails.
-fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limits, active_conns &core.Counter) {
+// the count. Returns when Server.drain() says so (draining; kq_signal_stop
+// wakes it), when the listener is gone, or when waiting on main_kq fails: the
+// highest number a connection had, -1 for none.
+fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limits, active_conns &core.Counter, draining &core.Counter) int {
 	// With a read or an idle timeout on, a connection is registered with a
 	// birth event (kqueue.add_conn_to_kqueue): its worker starts the deadline
 	// at accept, for a client that never sends a byte too. Decided once.
 	birth := limits.read_timeout_ms > 0 || limits.idle_ms() > 0
 	mut worker_idx := 0
 	mut next_log := u64(0) // rate limit of the accept-pause notice
+	mut last_fd := -1
 	mut events := [1]C.kevent{}
 
-	for {
-		// A listener that Server.shutdown() shut down and closed reports
-		// nothing here (the close takes it out of this kqueue), so the thread
-		// then blocks for good.
+	// shutdown(2) does nothing to a listener here: until this thread closes it,
+	// it goes on taking connections. So the flag is looked at before each.
+	for stdatomic.load_i64(&draining.n) == 0 {
 		if kqueue.wait_kqueue(main_kq, &events[0], 1, -1) < 0 {
 			if C.errno == C.EINTR {
 				continue
 			}
 			C.perror(c'kevent accept')
-			return
+			return last_fd
 		}
-		for {
+		for stdatomic.load_i64(&draining.n) == 0 {
 			// Non-blocking fd + SO_NOSIGPIPE (no MSG_NOSIGNAL on macOS).
 			client_fd := socket.accept_client(socket_fd)
 			if client_fd < 0 {
@@ -61,10 +62,11 @@ fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limit
 					break // the backlog is empty
 				}
 				if socket.listener_gone(err) {
-					// Closed while this burst ran (Server.shutdown closes it
-					// from another thread): the number is free, or already
-					// names another file. Stop.
-					stop_accepting(main_kq)
+					// Closed behind the server's back while this burst ran: the
+					// number is free, or already names another file. (With no
+					// burst running that goes unnoticed: the close takes the
+					// listener out of this kqueue, which reports nothing.)
+					return last_fd
 				}
 				// Out of fds, socket buffers or memory (socket.accept_starved),
 				// or an error accept() should not return: pause before the
@@ -79,9 +81,8 @@ fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limit
 				// for, where Linux keeps it queued: every failed try costs a
 				// waiting client. So no accept() until an fd can be had, and
 				// the clients in the backlog wait there, as on Linux. The
-				// probe opens a file of its own: the listener is not touched,
-				// since Server.shutdown() may close it meanwhile.
-				for err == C.EMFILE || err == C.ENFILE {
+				// probe opens a file of its own.
+				for (err == C.EMFILE || err == C.ENFILE) && stdatomic.load_i64(&draining.n) == 0 {
 					spare := C.open(c'/dev/null', C.O_RDONLY)
 					if spare >= 0 {
 						C.close(spare)
@@ -106,6 +107,9 @@ fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limit
 
 			target_kq := worker_kqs[worker_idx]
 			worker_idx = (worker_idx + 1) % worker_kqs.len
+			if client_fd > last_fd {
+				last_fd = client_fd
+			}
 
 			// Count BEFORE registering: once the fd is in the worker's kqueue
 			// that worker may serve and close it (decrementing) at any moment.
@@ -117,83 +121,97 @@ fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limit
 			}
 		}
 	}
-}
-
-// stop_accepting ends the accept loop once the listener is gone. run() still
-// blocks: the workers cannot be ended here yet, so the documented way out is
-// exit() from the thread whose Server.shutdown() gave false, and run()
-// returning on the main thread would end the process before the drain. So it
-// closes the acceptor's kqueue and parks the thread, with no wake-ups.
-@[noreturn]
-fn stop_accepting(main_kq int) {
-	C.close(main_kq)
-	for {
-		C.pause()
-	}
+	return last_fd
 }
 
 // run_kqueue_backend is the macOS backend behind Server.run (call that
 // instead): the calling thread accepts and hands each connection round-robin
 // to one kqueue per worker thread (threads.len). Each worker calls
 // on_worker_start once, on its own thread, before it serves. It prints the
-// listening line and calls after_server_start, then blocks for good: after Server.shutdown
-// the acceptor parks. It returns only if waiting on the acceptor's kqueue
-// fails; exit(1), after perror, when a kqueue cannot be created or the
-// listener cannot be registered. With tls_config (nil for plain HTTP) the
-// workers serve HTTPS.
-pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits Limits, inflight []&core.Counter, active_conns &core.Counter, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, mut threads []thread) {
-	// create_kqueue_fd and add_fd_to_kqueue report their own failure (perror).
-	main_kq := kqueue.create_kqueue_fd()
-	if main_kq < 0 {
-		socket.close_socket(socket_fd)
+// listening line and calls after_server_start, then blocks: once drain() has
+// it stop accepting, or the listener is lost, it gives the listener back, and
+// after Server.shutdown it joins the workers (each runs on_worker_stop) and
+// returns; at once when drain() came first. exit(1), after perror, when a
+// kqueue cannot be created or the listener cannot be registered.
+pub fn run_kqueue_backend(srv Server, mut threads []thread) {
+	mut life := srv.life // srv may be gone at the end, once shutdown() has returned
+	if !srv.listeners.hold() {
+		return
+	}
+	main_kq := new_stoppable_kqueue()
+	// A drain() that came before this wakes nobody: handle_accept_loop looks at
+	// `draining` after it, while drain() sets that and then looks here.
+	stdatomic.store_i64(&srv.drain_fd.n, main_kq + 1) // 0 is a fd, and no fd yet
+	if kqueue.add_fd_to_kqueue(main_kq, srv.socket_fd, kqueue.evfilt_read) < 0 {
 		exit(1)
 	}
-	if kqueue.add_fd_to_kqueue(main_kq, socket_fd, kqueue.evfilt_read) < 0 {
-		C.close(main_kq)
-		socket.close_socket(socket_fd)
-		exit(1)
-	}
+	stdatomic.store_i64(&life.n, life_serving)
 
 	// Worker count = the thread array new_server sized from config.workers.
 	n_workers := threads.len
 	mut worker_kqs := []int{len: n_workers}
-
+	// This thread's own copy of the handles: `threads` may point into a Server
+	// that is gone once shutdown() has returned.
+	mut workers := []thread{len: n_workers, cap: n_workers}
 	for i in 0 .. n_workers {
-		kq := kqueue.create_kqueue_fd()
-		if kq < 0 {
-			for j in 0 .. i {
-				C.close(worker_kqs[j])
-			}
-			C.close(main_kq)
-			socket.close_socket(socket_fd)
-			exit(1)
-		}
-		worker_kqs[i] = kq
-
+		worker_kqs[i] = new_stoppable_kqueue()
+	}
+	for i in 0 .. n_workers {
 		// One worker loop for every handler: it owns its connections' state and
 		// a watch registry, and resumes parked requests when a watched fd fires
 		// (see async_darwin.c.v); a handler that never suspends just appends
 		// and returns .done.
 		// Its push mailbox (mailbox_darwin.c.v); none for a Server that was
 		// not built by new_server.
-		mbox := if i < mailboxes.len { mailboxes[i] } else { unsafe { nil } }
-		threads[i] = spawn process_kqueue_worker(kq, handler, make_state, on_worker_start,
-			limits, inflight[i], active_conns, tls_config, mbox, push_watermark)
+		mbox := if i < srv.mailboxes.len { srv.mailboxes[i] } else { unsafe { nil } }
+		t := spawn process_kqueue_worker(worker_kqs[i], srv.handler, srv.make_state,
+			srv.on_worker_start, srv.limits, srv.inflight[i], srv.active_conns, srv.tls_config, mbox,
+			srv.push_watermark, srv.on_worker_stop,
+			srv.port, srv.unix_socket_path, life)
+		threads[i] = t
+		workers[i] = t
 	}
 
-	if tls_config != unsafe { nil } && n_workers > 1 && !tls.parallel_crypto() {
+	if srv.tls_config != unsafe { nil } && n_workers > 1 && !tls.parallel_crypto() {
 		// Correct either way (the shim serializes calls into Mbed TLS), but the
 		// workers take turns in the crypto library: say how to lift that.
 		eprintln('[tls] Mbed TLS was built without MBEDTLS_THREADING_C: the ${n_workers} TLS workers take turns in the crypto library (handshakes and record crypto). Build Mbed TLS with MBEDTLS_THREADING_C and MBEDTLS_THREADING_PTHREAD to run it in parallel.')
 	}
-	scheme := if tls_config != unsafe { nil } { 'https' } else { 'http' }
-	println('listening on ${scheme}://localhost:${port}/ (kqueue)')
+	scheme := if srv.tls_config != unsafe { nil } { 'https' } else { 'http' }
+	println('listening on ${scheme}://localhost:${srv.port}/ (kqueue)')
 	// Server is accepting (listener + worker kqueues up); fire the one-shot
 	// lifecycle hook on this (main) thread right before we block in the accept loop.
-	if after_server_start != unsafe { nil } {
-		after_server_start()
+	if srv.after_server_start != unsafe { nil } {
+		srv.after_server_start()
 	}
-	handle_accept_loop(socket_fd, main_kq, worker_kqs, limits, active_conns)
+	last_fd := handle_accept_loop(srv.socket_fd, main_kq, worker_kqs, srv.limits, srv.active_conns,
+		srv.draining)
+	srv.listeners.release()
+	listener_lost(unsafe { &srv })
+	// After Server.drain the workers go on until Server.shutdown ends them.
+	mut event := C.kevent{}
+	for stdatomic.load_i64(&life.n) == life_serving {
+		if kqueue.wait_kqueue(main_kq, &event, 1, -1) < 0 {
+			time.sleep(time.millisecond)
+		}
+	}
+	for kq in worker_kqs {
+		kqueue.trigger_user_event(kq, kq_stop_ident, kq_stop_udata)
+	}
+	for w in workers {
+		w.wait()
+	}
+	close_unseen(worker_kqs, last_fd, srv.active_conns)
+	// shutdown() drains first, but maybe on another thread than the one that
+	// ended the workers: it triggers main_kq, then has the listener closed.
+	for !srv.listeners.released() {
+		time.sleep(100 * time.microsecond)
+	}
+	for kq in worker_kqs {
+		C.close(kq)
+	}
+	C.close(main_kq)
+	stdatomic.store_i64(&life.n, life_ended)
 }
 
 // run_selected_backend dispatches to the configured macOS backend. Defined per
@@ -202,30 +220,28 @@ pub fn run_kqueue_backend(socket_fd int, handler core.Handler, make_state fn () 
 fn run_selected_backend(srv Server, mut threads []thread) {
 	match srv.io_multiplexing {
 		.kqueue {
-			run_kqueue_backend(srv.socket_fd, srv.handler, srv.make_state, srv.on_worker_start,
-				srv.after_server_start, srv.port, srv.limits, srv.inflight, srv.active_conns,
-				srv.tls_config, srv.mailboxes, srv.push_watermark, mut threads)
+			run_kqueue_backend(srv, mut threads)
 		}
 	}
 }
 
 // run starts the kqueue workers and serves on the calling thread: it prints
-// the listening line, calls after_server_start, then accepts, and never
-// returns: shutdown() gives false here, so end the process with exit() then
-// (see Server.shutdown). It ends the process itself, with exit(1) after
-// reporting why, when a kqueue cannot be created.
+// the listening line, calls after_server_start, then accepts. It returns once
+// shutdown() has ended the workers, or at once when drain() or shutdown() came
+// first. It also returns, the workers ended as by shutdown(0) and a line on
+// stderr, when the listener is found dead with neither (only while connections
+// are being accepted: otherwise a close(2) of its number goes unnoticed). It
+// ends the process itself, with exit(1) after reporting why, when a kqueue
+// cannot be created.
 pub fn (mut srv Server) run() {
 	run_selected_backend(srv, mut srv.threads)
 }
 
-// ends_workers reports whether shutdown() can end the workers of `_backend`:
-// not yet on kqueue.
-fn ends_workers(_backend IOBackend) bool {
-	return false
+// end_workers wakes the thread in run(), which looks at Server.life and ends
+// them.
+fn (s Server) end_workers() {
+	kq_signal_stop(s.drain_fd)
 }
 
-// end_workers is never called here (ends_workers).
-fn (s Server) end_workers() {}
-
-// never_ran is never called here either.
+// never_ran has nothing to do: run() makes the kqueues.
 fn (s Server) never_ran() {}

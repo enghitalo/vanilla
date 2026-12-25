@@ -67,12 +67,6 @@ fn run_epoll(srv Server, mut threads []thread) {
 	stdatomic.store_i64(&srv.life.n, life_ended)
 }
 
-// ends_workers reports whether shutdown() can end the workers of `_backend`:
-// here, of every one.
-fn ends_workers(_backend IOBackend) bool {
-	return true
-}
-
 // end_workers tells the workers to end (life has just left life_serving).
 fn (s Server) end_workers() {
 	if s.io_multiplexing == .poll {

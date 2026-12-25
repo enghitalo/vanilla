@@ -263,6 +263,12 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/stream_watch_test.v tests/shutdown_subscribed_test.v
+      # Server.shutdown() ends the workers and drain() has the acceptor close the
+      # listener.
+      - name: The end of a server on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/shutdown_ends_test.v tests/listener_owner_test.v
       # The park deadline suite runs under tcc (backend-behaviors), where its
       # takeover check skips. The takeover checks of backend_behaviors,
       # close_flush and epoll_timeouts run with clang in the file hand-off job.

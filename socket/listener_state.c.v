@@ -83,7 +83,9 @@ pub fn (l &Listeners) release() {
 
 // shut makes the kernel refuse new connections on the listeners, and has them
 // closed: by their acceptor, which shutdown(2) wakes (EPOLLHUP), or here when no
-// thread holds them. A second call does nothing.
+// thread holds them. (On macOS shutdown(2) does nothing to a listener: its
+// acceptor is woken by kq_signal_stop, and only the close refuses clients.) A
+// second call does nothing.
 pub fn (l &Listeners) shut() {
 	for stdatomic.load_i64(&l.state) < listener_shut {
 		if stdatomic.load_i64(&l.state) == listener_held {

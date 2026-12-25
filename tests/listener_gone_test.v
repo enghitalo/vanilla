@@ -26,11 +26,11 @@
 //
 // kqueue (macOS) has neither state. shutdown(2) on a listening socket fails
 // there with ENOTCONN and the socket goes on accepting, so Server.drain()
-// stops a kqueue server with the close alone. And a kqueue watches the number:
+// wakes a kqueue acceptor, which closes it. And a kqueue watches the number:
 // closing it (dup2 onto it closes it too) drops the filter even while the
 // socket lives on under another number, so no client wakes the acceptor
-// afterwards. What is left of #163 there is the acceptor that is already
-// inside its accept() burst when the close lands, and one check builds that:
+// afterwards. What is left there is the acceptor that is inside its accept()
+// burst when the drain comes, and one check builds that:
 //   - Server.drain() while a burst of connections is being accepted.
 // (An epoll acceptor is woken by the socket, so the checks that lose the
 // number already put it there every time.) Those run on kqueue as well, where
@@ -69,6 +69,8 @@ const lg_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'
 const lg_burst = 64 // connections queued at once; under the listen backlog
 const lg_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'
 
+const lg_stops = &core.Counter{} // on_worker_stop calls
+
 fn lg_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	core.append_str(mut out, lg_ok)
 	return .done
@@ -88,6 +90,9 @@ fn lg_start(backend server.IOBackend, path string) !&vtest.Harness {
 		unix_socket_path: path
 		handler:          lg_handler
 		workers:          4
+		on_worker_stop:   fn (_ voidptr) {
+			stdatomic.add_i64(&lg_stops.n, 1)
+		}
 	})!
 }
 
@@ -170,21 +175,16 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	addr := transport.ip_addr('127.0.0.1', h.port()) or { return error('no address') }
 	connected := C.connect(client, voidptr(&addr.data[0]), addr.len) == 0
 	cpu := cpu_us_while_idle(300)
-	$if macos {
-		// Put the listener back on its number for h.stop() (dup2 closes what took
-		// it): kqueue noticed nothing.
-		assert C.dup2(keep, lfd) == lfd
-	} $else {
-		// The server ended by itself (#470), and left alone what took the number:
-		// closing it works, and a connection still carries a byte each way.
-		assert h.server_ref().shutdown(2000), '${backend}, ${lost}: the server did not end'
-		if lost == .socket {
-			for fd in [lfd, int(other[1])] {
-				assert testkit.fd_write_all(fd, [u8(`y`)], 2000), '${backend}: the server shut down what took the number'
-			}
+	// The server ended by itself (#470; on kqueue it ends here), and left alone
+	// what took the number: closing it works, and a connection still carries a
+	// byte each way.
+	assert h.server_ref().shutdown(2000), '${backend}, ${lost}: the server did not end'
+	if lost == .socket {
+		for fd in [lfd, int(other[1])] {
+			assert testkit.fd_write_all(fd, [u8(`y`)], 2000), '${backend}: the server shut down what took the number'
 		}
-		assert (C.close(lfd) == 0) == (lost != .closed), '${backend}, ${lost}: the server closed what took the number'
 	}
+	assert (C.close(lfd) == 0) == (lost != .closed), '${backend}, ${lost}: the server closed what took the number'
 	C.close(keep)
 	C.close(client)
 	for fd in other {
@@ -196,16 +196,23 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	assert cpu < 60_000, '${backend}, ${lost}: spun once the listener number was lost: ${cpu} us of CPU in 300 ms'
 }
 
-// check_listener_closed_mid_burst has Server.drain() close the listener
-// under an acceptor that is busy accepting: its next accept() then fails with
-// EBADF. Each round queues `lg_burst` connections at once and closes the
+// check_listener_closed_mid_burst calls Server.drain() under an acceptor that
+// is busy accepting. On Windows that closes the listener, and its next accept()
+// then fails. Each round queues `lg_burst` connections at once and closes the
 // listener as soon as the first of them is counted, with the rest still in
 // the backlog. Whether the close lands before the acceptor is through is up
 // to the scheduler (about every other round, measured on the kqueue worker),
 // hence the rounds. Each one is measured on its own: an acceptor that retries
-// spins only until the next server's listener takes the number.
-fn check_listener_closed_mid_burst(backend server.IOBackend) ! {
-	for round in 0 .. 8 {
+// spins only until the next server's listener takes the number. With `by_us` the
+// close is the test's own instead, and a server that notices ends by itself
+// (#470): one of the rounds must.
+fn check_listener_closed_mid_burst(backend server.IOBackend, by_us bool) ! {
+	mut ended := 0
+	for round in 0 .. if by_us { 40 } else { 8 } {
+		if ended > 0 {
+			break
+		}
+		stops := stdatomic.load_i64(&lg_stops.n)
 		mut h := lg_start(backend, '')!
 		lg_serves(h, '')!
 		addr := transport.ip_addr('127.0.0.1', h.port()) or { return error('no address') }
@@ -228,7 +235,14 @@ fn check_listener_closed_mid_burst(backend server.IOBackend) ! {
 		sw = time.new_stopwatch()
 		for stdatomic.load_i64(&srv.active_conns.n) == 0 && sw.elapsed().milliseconds() < 2000 {
 		}
-		h.stop() // Server.drain(): the close, from this thread
+		if by_us {
+			C.close(srv.socket_fd)
+			time.sleep(20 * time.millisecond)
+			if stdatomic.load_i64(&lg_stops.n) > stops {
+				ended++
+			}
+		}
+		h.stop() // Server.drain()
 		for fd in fds {
 			C.close(fd)
 		}
@@ -236,6 +250,7 @@ fn check_listener_closed_mid_burst(backend server.IOBackend) ! {
 		cpu := cpu_us_while_idle(150)
 		assert cpu < 60_000, '${backend}, round ${round}: spun once the listener was closed under a burst: ${cpu} us of CPU in 150 ms'
 	}
+	assert !by_us || ended > 0, 'no server ended by itself once its listener was closed'
 }
 
 fn test_epoll_acceptor_stops_on_shut_down_listener() ! {
@@ -261,12 +276,14 @@ fn test_kqueue_acceptor_stops_when_listener_number_is_lost() ! {
 		check_listener_number_lost(unsafe { server.IOBackend(0) }, .closed)!
 		check_listener_number_lost(unsafe { server.IOBackend(0) }, .file)!
 		check_listener_number_lost(unsafe { server.IOBackend(0) }, .socket)!
+		check_listener_number_lost(unsafe { server.IOBackend(0) }, .fresh)!
 	}
 }
 
 fn test_kqueue_acceptor_stops_when_listener_closes_mid_burst() ! {
 	$if macos {
-		check_listener_closed_mid_burst(unsafe { server.IOBackend(0) })!
+		check_listener_closed_mid_burst(unsafe { server.IOBackend(0) }, false)!
+		check_listener_closed_mid_burst(unsafe { server.IOBackend(0) }, true)!
 	}
 }
 
@@ -280,7 +297,7 @@ fn test_iocp_acceptor_stops_when_listener_number_is_lost() ! {
 
 fn test_iocp_acceptor_stops_when_listener_closes_mid_burst() ! {
 	$if windows {
-		check_listener_closed_mid_burst(.iocp)!
+		check_listener_closed_mid_burst(.iocp, false)!
 	}
 }
 

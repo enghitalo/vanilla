@@ -1,7 +1,7 @@
-// vtest build: linux
+// vtest build: !windows
 // suite: one-at-a-time io_uring
 // A listener is closed by the thread that uses it last (#163, #433): on epoll
-// the server's acceptor, on io_uring and poll the last worker to end its
+// and kqueue the server's acceptor, on io_uring and poll the last worker to end its
 // accept. (The poll checks need -d vanilla_poll.)
 // Server.shutdown() used to shut the listener down and close it from the
 // calling thread, while the server's acceptor could still call accept() on
@@ -46,12 +46,16 @@ import vtest
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.dup2(oldfd int, newfd int) int
 fn C.close(fd int) int
+fn C.fcntl(fd int, cmd int, arg int) int
 fn C.vanilla_write(fd int, buf voidptr, n u64) int
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 
 const lo_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const lo_a = 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\nA'
 const lo_b = 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\nB'
+
+// lo_default is the platform's default backend: epoll, or kqueue.
+const lo_default = unsafe { server.IOBackend(0) }
 
 fn lo_handler_a(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	core.append_str(mut out, lo_a)
@@ -90,8 +94,11 @@ fn lo_path(tag string, uds bool) string {
 }
 
 // lo_target names the file `fd` refers to in this process ('socket:[inode]'),
-// or '' when the number is free.
+// or '' when the number is free. (macOS: 'socket:' for any file.)
 fn lo_target(fd int) string {
+	$if macos {
+		return if C.fcntl(fd, C.F_GETFD, 0) == -1 { '' } else { 'socket:' }
+	}
 	return os.readlink('/proc/self/fd/${fd}') or { '' }
 }
 
@@ -157,11 +164,20 @@ fn lo_start_busy(backend server.IOBackend, path string) !&vtest.Harness {
 	return error('the request did not reach its handler')
 }
 
+// lo_central reports whether the thread in run() accepts.
+fn lo_central(backend server.IOBackend) bool {
+	$if linux {
+		return backend == .epoll
+	}
+	return true
+}
+
 fn check_listener_left_to_acceptor(backend server.IOBackend, uds bool) ! {
 	entered := chan bool{cap: 1}
 	release := chan bool{cap: 1}
 	// The acceptor holds the listener, and waits on it only once this returns:
-	// on epoll the thread in run(), elsewhere the worker.
+	// on epoll and kqueue the thread in run(), elsewhere the worker.
+	central := lo_central(backend)
 	hold := fn [entered, release] () {
 		entered <- true
 		_ := <-release
@@ -176,8 +192,8 @@ fn check_listener_left_to_acceptor(backend server.IOBackend, uds bool) ! {
 		unix_socket_path:   lo_path('held', uds)
 		workers:            1
 		handler:            lo_handler_a
-		make_state:         if backend == .epoll { unsafe { nil } } else { hold_worker }
-		after_server_start: if backend == .epoll { hold } else { unsafe { nil } }
+		make_state:         if central { unsafe { nil } } else { hold_worker }
+		after_server_start: if central { hold } else { unsafe { nil } }
 	})!
 	lfd := srv.socket_fd
 	listener := lo_target(lfd)
@@ -287,13 +303,15 @@ fn check_drain_leaves_listener_to_its_acceptor(backend server.IOBackend) ! {
 	check_listener_left_to_acceptor(backend, true)!
 }
 
-fn test_epoll_drain_leaves_listener_to_its_acceptor() ! {
-	check_drain_leaves_listener_to_its_acceptor(.epoll)!
+fn test_default_drain_leaves_listener_to_its_acceptor() ! {
+	check_drain_leaves_listener_to_its_acceptor(lo_default)!
 }
 
 fn test_iouring_drain_leaves_listener_to_its_acceptor() ! {
-	if vtest.iouring_ready()! {
-		check_drain_leaves_listener_to_its_acceptor(.io_uring)!
+	$if linux {
+		if vtest.iouring_ready()! {
+			check_drain_leaves_listener_to_its_acceptor(.io_uring)!
+		}
 	}
 }
 
@@ -310,13 +328,15 @@ fn check_listener_number_free_when_drain_returns(backend server.IOBackend) ! {
 	}
 }
 
-fn test_epoll_listener_number_free_when_drain_returns() ! {
-	check_listener_number_free_when_drain_returns(.epoll)!
+fn test_default_listener_number_free_when_drain_returns() ! {
+	check_listener_number_free_when_drain_returns(lo_default)!
 }
 
 fn test_iouring_listener_number_free_when_drain_returns() ! {
-	if vtest.iouring_ready()! {
-		check_listener_number_free_when_drain_returns(.io_uring)!
+	$if linux {
+		if vtest.iouring_ready()! {
+			check_listener_number_free_when_drain_returns(.io_uring)!
+		}
 	}
 }
 
@@ -331,13 +351,15 @@ fn check_drain_calls_meanwhile_wait_too(backend server.IOBackend) ! {
 	check_calls_meanwhile(backend, true)!
 }
 
-fn test_epoll_drain_calls_meanwhile_wait_too() ! {
-	check_drain_calls_meanwhile_wait_too(.epoll)!
+fn test_default_drain_calls_meanwhile_wait_too() ! {
+	check_drain_calls_meanwhile_wait_too(lo_default)!
 }
 
 fn test_iouring_drain_calls_meanwhile_wait_too() ! {
-	if vtest.iouring_ready()! {
-		check_drain_calls_meanwhile_wait_too(.io_uring)!
+	$if linux {
+		if vtest.iouring_ready()! {
+			check_drain_calls_meanwhile_wait_too(.io_uring)!
+		}
 	}
 }
 
@@ -349,9 +371,9 @@ fn test_poll_drain_calls_meanwhile_wait_too() ! {
 
 // The path is free as soon as the listener is closed: the server that takes it
 // then must not lose its socket file when the first one's drain ends.
-fn test_epoll_drain_leaves_the_next_servers_path() ! {
+fn test_default_drain_leaves_the_next_servers_path() ! {
 	path := lo_path('next', true)
-	mut a := lo_start_busy(.epoll, path)!
+	mut a := lo_start_busy(lo_default, path)!
 	lfd := a.server_ref().socket_fd
 	srv := a.server_ref()
 	done := chan bool{cap: 1}
@@ -407,13 +429,15 @@ fn check_rolling_restart(backend server.IOBackend) ! {
 	}
 }
 
-fn test_epoll_rolling_restart() ! {
-	check_rolling_restart(.epoll)!
+fn test_default_rolling_restart() ! {
+	check_rolling_restart(lo_default)!
 }
 
 fn test_iouring_rolling_restart() ! {
-	if vtest.iouring_ready()! {
-		check_rolling_restart(.io_uring)!
+	$if linux {
+		if vtest.iouring_ready()! {
+			check_rolling_restart(.io_uring)!
+		}
 	}
 }
 
@@ -450,13 +474,15 @@ fn check_second_drain_leaves_number_alone(backend server.IOBackend) ! {
 	check_second_drain_on(backend, true)!
 }
 
-fn test_epoll_second_drain_leaves_number_alone() ! {
-	check_second_drain_leaves_number_alone(.epoll)!
+fn test_default_second_drain_leaves_number_alone() ! {
+	check_second_drain_leaves_number_alone(lo_default)!
 }
 
 fn test_iouring_second_drain_leaves_number_alone() ! {
-	if vtest.iouring_ready()! {
-		check_second_drain_leaves_number_alone(.io_uring)!
+	$if linux {
+		if vtest.iouring_ready()! {
+			check_second_drain_leaves_number_alone(.io_uring)!
+		}
 	}
 }
 
@@ -496,13 +522,15 @@ fn check_drain_before_run_closes_listener(backend server.IOBackend) ! {
 	assert returned, 'run() after drain() did not return within 2 s'
 }
 
-fn test_epoll_drain_before_run_closes_listener() ! {
-	check_drain_before_run_closes_listener(.epoll)!
+fn test_default_drain_before_run_closes_listener() ! {
+	check_drain_before_run_closes_listener(lo_default)!
 }
 
 fn test_iouring_drain_before_run_closes_listener() ! {
-	if vtest.iouring_ready()! {
-		check_drain_before_run_closes_listener(.io_uring)!
+	$if linux {
+		if vtest.iouring_ready()! {
+			check_drain_before_run_closes_listener(.io_uring)!
+		}
 	}
 }
 
@@ -550,13 +578,15 @@ fn check_stopped_server_takes_no_connection_of_the_next(backend server.IOBackend
 	assert reused > 0, 'no server B got the number of A`s listener: the sequence was not exercised'
 }
 
-fn test_epoll_stopped_server_takes_no_connection_of_the_next() ! {
-	check_stopped_server_takes_no_connection_of_the_next(.epoll)!
+fn test_default_stopped_server_takes_no_connection_of_the_next() ! {
+	check_stopped_server_takes_no_connection_of_the_next(lo_default)!
 }
 
 fn test_iouring_stopped_server_takes_no_connection_of_the_next() ! {
-	if vtest.iouring_ready()! {
-		check_stopped_server_takes_no_connection_of_the_next(.io_uring)!
+	$if linux {
+		if vtest.iouring_ready()! {
+			check_stopped_server_takes_no_connection_of_the_next(.io_uring)!
+		}
 	}
 }
 

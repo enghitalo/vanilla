@@ -59,7 +59,7 @@ fn main() {
 	spawn fn [srv, wake] () {
 		os.fd_read(wake.read_fd, 1) // blocks until SIGTERM / SIGINT
 		if !srv.shutdown(2000) {
-			exit(0) // a held worker, or a backend that cannot end its own
+			exit(0) // a held worker
 		}
 	}()
 
