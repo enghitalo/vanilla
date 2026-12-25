@@ -109,14 +109,28 @@ const iou_stream_body_above = 1024 * 1024
 // owner!=nil check, so it fires exactly once per accepted connection. A
 // connection released while parked (it has no op in flight then, so no path
 // is expected to) gives its park count back first (iou_unpark): the release
-// resets awaiting_fd, and the count would otherwise leak into the drain.
+// resets awaiting_fd, and the count would otherwise leak into the drain. One
+// released in the middle of an upload gives back the count of its held reply.
 @[inline]
 fn iou_release(worker &io_uring.Worker, mut conn io_uring.Connection, active_conns &core.Counter, track bool) {
 	if track && unsafe { conn.owner != nil } {
 		stdatomic.add_i64(&active_conns.n, -1)
 	}
 	iou_unpark(worker, mut conn)
+	if conn.body_drain > 0 {
+		iou_inflight_add(worker, -1) // a reply held for its upload (iou_start_body_drain)
+		conn.body_drain = 0
+	}
 	io_uring.pool_release_from_ptr(worker, mut conn)
+}
+
+// iou_inflight_add moves this worker's in-flight count, which
+// Server.shutdown() waits for.
+@[inline]
+fn iou_inflight_add(worker &io_uring.Worker, n int) {
+	if unsafe { worker.inflight != nil } {
+		stdatomic.add_i64(&worker.inflight.n, n)
+	}
 }
 
 // iou_release_closing releases a connection whose last response has gone out
@@ -365,7 +379,13 @@ fn handle_io_uring_read(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env IouE
 			}
 		} else {
 			// Whole body drained — now send the response prepared from the head.
-			iou_flush_response(worker, mut *conn, limits)
+			// The posted send takes over the count held since the head was
+			// answered; if it cannot be posted, nothing would ever end this
+			// connection, so drop it.
+			if !iou_flush_response(worker, mut *conn, limits) {
+				iou_release(worker, mut *conn, active_conns, track)
+			}
+			iou_inflight_add(worker, -1)
 		}
 		return
 	}

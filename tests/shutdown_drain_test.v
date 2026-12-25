@@ -664,11 +664,37 @@ fn check_shutdown_waits_for_a_streamed_upload(backend server.IOBackend) ! {
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked after the upload was answered'
 }
 
+// The client of an upload that is only half in leaves: the reply held for it
+// (check_shutdown_waits_for_a_streamed_upload) stops holding the drain.
+fn check_abandoned_upload_holds_nothing(backend server.IOBackend) ! {
+	sd_reset_parks()
+	mut h := vtest.start(sd_config(backend))!
+	defer {
+		h.stop()
+	}
+	fd := sd_send(h.port(), sd_up_req)!
+	assert testkit.fd_write_all(fd, []u8{len: sd_up_half, init: `u`}, 3000)
+	time.sleep(100 * time.millisecond) // the worker has read it, and is idle
+	counted := sd_until_inflight(mut h, 1)
+	transport.close_fd(fd)
+	left := sd_until_inflight(mut h, 0)
+	assert counted == 1, '${backend}: a held reply must count as in flight, the sum was ${counted}'
+	assert left == 0, '${backend}: an abandoned upload kept ${left} in-flight count(s)'
+	waited := sd_shutdown(mut h, 4000)
+	assert waited < 1000, '${backend}: shutdown(4000) waited ${waited} ms for a client that had left'
+}
+
 // --- epoll --------------------------------------------------------------------
 
 fn test_epoll_shutdown_waits_for_a_streamed_upload() ! {
 	$if linux {
 		check_shutdown_waits_for_a_streamed_upload(.epoll)!
+	}
+}
+
+fn test_epoll_abandoned_upload_holds_nothing() ! {
+	$if linux {
+		check_abandoned_upload_holds_nothing(.epoll)!
 	}
 }
 
@@ -809,6 +835,24 @@ fn test_iouring_shutdown_waits_for_pipelined_parks() ! {
 			return
 		}
 		check_shutdown_waits_for_pipelined_parks(.io_uring, false)!
+	}
+}
+
+fn test_iouring_shutdown_waits_for_a_streamed_upload() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_shutdown_waits_for_a_streamed_upload(.io_uring)!
+	}
+}
+
+fn test_iouring_abandoned_upload_holds_nothing() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_abandoned_upload_holds_nothing(.io_uring)!
 	}
 }
 

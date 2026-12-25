@@ -733,6 +733,13 @@ fn iou_start_body_drain(mut env IouEnv, mut conn io_uring.Connection, total int,
 	if conn.body_drain < 0 {
 		conn.body_drain = 0
 	}
+	if conn.body_drain > 0 {
+		// The reply waits in response_buffer for the rest of the body: from here
+		// on `body_drain > 0` holds one in-flight count, as a parked request
+		// does, so that Server.shutdown() waits for it (#422). The end of the
+		// body (handle_io_uring_read) or the release (iou_release) returns it.
+		iou_inflight_add(env.worker, 1)
+	}
 	unsafe {
 		conn.read_buf.len = 0 // head + buffered body consumed; reuse buffer to drain
 	}
