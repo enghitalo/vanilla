@@ -48,16 +48,27 @@ fn (l &IouLife) draining() bool {
 	return stdatomic.load_i64(&l.drain.n) != 0
 }
 
-// accepted reports whether fd is a client of this server's, by its local
-// address, or is not open: nothing of a watch's to close.
+// accepted reports whether fd is a client of this server's (a connected stream
+// socket with the listeners' local address), or is not open: nothing of a
+// watch's to close. An application's own socket may have the port too: a UDP
+// one, or another listener.
 fn (l &IouLife) accepted(fd int) bool {
 	mut name := [128]u8{}
 	mut len := u32(128)
 	if C.getsockname(fd, voidptr(&name[0]), &len) != 0 {
 		return C.errno == C.EBADF
 	}
-	return (len == l.listen_len || l.listen_len == 4)
-		&& unsafe { C.memcmp(&name[0], &l.listen_name[0], l.listen_len) } == 0
+	if (len != l.listen_len && l.listen_len != 4)
+		|| unsafe { C.memcmp(&name[0], &l.listen_name[0], l.listen_len) } != 0 {
+		return false
+	}
+	mut kind := i32(0)
+	mut listening := i32(0)
+	mut n := u32(4)
+	C.getsockopt(fd, C.SOL_SOCKET, C.SO_TYPE, &kind, &n)
+	n = 4
+	C.getsockopt(fd, C.SOL_SOCKET, C.SO_ACCEPTCONN, &listening, &n)
+	return kind == C.SOCK_STREAM && listening == 0
 }
 
 // iou_begin takes the listeners for the workers, and makes the eventfds that

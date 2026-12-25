@@ -11,6 +11,8 @@
 //     parked on its own socket and one on a fd of its own are cut, and a client
 //     whose parked request was answered does not hold its worker (Linux);
 //   * parks that all time out at once are cut like a batch of requests;
+//   * a clientless watch on a UDP socket that has the server's port is closed
+//     (Linux);
 //   * a fd that the application closed under a clientless watch, whose number
 //     another worker's client has now: that client's worker closes it (Linux);
 //   * 20 servers, one after another, with such clients: the process has as many
@@ -46,6 +48,8 @@ import vtest
 fn C.close(fd int) int
 fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
+fn C.socket(domain int, typ int, protocol int) int
+fn C.bind(fd int, addr voidptr, len u32) int
 
 const se_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
 const se_workers = 2
@@ -439,6 +443,29 @@ fn se_check_a_watch_on_another_workers_client(uring bool) ! {
 		C.close(fd)
 	}
 	h.stop()
+}
+
+fn test_a_watch_on_the_ports_udp_socket() ! {
+	$if linux {
+		for uring in se_lanes()! {
+			mut st := &SeState{}
+			mut h := vtest.start(se_config(st, uring))!
+			udp := C.socket(C.AF_INET, C.SOCK_DGRAM, 0)
+			mut addr := [16]u8{} // sockaddr_in: 0.0.0.0, the server's port
+			unsafe {
+				*(&u16(&addr[0])) = u16(C.AF_INET)
+			}
+			addr[2], addr[3] = u8(h.port() >> 8), u8(h.port())
+			assert C.bind(udp, voidptr(&addr[0]), 16) == 0
+			stdatomic.store_i64(&st.pair, udp)
+			c := se_client(h, '/watch')!
+			assert testkit.fd_read_until(c, 'ok', 5000).ends_with('ok')
+			assert h.server_ref().shutdown(50)
+			assert !os.exists('/proc/self/fd/${udp}'), 'uring ${uring}: the watched socket is still open'
+			assert se_ended(c)
+			h.stop()
+		}
+	}
 }
 
 fn test_servers_one_after_another_leave_nothing() ! {
