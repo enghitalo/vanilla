@@ -159,6 +159,7 @@ struct IouStranded {
 mut:
 	conn    &io_uring.Connection = unsafe { nil }
 	conn_id u64
+	fd      int
 }
 
 // IouEnv is one worker's async runtime: the watch registry, the async
@@ -356,15 +357,17 @@ fn (mut env IouEnv) iou_retire(ext_fd int) {
 	}
 }
 
-// iou_strand notes conn, if it is parked on ext_fd, for closing. Not at once:
-// a watch call, somewhere under a handler or a continuation, got here.
+// iou_strand notes conn for closing, if it waits on ext_fd. Not at once: a watch
+// call, somewhere under a handler or a continuation, may have got here, and it
+// may be conn's own, which parks once it returns.
 fn (mut env IouEnv) iou_strand(ext_fd int, conn &io_uring.Connection, conn_id u64) {
-	if !iou_serves(conn, conn_id) || conn.awaiting_fd != ext_fd {
+	if !iou_serves(conn, conn_id) {
 		return
 	}
 	env.stranded << IouStranded{
 		conn:    unsafe { conn }
 		conn_id: conn_id
+		fd:      ext_fd
 	}
 	env.deferred = true
 }
@@ -714,11 +717,15 @@ fn iou_retry_pending_polls(mut env IouEnv) {
 @[noinline]
 fn iou_run_deferred(mut env IouEnv, limits Limits, active_conns &core.Counter) {
 	iou_retry_pending_polls(mut env)
+	for env.pending_polls.len > 0 && io_uring.submit(&env.worker.ring) > 0 {
+		iou_retry_pending_polls(mut env) // more than the SQ takes at once
+	}
 	for env.stranded.len > 0 {
 		s := env.stranded.pop()
 		mut conn := s.conn
-		if !iou_serves(conn, s.conn_id) || conn.awaiting_fd < 0 {
-			continue
+		if !iou_serves(conn, s.conn_id) || conn.awaiting_fd != s.fd
+			|| (env.watches[s.fd].active && env.iou_waits(s.fd, conn)) {
+			continue // released since, or it does not wait there, or waits anew
 		}
 		iou_inflight_add(env.worker, 1) // until what it owes is counted by its send
 		iou_unpark(env.worker, mut *conn)

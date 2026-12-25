@@ -49,6 +49,7 @@
 module main
 
 import core
+import os
 import server
 import sync.stdatomic
 import testkit
@@ -134,9 +135,17 @@ fn old_runs() int {
 
 // taken reports whether the accept thread gave number n to a client and
 // registered it in the worker's event loop ep. The fcntl comes first: reading
-// /proc opens a file, which would take n while it is free.
+// /proc opens a file, which would take n while it is free. An io_uring worker
+// has no such loop (ep is -1), and accepts itself: there n is a client's once it
+// is a socket.
 fn taken(n int, ep int) bool {
-	return C.fcntl(n, C.F_GETFD, 0) >= 0 && testkit.loop_has_fd(ep, n)
+	if C.fcntl(n, C.F_GETFD, 0) < 0 {
+		return false
+	}
+	if ep < 0 {
+		return (os.readlink('/proc/self/fd/${n}') or { '' }).starts_with('socket:')
+	}
+	return testkit.loop_has_fd(ep, n)
 }
 
 // closed_fd runs where the app closes fd n: it lets the test connect clients
@@ -677,10 +686,15 @@ fn check_queue_whose_head_closes_the_fd(backend server.IOBackend) {
 }
 
 // A request parked on a pooled fd that another request's handler closes
-// (and holds until a client gets the number): nothing can resume the parked
-// request any more, so its connection is closed, and the client is served.
+// (and, where another thread accepts, holds until a client gets the number):
+// nothing can resume the parked request any more, so its connection is closed,
+// and the client is served.
 fn check_request_parked_on_an_fd_closed_under_it(backend server.IOBackend) {
-	ss_reset(true)
+	mut hold := true
+	$if linux {
+		hold = backend != .io_uring
+	}
+	ss_reset(hold)
 	mut h := start(backend, server.ServerConfig{})
 	defer {
 		h.stop()
@@ -1237,8 +1251,18 @@ fn test_iocp_two_watches_the_second_refused() {
 
 // --- io_uring (Linux) --------------------------------------------------------
 // The cases without a deadline or a client that leaves. This worker is not told
-// that a number names a new file, so only a watch that cannot share the slot (a
-// request-owned or a clientless one) retires what waits there.
+// that a number names a new file: it finds out when it accepts a client under
+// it, or from a watch that cannot share the slot (a request-owned or a
+// clientless one), and retires what waits there.
+
+fn test_iouring_request_parked_on_an_fd_closed_under_it() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_request_parked_on_an_fd_closed_under_it(.io_uring)
+	}
+}
 
 fn test_iouring_head_reopening_its_fd_under_the_same_number() ! {
 	$if linux {

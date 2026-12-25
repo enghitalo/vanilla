@@ -284,6 +284,11 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // wait on has to be persistent. (The io_uring worker takes any other watch
 // there, watch_fd() or watch_fd_background(), for one on a new file under the
 // number, and closes the connections that wait on the old one.)
+// Never close(2) one that is watched: shutdown(2) it, and every watch hears of
+// it. On io_uring the watch holds the file open, so the peer is not told of the
+// close, and the continuation still runs once the file is ready, though the
+// number is closed or another file's by then, unless this worker has given it
+// to a client or to another watch meanwhile.
 // On the epoll and io_uring workers a request that shares the fd with others
 // keeps its turn even if its continuation suspends without watching anything.
 // Once the peer has closed, the fd is ready for good: a continuation that reads
