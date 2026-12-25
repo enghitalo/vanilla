@@ -257,6 +257,47 @@ fn test_poll_completes_only_once_the_fd_is_ready() {
 	}
 }
 
+// A tagged poll says which one completed, and a removed one lets go of its
+// file: the other end of the pipe hears of the close.
+fn test_poll_remove_lets_go_of_the_file() {
+	for flags in setup_flag_sets {
+		mut r := new_test_ring(flags, false) or { continue }
+		p := os.pipe()!
+		assert prepare_tagged_poll(&r, p.read_fd, pollin, 0xfffe)
+		assert prepare_tagged_poll(&r, p.read_fd, pollin, 0xffff)
+		assert submit(&r) == 2
+		C.close(p.read_fd)
+		assert prepare_poll_remove(&r, p.read_fd, 0xfffe)
+		assert submit_and_wait(&r, 2) >= 0
+		mut cqes := unsafe { [4]&Cqe{} }
+		mut n := peek_batch_cqe(&r, &cqes[0], 4)
+		assert n == 2
+		for i in 0 .. 2 {
+			if decode_op_type(cqes[i].user_data) == op_poll {
+				assert decode_ext_fd(cqes[i].user_data) == p.read_fd
+				assert decode_poll_tag(cqes[i].user_data) == 0xfffe
+				assert cqes[i].res == -C.ECANCELED
+			} else {
+				assert decode_op_type(cqes[i].user_data) == op_ignored
+				assert cqes[i].res == 0
+			}
+		}
+		cq_advance(&r, n)
+		// The second poll still holds the read end: a write succeeds, and
+		// completes it.
+		assert C.vanilla_write(p.write_fd, c'x', 1) == 1
+		assert submit_and_wait(&r, 1) >= 0
+		n = peek_batch_cqe(&r, &cqes[0], 4)
+		assert n == 1 && decode_poll_tag(cqes[0].user_data) == 0xffff
+		cq_advance(&r, n)
+		old := unsafe { C.signal(C.SIGPIPE, C.SIG_IGN) }
+		assert C.vanilla_write(p.write_fd, c'x', 1) == -1
+		unsafe { C.signal(C.SIGPIPE, old) }
+		C.close(p.write_fd)
+		queue_exit(&r)
+	}
+}
+
 fn test_submit_and_wait_timeout_returns_etime() {
 	mut r := new_test_ring(0, false) or { return }
 	defer {

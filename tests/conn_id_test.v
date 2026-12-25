@@ -13,9 +13,8 @@
 // one shared fd and resumed from one edge each get their own; and no two
 // connections share an id, across two workers or two servers in one
 // process. The id is 0, unknown, where there is no connection (on_worker_start,
-// a tombstone's run) and on a worker that does not track connections
-// (io_uring here). The same checks run on the epoll worker (Linux) and the
-// kqueue worker (macOS). Takeover is inert under tcc (#173): run with gcc or
+// a tombstone's run). The same checks run on the epoll and io_uring workers
+// (Linux) and the kqueue worker (macOS). Takeover is inert under tcc (#173): run with gcc or
 // clang.
 import server
 import core
@@ -499,7 +498,7 @@ fn check_conn_id_differs_on_a_reused_fd(backend server.IOBackend) ! {
 // a request after all of them. A connection that upgrades keeps its upgrade
 // request's id in its ConnHandler and (push) in its wake fn, .closed
 // included, and it is not the first one's.
-fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park_deadlines bool) ! {
+fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park_deadlines bool, takeover bool) ! {
 	ci_reset()
 	mut h := vtest.start(ci_config(backend, 1, server.Limits{}, false))!
 	defer {
@@ -539,6 +538,9 @@ fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park
 	assert ids[0] != 0, got
 	for id in ids {
 		assert id == ids[0], '${backend}: one connection, two ids: ${got}'
+	}
+	if !takeover {
+		return
 	}
 	$if tinyc {
 		eprintln('[test] takeover is inert under tcc; skipping its half')
@@ -744,19 +746,85 @@ fn check_conn_id_unique_across_servers(backend server.IOBackend) ! {
 	assert servers_of.values().any(it == 3), '${backend}: no fd number was served by both servers: nothing was checked (${servers_of})'
 }
 
-// io_uring does not track connections: the id is 0, unknown, don't cache.
-fn test_iouring_conn_id_is_unknown() ! {
+// An epoll server and an io_uring one in the same process number their
+// connections apart.
+fn check_conn_id_unique_across_backends() ! {
+	$if linux {
+		ci_reset()
+		mut a := vtest.start(ci_config(.epoll, 1, server.Limits{}, false))!
+		defer {
+			a.stop()
+		}
+		mut b := vtest.start(ci_config(.io_uring, 1, server.Limits{}, false))!
+		defer {
+			b.stop()
+		}
+		mut seen := map[u64]bool{}
+		for _ in 0 .. 20 {
+			for port in [a.port(), b.port()] {
+				c := ci_once(port)!
+				assert c.id != 0 && c.id !in seen
+				seen[c.id] = true
+			}
+		}
+	}
+}
+
+// --- io_uring (Linux) --------------------------------------------------------
+// No park deadlines, no takeover, and a parked client that leaves is not
+// noticed, so nothing makes its tombstone.
+
+fn test_iouring_conn_id_is_one_per_keep_alive_connection() ! {
 	$if linux {
 		if !vtest.iouring_ready()! {
 			return
 		}
-		ci_reset()
-		mut h := vtest.start(ci_config(.io_uring, 1, server.Limits{}, false))!
-		defer {
-			h.stop()
+		check_conn_id_is_one_per_keep_alive_connection(.io_uring, false, false)!
+	}
+}
+
+fn test_iouring_conn_id_differs_on_a_reused_fd() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
 		}
-		c := ci_once(h.port())!
-		assert c.id == 0
+		check_conn_id_differs_on_a_reused_fd(.io_uring)!
+	}
+}
+
+fn test_iouring_conn_id_in_queued_runs() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_conn_id_in_queued_runs(.io_uring)!
+	}
+}
+
+fn test_iouring_conn_id_unique_across_workers() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_conn_id_unique_across_workers(.io_uring)!
+	}
+}
+
+fn test_iouring_conn_id_unique_across_servers() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_conn_id_unique_across_servers(.io_uring)!
+	}
+}
+
+fn test_iouring_and_epoll_conn_ids_differ() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_conn_id_unique_across_backends()!
 	}
 }
 
@@ -770,7 +838,7 @@ fn test_epoll_conn_id_differs_on_a_reused_fd() ! {
 
 fn test_epoll_conn_id_is_one_per_keep_alive_connection() ! {
 	$if linux {
-		check_conn_id_is_one_per_keep_alive_connection(.epoll, true)!
+		check_conn_id_is_one_per_keep_alive_connection(.epoll, true, true)!
 	}
 }
 

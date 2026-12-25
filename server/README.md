@@ -24,7 +24,7 @@ per-request allocation.
 | Platform | Backend | Accept model | Notes |
 |---|---|---|---|
 | Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, TLS |
-| Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state` |
+| Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (oneshot `IORING_OP_POLL_ADD`), `make_state`, `on_worker_start` |
 | macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, limits + timeouts, TLS, `core.queue_file` (`sendfile(2)`, plain HTTP) |
 | Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.suspend` watches (sockets only), park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, limits + timeouts, TLS, `core.queue_file` (read a piece at a time) |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, never a default |
@@ -69,7 +69,7 @@ per-request allocation.
   deadline watch is a plain watch.
   `event_loop.watch_fd_background(...)` arms a clientless watch from a handler
   or continuation (fire-and-forget I/O on the worker, e.g. pg_async's
-  CancelRequest; the epoll, kqueue and IOCP workers only, false elsewhere).
+  CancelRequest; every worker but the poll backend's, false there).
 - **Server push** — a taken-over connection (WebSocket, SSE, h2c) can
   `event_loop.subscribe(wake_fn, sub_state)`: it keeps reading its client,
   and its wake fn (a `core.WakeFn`, called on its own worker between client
@@ -106,12 +106,12 @@ per-request allocation.
   headers establish (`Authorization`, cookies): a proxy's pooled connection
   carries many users' requests. It is a field load; each worker takes ids
   from one process-wide counter 65,536 at a time, when a connection's state
-  is made. The epoll, kqueue and IOCP workers (plain HTTP and HTTPS);
-  elsewhere, and where there is no client, it is 0: unknown, don't cache.
+  is made. The epoll, io_uring, kqueue and IOCP workers (plain HTTP and
+  HTTPS); on the poll backend, and where there is no client, it is 0: unknown, don't cache.
 
 `on_worker_start` arms clientless background watches (e.g. a periodic timerfd that
-refreshes per-worker state with no extra thread). Linux/epoll, plain HTTP or
-HTTPS, macOS/kqueue and Windows/IOCP.
+refreshes per-worker state with no extra thread). Linux (epoll, plain HTTP or
+HTTPS, and io_uring), macOS/kqueue and Windows/IOCP.
 
 ## Minimal server
 

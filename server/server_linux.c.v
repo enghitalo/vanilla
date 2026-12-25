@@ -6,7 +6,7 @@ import server.backend_epoll
 // IOBackend selects the event loop a Server runs on Linux
 // (ServerConfig.io_multiplexing).
 pub enum IOBackend {
-	epoll    = 0 // the default: an acceptor + one epoll loop per worker; the only one with TLS, push and on_worker_start
+	epoll    = 0 // the default: an acceptor + one epoll loop per worker; the only one with TLS, takeover, push and park deadlines
 	io_uring = 1 // one shared-nothing ring + SO_REUSEPORT listener per worker; iou_backend_available() says if it can run
 	// The pure-POSIX poll(2) portability floor (QNX/VxWorks tier). Compiled
 	// on Linux ONLY under `-d vanilla_poll` (new_server rejects it otherwise)

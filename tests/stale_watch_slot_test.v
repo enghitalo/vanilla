@@ -1234,3 +1234,44 @@ fn test_iocp_two_watches_the_second_refused() {
 		check_two_watches_the_second_refused(.iocp)
 	}
 }
+
+// --- io_uring (Linux) --------------------------------------------------------
+// The cases without a deadline or a client that leaves. This worker is not told
+// that a number names a new file, so only a watch that cannot share the slot (a
+// request-owned or a clientless one) retires what waits there.
+
+fn test_iouring_head_reopening_its_fd_under_the_same_number() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_head_reopening_its_fd_under_the_same_number(.io_uring)
+	}
+}
+
+fn test_iouring_background_watch_on_the_number_a_resumed_request_closed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_background_watch_on_the_number_a_resumed_request_closed(.io_uring)
+	}
+}
+
+fn test_iouring_background_watch_on_the_number_a_queued_request_closed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_background_watch_on_the_number_a_queued_request_closed(.io_uring)
+	}
+}
+
+fn test_iouring_two_watches_the_second_refused() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_two_watches_the_second_refused(.io_uring)
+	}
+}

@@ -228,8 +228,8 @@ pub mut:
 // clientless or background watch), the call is a tombstone's run (it drains
 // a reply no request waits for any more, after its client left or its park
 // timed out; its client_fd may be another connection's by now), or the
-// backend does not track connections. The epoll, kqueue and IOCP workers do,
-// plain HTTP and HTTPS alike; io_uring and poll always give 0.
+// backend does not track connections. The epoll, io_uring, kqueue and IOCP
+// workers do, plain HTTP and HTTPS alike; poll always gives 0.
 @[inline]
 pub fn (event_loop &EventLoop) conn_id() u64 {
 	return event_loop.conn_id
@@ -401,7 +401,7 @@ pub fn (event_loop &EventLoop) orphaned() bool {
 // .suspend to keep watching; .done/.close and the runtime detaches AND closes
 // the fd. Fire-and-forget I/O tied to the worker, e.g. pg_async's
 // CancelRequest. Returns false, arming nothing, where the worker cannot run
-// clientless watches (every backend but the epoll, kqueue and IOCP workers):
+// clientless watches (the poll backend):
 // the fd is then still the caller's to close. False too for a fd below 0, which
 // is no watch on any backend (see watch_fd).
 pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) bool {
@@ -460,14 +460,14 @@ pub fn reject_register(mut event_loop EventLoop, ext_fd int, interest WatchInter
 //     fd busy-spins. (A timerfd never hangs up, so a refresh watch can ignore it.)
 //
 // The background watch shares the worker's event loop with normal request
-// handling. The epoll, kqueue and IOCP workers only.
+// handling. The epoll, io_uring, kqueue and IOCP workers.
 pub type WorkerStartFn = fn (worker_state voidptr, mut event_loop EventLoop)
 
 // AfterStartFn runs ONCE, on the main thread, the moment the server is accepting
 // connections — every listener is bound + listening and the worker threads are
 // spawned — right before run() blocks in its accept/idle loop. Unlike
-// WorkerStartFn (which is per-worker, on the worker thread, epoll, kqueue and
-// IOCP only), this is a single process-level lifecycle hook and works on EVERY
+// WorkerStartFn (which is per-worker, on the worker thread, and not run by the
+// poll backend), this is a single process-level lifecycle hook and works on EVERY
 // backend.
 //
 // It takes no arguments: it is the "server is up" signal. Use it to log

@@ -50,7 +50,7 @@ pub mut:
 	// Optional per-worker state; see ServerConfig. make_state runs once per worker
 	// thread, its result reaches every handler call as the worker_state parameter.
 	make_state fn () voidptr = unsafe { nil }
-	// on_worker_start runs once per epoll, kqueue or IOCP worker
+	// on_worker_start runs once per epoll, io_uring, kqueue or IOCP worker
 	// (ServerConfig.on_worker_start).
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// Runs ONCE on the main thread the instant the server is accepting (all
@@ -265,8 +265,9 @@ pub:
 	make_state fn () voidptr = unsafe { nil }
 	// on_worker_start runs once per worker (after make_state, before the loop) to
 	// arm CLIENTLESS background watches — e.g. a periodic timerfd that refreshes
-	// per-worker state with no shared state and no extra thread. Linux/epoll
-	// (with or without TLS), macOS/kqueue and Windows/IOCP. See core.WorkerStartFn.
+	// per-worker state with no shared state and no extra thread. Linux (epoll,
+	// with or without TLS, and io_uring), macOS/kqueue and Windows/IOCP. See
+	// core.WorkerStartFn.
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// after_server_start runs ONCE on the main thread the moment the server is
 	// accepting connections (all listeners bound + listening, workers spawned),
@@ -329,17 +330,17 @@ pub fn new_server(config ServerConfig) !Server {
 		return error('provide a handler')
 	}
 	// on_worker_start arms clientless background watches on the epoll worker's
-	// reactor, the kqueue worker's and the IOCP worker's (plain HTTP or HTTPS);
-	// no other backend runs it.
+	// reactor, the io_uring, the kqueue and the IOCP worker's (plain HTTP or
+	// HTTPS); the poll backend does not run it.
 	if config.on_worker_start != unsafe { nil } {
 		$if linux {
-			if config.io_multiplexing != .epoll {
-				return error('on_worker_start requires the epoll backend')
+			if config.io_multiplexing == .poll {
+				return error('on_worker_start requires the epoll or the io_uring backend')
 			}
 		} $else $if darwin || windows {
 			// kqueue or IOCP, the only backend here (checked below), runs it.
 		} $else {
-			return error('on_worker_start is only supported on the Linux epoll, macOS kqueue and Windows IOCP backends')
+			return error('on_worker_start is only supported on the Linux epoll and io_uring, macOS kqueue and Windows IOCP backends')
 		}
 	}
 

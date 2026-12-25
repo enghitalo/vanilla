@@ -16,8 +16,8 @@ watch**, a watch armed from `on_worker_start` that no request parks on.
 v -prod run examples/async_date_timerfd
 ```
 
-It listens on `:8097` (fixed in [main.v](main.v)) with the epoll backend, the
-only one that runs `on_worker_start`, so it is Linux-only. Every method and
+It listens on `:8097` (fixed in [main.v](main.v)) with the epoll backend. The
+timer is a timerfd, so it is Linux-only. Every method and
 path gets the same reply:
 
 ```sh
