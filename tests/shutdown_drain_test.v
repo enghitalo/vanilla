@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // Server.drain(grace_ms) drains requests PARKED on a watch (.suspend) — a
 // DB query, a timer, an upstream call — not only the ones running at that
 // instant (issue #187). Before the fix, epoll held the in-flight count only

@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // End-to-end coverage for issue #185: a chunked request with a trailer section
 // is answered with the DEFAULT Limits (no read timeout, so the old framer, which
 // never framed past a trailer, left it unanswered forever), and a malformed

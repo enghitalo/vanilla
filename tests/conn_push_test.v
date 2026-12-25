@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // Server push (vanilla#230) on the epoll worker (Linux) and the kqueue worker
 // (macOS), the same checks on both: a taken-over
 // connection subscribes (event_loop.subscribe) and is woken by posts from any

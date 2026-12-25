@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // Behavioural end-to-end tests for the connection state machine, run against
 // EVERY backend: HTTP/1.1 pipelining, request framing across TCP segments,
 // max_connections, read timeout, connection reaping (a silent connect, an idle

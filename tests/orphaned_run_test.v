@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // A continuation can tell that it runs as a tombstone (vanilla#349). When a
 // client leaves while its request is parked on a caller-owned fd
 // (watch_fd_persistent*), or the park times out first, the epoll, kqueue and

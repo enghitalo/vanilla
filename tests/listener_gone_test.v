@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // Once its listener is gone, an acceptor must stop, not retry (#163).
 // Server.drain() shut the listener down, then closed it, from another
 // thread (on epoll the acceptor closes it now: tests/listener_owner_test.v;

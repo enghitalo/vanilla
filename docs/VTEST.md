@@ -210,6 +210,100 @@ Server-side change in `new_server` (cold path only):
    A "backstop" `read_timeout_ms` stays safe when the script sends all its
    bytes at once and never idles.
 
+## Running many files: `v run suite`
+
+`v test tests/` compiles a program per file and runs them one after the other.
+[`suite/`](../suite/main.v) compiles one program with every file in it, and runs
+it once per file, each in a process of its own, several at a time:
+
+```sh
+v run suite tests/
+v run suite -j 4 -seed 7 tests/uds_test.v tests/late_detach_test.v -- -cc gcc -d vanilla_tls
+```
+
+A process per file keeps what a file does to itself (globals, signals, fds,
+threads that outlive a test) out of the next one. What is outside the process
+is still shared, so the runner looks for what one file does to another:
+
+- The order is random. The last line of a round has its seed, and `-seed`
+  repeats it.
+- A file that fails runs again, alone. The round is red either way; the second
+  run only tells whether the file is wrong by itself or needs company (another
+  file, or the load) to fail.
+- A file fails when it leaves a process running, or files in its `TMPDIR`,
+  which is a folder of its own.
+- A file has 60 seconds (`-timeout`). The runner then kills it with all it
+  started, and shows the test it was in. A process that left the file's group
+  (`setsid`) escapes this, and the check for processes left behind.
+
+A file that does not compile with the others gets a program of its own, and fails
+if it does not compile there either; the others run. A
+line of a test's output that says it skipped something is shown even when the
+file passes.
+
+What a file needs, it says at its top, under its `// vtest build:` line:
+
+| Line | Meaning |
+| --- | --- |
+| `// suite: one-at-a-time <name>` | never at the same time as another file with the same name, in any round of this user on this machine |
+| `// suite: exclusive` | after all the others, with nothing else of the round running |
+| `// suite: separate` | a program of its own, for a file that cannot share one: C definitions that clash, or a `const` whose value does something (the constants of every file are set in every process) |
+| `// suite: timeout <seconds>` | more, or less, than `-timeout` |
+
+Some files get a program of their own without asking, the same one that `v test`
+makes: those of a module other than `main`, or with other sources beside them (the
+test of an example), and those with something only V's own test program does
+(`before_each`, `init()`, `// vtest vflags:`, a test function inside a `$if`).
+`v test` is as good for those.
+
+What differs from `v test`:
+
+- The first failed `assert` ends the file: its other tests do not run, nor does
+  `testsuite_end`.
+- `-prod` is refused: V drops the asserts of a `-prod` program that `v test` did
+  not build, so nothing could fail. Use `-- -cflags -O2`.
+- A file is a module of its own: `typeof(x).name` and `@MOD` say so.
+- `// vtest build:` knows systems and `-d` names, and refuses the rest (`gcc`,
+  `amd64`). `// vtest retry:` and `// vtest flaky:` do nothing.
+- A file for one architecture or backend (`foo_test.amd64.v`) is shown as
+  skipped: leave it to `v test`.
+
+### In your project
+
+Nothing to copy: run it from the folder of your `v.mod`, with vanilla installed.
+
+```sh
+v run ~/.vmodules/enghitalo/vanilla/suite -before tests/db_up.sh -after tests/db_down.sh tests/
+```
+
+`-before` and `-after` are your part, run around each file. Both get
+`SUITE_NAME` (`tests/orders` for `tests/orders_test.v`), and each `KEY=value`
+line that `-before` prints becomes a variable of the test and of `-after`. They
+have the time of a file each, and a round ended by a signal does not run
+`-after`. What they leave running is theirs to end. A
+database per file, copied from a template that has the migrations:
+
+```sh
+# tests/db_up.sh
+db=t_$(echo "$SUITE_NAME" | tr / _)_$$
+createdb --template=app_template "$db" >&2
+echo "DATABASE=$db"
+
+# tests/db_down.sh
+dropdb --force "$DATABASE"
+```
+
+When only this round uses what a `one-at-a-time` name stands for, as on a CI
+machine, `-free <name>` lets those files run together.
+
+Start with the files as they are. Two that fight over something show up as
+"passes alone": give each its own copy of it, or, if there is only one, the same
+`one-at-a-time` name.
+
+The generated sources go to `.suite/` beside your `v.mod`, which ignores itself
+in git; `-keep` leaves them there to read. The runner needs flock and process
+groups, so it does not run on Windows.
+
 ## Migration plan (each step = one commit, `v test .` green)
 
 1. `docs/VTEST.md` (this file).
