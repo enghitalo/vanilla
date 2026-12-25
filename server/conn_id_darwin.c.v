@@ -38,6 +38,7 @@ fn (mut w KqWorker) take_conn_id() u64 {
 const kq_conn_hooks = core.ConnHooks{
 	subscribe:  kq_subscribe_conn
 	wake_after: kq_wake_after_conn
+	watch:      kq_watch_stream
 }
 
 // conn_loop is the EventLoop a handler, ConnHandler, continuation or wake fn

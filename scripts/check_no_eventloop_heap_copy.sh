@@ -66,6 +66,8 @@ kqueue_locals=(
     server__KqWorker__deliver_wake:el
     server__KqWorker__notify_closed:el
     server__KqWorker__run_background:bg_loop
+    server__KqWorker__call_wait:el
+    server__KqWorker__run_dead_wait:el
     server__KqWorker__start_background:startup_loop
 )
 # The IOCP worker's, in the C generated for Windows.

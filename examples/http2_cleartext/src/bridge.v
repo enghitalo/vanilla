@@ -120,7 +120,7 @@ fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 	match event_loop.reason() {
 		.shutdown {
 			bridge.conn.goaway(mut out, .no_error)
-			// .suspend: the drain waits for the streams still open (epoll).
+			// .suspend: the drain waits for the streams still open.
 			return if bridge.finished() { core.Step.close } else { core.Step.suspend }
 		}
 		.closed {

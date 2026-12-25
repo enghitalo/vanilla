@@ -258,6 +258,11 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/takeover_test.v server/takeover_darwin_test.v
+      # #141: watch_fd_stream, and the drain that waits for a connection.
+      - name: Waits that do not park their connection on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/stream_watch_test.v tests/shutdown_subscribed_test.v
       # The park deadline suite runs under tcc (backend-behaviors), where its
       # takeover check skips. The takeover checks of backend_behaviors,
       # close_flush and epoll_timeouts run with clang in the file hand-off job.

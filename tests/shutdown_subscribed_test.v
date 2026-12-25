@@ -151,3 +151,9 @@ fn test_epoll_shutdown_of_a_subscribed_connection() ! {
 		ss_all(.epoll)!
 	}
 }
+
+fn test_kqueue_shutdown_of_a_subscribed_connection() ! {
+	$if macos {
+		ss_all(.kqueue)!
+	}
+}
