@@ -130,10 +130,11 @@ fn iou_park_wait_ns(w &io_uring.Worker) u64 {
 	return if at > now { at - now } else { u64(0) }
 }
 
-// iou_fire_timers times out every park whose deadline is due at `now`,
+// iou_fire_timers times out every park whose deadline is due,
 // earliest first. What they re-arm is due later, so the loop ends.
-@[direct_array_access]
-fn iou_fire_timers(mut env IouEnv, now u64, limits Limits, active_conns &core.Counter) {
+@[direct_array_access; noinline]
+fn iou_fire_timers(mut env IouEnv, limits Limits, active_conns &core.Counter) {
+	now := time.sys_mono_now()
 	for env.worker.timers.len > 0 && env.worker.timers[0].at <= now {
 		mut conn := env.worker.timers[0].conn
 		iou_on_park_timeout(mut env, mut *conn, limits, active_conns)

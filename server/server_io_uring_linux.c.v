@@ -752,6 +752,23 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 	io_uring_worker_loop(worker, mut env, limits, active_conns, ring_entries)
 }
 
+// iou_timed_wait is the worker's submit-and-wait when a deadline bounds it: the
+// next scan, `wait_ns` from now, or the earliest park deadline. `ts` has to
+// outlive it (io_uring.submit_and_wait_timeout).
+@[noinline]
+fn iou_timed_wait(worker &io_uring.Worker, mut ts io_uring.KernelTimespec, wait_ns u64) int {
+	mut ns := wait_ns
+	if worker.timers.len > 0 {
+		park := iou_park_wait_ns(worker)
+		if park < ns {
+			ns = park
+		}
+	}
+	ts.tv_sec = i64(ns / 1_000_000_000)
+	ts.tv_nsec = i64(ns % 1_000_000_000)
+	return io_uring.submit_and_wait_timeout(&worker.ring, 1, &ts)
+}
+
 @[direct_array_access]
 fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, active_conns &core.Counter, ring_entries u32) {
 	io_uring.prepare_accept(&worker.ring, worker.socket_fd, worker.use_multishot)
@@ -797,21 +814,11 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 		// -ETIME). free_top counts free pool slots, so a full stack means none is
 		// live.
 		// An armed park deadline bounds the wait likewise.
-		mut ret := 0
 		scanning := sweep_on && worker.free_top < worker.conns.len
-		if scanning || worker.timers.len > 0 {
-			mut ns := if scanning { wait_ns } else { max_u64 }
-			if worker.timers.len > 0 {
-				park := iou_park_wait_ns(worker)
-				if park < ns {
-					ns = park
-				}
-			}
-			ts.tv_sec = i64(ns / 1_000_000_000)
-			ts.tv_nsec = i64(ns % 1_000_000_000)
-			ret = io_uring.submit_and_wait_timeout(&worker.ring, 1, &ts)
+		ret := if scanning || worker.timers.len > 0 {
+			iou_timed_wait(worker, mut ts, if scanning { wait_ns } else { max_u64 })
 		} else {
-			ret = io_uring.submit_and_wait(&worker.ring, 1)
+			io_uring.submit_and_wait(&worker.ring, 1)
 		}
 		if ret < 0 {
 			if ret == -C.EINTR || ret == -C.ETIME {
@@ -853,7 +860,7 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 		// Then the parks whose deadline has passed: a fd that became ready in
 		// this batch came first.
 		if worker.timers.len > 0 {
-			iou_fire_timers(mut env, time.sys_mono_now(), limits, active_conns)
+			iou_fire_timers(mut env, limits, active_conns)
 		}
 		// Re-queue watch polls that hit a momentarily-full SQ during the drain —
 		// the submit at the top of the next iteration flushes them. A park is
