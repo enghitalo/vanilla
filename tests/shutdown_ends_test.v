@@ -394,12 +394,14 @@ fn test_a_watch_on_another_workers_client() ! {
 }
 
 fn se_check_a_watch_on_another_workers_client(uring bool) ! {
-	mut st := &SeState{}
+	mut st := &SeState{
+		hold: 1
+	}
 	mut h := vtest.start(se_config(st, uring))!
 	mut peers := []int{}
 	mut clients := []int{}
 	mut taken := 0
-	for _ in 0 .. 8 {
+	for _ in 0 .. 16 {
 		asker := se_client(h, '/')!
 		assert testkit.fd_read_until(asker, 'ok', 5000).ends_with('ok')
 		clients << asker
@@ -420,8 +422,13 @@ fn se_check_a_watch_on_another_workers_client(uring bool) ! {
 			taken++
 		}
 	}
+	// One worker is held, and the other ends first, with its watches.
+	clients << se_client(h, '/hold')!
+	assert se_wait(&st.entered, 1)
+	assert !h.server_ref().shutdown(50)
+	stdatomic.store_i64(&st.hold, 0)
 	sw := time.new_stopwatch()
-	assert h.server_ref().shutdown(50), 'uring ${uring}: shutdown() gave false'
+	assert h.server_ref().shutdown(1000), 'uring ${uring}: shutdown() gave false'
 	took := sw.elapsed().milliseconds()
 	assert taken > 0, 'uring ${uring}: no client got a closed number'
 	assert took < 450, 'uring ${uring}: ${took} ms to end the workers'
@@ -566,7 +573,13 @@ fn se_check_a_batch_of_slow_requests_is_cut(uring bool, path string) ! {
 	}
 	stdatomic.store_i64(&st.hold, 0)
 	if path == '/late' {
+		// Held until every deadline has passed, so they are all due at once.
 		assert se_wait(&st.entered, 101)
+		stdatomic.store_i64(&st.hold, 1)
+		fds << se_client(h, '/hold')!
+		assert se_wait(&st.entered, 102)
+		time.sleep(300 * time.millisecond)
+		stdatomic.store_i64(&st.hold, 0)
 		assert se_wait(&st.ticks, 1)
 	}
 	gave := h.server_ref().shutdown(100)
