@@ -76,6 +76,13 @@ jobs:
         run: |
           v -cc gcc -no-parallel test http2/
           v -cc gcc -no-parallel test examples/http2_cleartext/src
+      # -gc none frees nothing, so state allocated per connection shows as heap
+      # growth: churn_test.v opens and closes 2000 connections (#269), and
+      # measures only in this build.
+      - name: Connection churn allocates nothing (-gc none)
+        shell: bash
+        run: |
+          v -gc none -cc gcc -no-parallel test examples/http2_cleartext/src
       - name: Install h2spec
         shell: bash
         run: |

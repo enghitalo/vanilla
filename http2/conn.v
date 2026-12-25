@@ -31,12 +31,13 @@ import core
 // Http2Request is one complete request: decoded header list (pseudo-headers
 // like :method/:path included, in wire order) plus the reassembled body. Both
 // live in the stream's pooled storage: valid until the response ends the
-// stream, so copy anything that must outlive it.
+// stream, or until the next consume, which may read the client's reset of it.
+// Copy anything that must outlive that.
 pub struct Http2Request {
 pub:
-	stream_id u32
-	headers   []HeaderField
-	body      []u8
+	stream_id u32           // the stream to answer on
+	headers   []HeaderField // pseudo-headers first, then the regular fields, as sent
+	body      []u8          // the DATA payloads, reassembled
 }
 
 // max_concurrent_streams is advertised in the server preface SETTINGS and
@@ -116,6 +117,30 @@ mut:
 	init_send_window i64 = i64(default_window_size)
 	conn_send_window i64 = i64(default_window_size)
 	conn_recv_window i64 = i64(default_window_size)
+	// a GOAWAY went out (goaway): the last stream it named
+	goaway_sent bool
+	goaway_last u32
+	// a stream was retired during this consume (drop_retired)
+	retired bool
+}
+
+// kept_buffer_bytes is the capacity a pooled connection's buffer keeps from
+// one connection to the next (clear_buffer).
+const kept_buffer_bytes = 16 * 1024
+
+// clear_buffer empties buf for the next connection. It keeps its capacity,
+// unless a large message grew it past kept_buffer_bytes: a pooled state would
+// otherwise hold the largest body it has ever seen for good. The buffer then
+// frees each block it outgrows (.noslices), which V otherwise leaves to the
+// collector: under -gc none, every large message would leak its growth. So
+// nothing may view buf across an append.
+pub fn clear_buffer(mut buf []u8) {
+	if buf.cap > kept_buffer_bytes {
+		unsafe { buf.free() }
+		buf = []u8{}
+	}
+	buf.clear()
+	unsafe { buf.flags.set(.noslices) }
 }
 
 // new_server_conn returns a fresh connection state (heap — it must outlive
@@ -128,22 +153,116 @@ pub fn new_server_conn() &ServerConn {
 	}
 }
 
+// reset returns the connection state to what new_server_conn gives, for a new
+// connection, keeping the buffers it grew (the large ones aside, see
+// clear_buffer): the stream table, the retired StreamStates and their
+// buffers, the HPACK decoder's table and arena, the header-block scratch. A
+// server that keeps ServerConns in a per-worker pool (#269) resets one when
+// its connection closes, so a connection allocates nothing once the pool is
+// warm. Open streams are retired too: whatever referenced their headers and
+// bodies is gone with the old connection.
+pub fn (mut c ServerConn) reset() {
+	c.streams.ids_into(mut c.iter_ids)
+	for id in c.iter_ids {
+		c.release_stream(id)
+	}
+	c.iter_ids.clear()
+	for i in 0 .. c.free_streams.len {
+		mut s := c.free_streams[i]
+		clear_buffer(mut s.body)
+		clear_buffer(mut s.pending)
+		clear_buffer(mut s.trailers)
+		clear_buffer(mut s.hdr_bytes)
+		clear_fields(mut s.headers)
+	}
+	c.dec.reset()
+	c.preface_seen = false
+	c.last_stream = 0
+	clear_fields(mut c.scratch_fields)
+	c.hdr_expecting = false
+	c.hdr_stream = 0
+	c.hdr_end_stream = false
+	c.hdr_refused = false
+	c.hdr_trailers = false
+	c.hdr_malformed = false
+	clear_buffer(mut c.hdr_block)
+	c.peer_max_frame = default_max_frame_size
+	c.init_send_window = i64(default_window_size)
+	c.conn_send_window = i64(default_window_size)
+	c.conn_recv_window = i64(default_window_size)
+	c.goaway_sent = false
+	c.goaway_last = 0
+	c.retired = false
+}
+
+// clear_fields is clear_buffer for a list of header fields.
+fn clear_fields(mut fields []HeaderField) {
+	if fields.cap * int(sizeof(HeaderField)) > kept_buffer_bytes {
+		unsafe { fields.free() }
+		fields = []HeaderField{}
+	}
+	fields.clear()
+	unsafe { fields.flags.set(.noslices) }
+}
+
+// goaway appends a GOAWAY naming the last stream this connection processes:
+// the newest the client had opened when the first one was sent. A later
+// GOAWAY repeats it, since the client may be retrying the streams above it
+// elsewhere already (RFC 9113 §6.8). The connection goes on serving; see
+// going_away and refuses for a graceful end.
+pub fn (mut c ServerConn) goaway(mut out []u8, code ErrorCode) {
+	if !c.goaway_sent {
+		c.goaway_sent = true
+		c.goaway_last = c.last_stream
+	}
+	write_goaway(mut out, c.goaway_last, code)
+}
+
+// going_away reports whether a GOAWAY went out on this connection.
+pub fn (c &ServerConn) going_away() bool {
+	return c.goaway_sent
+}
+
+// refuses reports whether the GOAWAY told the client that stream_id would not
+// be processed: a request that crossed it on the wire, to be refused.
+pub fn (c &ServerConn) refuses(stream_id u32) bool {
+	return c.goaway_sent && stream_id > c.goaway_last
+}
+
+// open_streams is how many streams still await the end of their request or of
+// their response: one parked on flow control counts, and so does one whose
+// header block is still arriving. A malformed one, already reset, does not:
+// its client may never send anything on it again. Walks the stream table.
+pub fn (c &ServerConn) open_streams() int {
+	mut n := if c.hdr_expecting && !c.hdr_trailers { 1 } else { 0 }
+	for i in 0 .. stream_slots {
+		if c.streams.ids[i] != 0 && !c.streams.vals[i].rejected {
+			n++
+		}
+	}
+	return n
+}
+
 // write_server_preface appends the server connection preface — the SETTINGS
 // frame RFC 9113 §3.4 requires as the server's first bytes. The upgrade
 // handler appends this as its "switching response" when queueing the
 // takeover, so it is flushed before any client frame is answered.
 pub fn (mut c ServerConn) write_server_preface(mut out []u8) {
-	write_settings(mut out, [
-		Setting{
-			id:  setting_max_concurrent_streams
-			val: u32(max_concurrent_streams)
-		},
-		Setting{
-			id:  setting_header_table_size
-			val: u32(hpack_default_table_size)
-		},
-	])
+	write_settings(mut out, server_settings)
 }
+
+// server_settings is what the server preface announces. A const, built once:
+// an array literal at the call site allocated it again for every connection.
+const server_settings = [
+	Setting{
+		id:  setting_max_concurrent_streams
+		val: u32(max_concurrent_streams)
+	},
+	Setting{
+		id:  setting_header_table_size
+		val: u32(hpack_default_table_size)
+	},
+]
 
 // consume processes as many complete frames as `buf` holds. Completed
 // requests are appended to `reqs`; protocol-mandated replies (SETTINGS ack,
@@ -151,6 +270,33 @@ pub fn (mut c ServerConn) write_server_preface(mut out []u8) {
 // Returns the bytes consumed and whether the connection must close (GOAWAY
 // written or received) — a ConnHandler maps that straight to .done/.close.
 pub fn (mut c ServerConn) consume(buf []u8, mut out []u8, mut reqs []Http2Request) (int, bool) {
+	first := reqs.len
+	c.retired = false
+	consumed, closing := c.consume_frames(buf, mut out, mut reqs)
+	if c.retired && reqs.len > first {
+		c.drop_retired(mut reqs, first)
+	}
+	return consumed, closing
+}
+
+// drop_retired takes out of reqs[first..] the requests whose stream ended
+// after they completed, in the same burst (the client reset it). Nobody waits
+// for their answer, and their headers and body may be another stream's by
+// now: a retired StreamState goes to the next stream that opens.
+fn (c &ServerConn) drop_retired(mut reqs []Http2Request, first int) {
+	mut kept := first
+	for i in first .. reqs.len {
+		if c.streams.has(reqs[i].stream_id) {
+			reqs[kept] = reqs[i]
+			kept++
+		}
+	}
+	unsafe {
+		reqs.len = kept
+	}
+}
+
+fn (mut c ServerConn) consume_frames(buf []u8, mut out []u8, mut reqs []Http2Request) (int, bool) {
 	mut consumed := 0
 	if !c.preface_seen {
 		if buf.len < preface_tail.len {
@@ -158,7 +304,7 @@ pub fn (mut c ServerConn) consume(buf []u8, mut out []u8, mut reqs []Http2Reques
 		}
 		for i in 0 .. preface_tail.len {
 			if buf[i] != preface_tail[i] {
-				write_goaway(mut out, 0, .protocol_error)
+				c.goaway(mut out, .protocol_error)
 				return consumed, true
 			}
 		}
@@ -171,13 +317,13 @@ pub fn (mut c ServerConn) consume(buf []u8, mut out []u8, mut reqs []Http2Reques
 			break
 		}
 		fh := parse_frame_header(unsafe { (&buf[consumed]).vbytes(rest) }) or {
-			write_goaway(mut out, c.last_stream, .internal_error)
+			c.goaway(mut out, .internal_error)
 			return consumed, true
 		}
 		if int(fh.length) > default_max_frame_size {
 			// We never raise SETTINGS_MAX_FRAME_SIZE, so a bigger frame is a
 			// peer error (§4.2) — and the ceiling on buffering one frame.
-			write_goaway(mut out, c.last_stream, .frame_size_error)
+			c.goaway(mut out, .frame_size_error)
 			return consumed, true
 		}
 		total := frame_header_len + int(fh.length)
@@ -193,7 +339,7 @@ pub fn (mut c ServerConn) consume(buf []u8, mut out []u8, mut reqs []Http2Reques
 			if c.hdr_expecting {
 				// A header block must be a contiguous frame sequence — even
 				// unknown frame types cannot interleave (§4.3).
-				write_goaway(mut out, c.last_stream, .protocol_error)
+				c.goaway(mut out, .protocol_error)
 				return consumed, true
 			}
 			consumed += total // unknown frame types MUST be ignored (§4.1)
@@ -202,7 +348,7 @@ pub fn (mut c ServerConn) consume(buf []u8, mut out []u8, mut reqs []Http2Reques
 		code := c.frame(fh, payload, mut out, mut reqs)
 		consumed += total
 		if code != .no_error {
-			write_goaway(mut out, c.last_stream, code)
+			c.goaway(mut out, code)
 			return consumed, true
 		}
 	}
@@ -407,6 +553,7 @@ fn (mut c ServerConn) release_stream(stream_id u32) {
 		s.pending.clear()
 		s.trailers.clear()
 		c.free_streams << s
+		c.retired = true
 	}
 	c.streams.remove(stream_id)
 }
@@ -463,14 +610,19 @@ fn (mut c ServerConn) finish_header_block(mut out []u8, mut reqs []Http2Request)
 // hdr_bytes, sized before the first copy so it never reallocates under the
 // fields pointing into it, and each field is re-pointed at its copy. Both
 // buffers are retained across the pooled StreamState's lives, so this
-// allocates nothing in steady state.
+// allocates nothing in steady state, and frees what it outgrows.
 fn (mut s StreamState) store_headers(fields []HeaderField) {
 	mut total := 0
 	for f in fields {
 		total += f.name.len + f.value.len
 	}
 	if s.hdr_bytes.cap < total {
+		unsafe { s.hdr_bytes.free() }
 		s.hdr_bytes = []u8{cap: total}
+	}
+	if s.headers.cap < fields.len {
+		unsafe { s.headers.free() }
+		s.headers = []HeaderField{cap: fields.len}
 	}
 	for f in fields {
 		name := s.hdr_copy(f.name)
@@ -505,10 +657,18 @@ fn (mut c ServerConn) complete_stream(stream_id u32, mut out []u8, mut reqs []Ht
 		c.release_stream(stream_id)
 		return
 	}
+	mut headers := unsafe { s.headers }
+	mut body := unsafe { s.body }
+	unsafe {
+		// The stream's buffers free what they outgrow (clear_buffer): a
+		// caller that appends to its request must not.
+		headers.flags.clear(.noslices)
+		body.flags.clear(.noslices)
+	}
 	reqs << Http2Request{
 		stream_id: stream_id
-		headers:   s.headers
-		body:      s.body
+		headers:   headers
+		body:      body
 	}
 }
 
@@ -694,9 +854,12 @@ fn (mut c ServerConn) on_settings(fh FrameHeader, payload []u8, mut out []u8) Er
 		}
 		return .no_error
 	}
-	settings := parse_settings(payload) or { return .frame_size_error }
+	if payload.len % setting_len != 0 {
+		return .frame_size_error
+	}
 	mut window_changed := false
-	for st in settings {
+	for pos := 0; pos < payload.len; pos += setting_len {
+		st := read_setting(payload, pos)
 		if st.id == setting_initial_window_size {
 			if st.val > max_window {
 				return .flow_control_error

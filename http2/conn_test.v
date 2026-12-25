@@ -838,3 +838,241 @@ fn test_request_headers_survive_an_interleaved_block() {
 		hf(':path', '/first/path'), hf(':authority', 'x.test'), hf('x-tag', 'one')]
 	assert reqs[1].body.bytestr() == 'hi'
 }
+
+// A connection that is reset serves a new one from scratch (#269): its open
+// streams are retired, the client's stream ids start over, the HPACK table
+// is empty again and the windows are back to the defaults, while its buffers
+// stay.
+fn test_reset_starts_a_new_connection() ! {
+	mut c := new_server_conn()
+	handshake(mut c)
+	// Stream 1 asks with an indexed literal (a dynamic-table entry) and is
+	// left open with response data parked on a shrunk window.
+	mut block := []u8{}
+	encode_indexed(mut block, 2)
+	encode_indexed(mut block, 6)
+	encode_indexed(mut block, 4)
+	block << u8(0x41) // :authority, literal with incremental indexing
+	encode_str(mut block, 'x.test')
+	mut input := []u8{}
+	write_settings(mut input, [Setting{
+		id:  setting_initial_window_size
+		val: 4
+	}])
+	write_frame_header(mut input, .headers, flag_end_headers | flag_end_stream, 1, block.len)
+	input << block
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	consumed, closing := c.consume(input, mut out, mut reqs)
+	assert consumed == input.len && !closing
+	assert reqs.len == 1
+	assert c.dec.dynamic_size() > 0
+	mut resp := []u8{}
+	encode_status(mut resp, 200)
+	c.write_response_headers(mut out, 1, resp, false)
+	c.write_response_data(mut out, 1, 'more than four bytes'.bytes())
+	assert c.streams.len == 1 // parked on flow control
+
+	c.reset()
+	assert c.streams.len == 0
+	assert c.dec.dynamic_size() == 0
+	assert c.last_stream == 0
+	assert c.init_send_window == i64(default_window_size)
+	// The new connection: the preface again, and stream 1 is new again.
+	handshake(mut c)
+	block2 := get_request_block()
+	mut input2 := []u8{}
+	write_frame_header(mut input2, .headers, flag_end_headers | flag_end_stream, 1, block2.len)
+	input2 << block2
+	out.clear()
+	reqs.clear()
+	consumed2, closing2 := c.consume(input2, mut out, mut reqs)
+	assert consumed2 == input2.len && !closing2
+	assert reqs.len == 1
+	assert reqs[0].headers == get_request_fields()
+	// A whole response fits the default window again.
+	c.write_response_headers(mut out, 1, resp, false)
+	c.write_response_data(mut out, 1, 'more than four bytes'.bytes())
+	assert c.streams.len == 0
+	// Index 62 named the old connection's entry: the table is empty now.
+	mut stale := []u8{}
+	encode_indexed(mut stale, 62)
+	mut input3 := []u8{}
+	write_frame_header(mut input3, .headers, flag_end_headers | flag_end_stream, 3, stale.len)
+	input3 << stale
+	out.clear()
+	_, closing3 := c.consume(input3, mut out, mut reqs)
+	assert closing3 // COMPRESSION_ERROR: GOAWAY
+}
+
+// A pooled connection costs nothing once warm: reset, handshake, a request
+// with an indexed header and its response, many times over (#269).
+fn test_reset_and_reuse_allocate_nothing() {
+	$if gcboehm ? {
+		mut c := new_server_conn()
+		mut out := []u8{cap: 4096}
+		mut reqs := []Http2Request{cap: 4}
+		mut opening := []u8{}
+		opening << preface_tail
+		write_settings(mut opening, [])
+		mut block := []u8{}
+		encode_indexed(mut block, 2)
+		encode_indexed(mut block, 6)
+		encode_indexed(mut block, 4)
+		block << u8(0x41)
+		encode_str(mut block, 'x.test')
+		write_frame_header(mut opening, .headers, flag_end_headers | flag_end_stream, 1,
+			block.len)
+		opening << block
+		mut resp := []u8{}
+		encode_status(mut resp, 200)
+		body := 'pooled'.bytes()
+		cycle := fn [opening, resp, body] (mut c ServerConn, mut out []u8, mut reqs []Http2Request) {
+			c.reset()
+			unsafe {
+				out.len = 0
+				reqs.len = 0
+			}
+			c.consume(opening, mut out, mut reqs)
+			c.write_response_headers(mut out, 1, resp, false)
+			c.write_response_data(mut out, 1, body)
+		}
+		cycle(mut c, mut out, mut reqs)
+		rounds := 20_000
+		before := gc_heap_usage().total_bytes
+		for _ in 0 .. rounds {
+			cycle(mut c, mut out, mut reqs)
+		}
+		grown := gc_heap_usage().total_bytes - before
+		assert grown < 4096, 'reset + reuse allocated ${grown} bytes over ${rounds} connections'
+		assert reqs.len == 1
+	}
+}
+
+// reset leaves no scalar of the old connection behind: every one is dirtied
+// here, whatever fields ServerConn has, and must come back as in a new one.
+fn test_reset_restores_every_scalar_field() {
+	mut c := new_server_conn()
+	fresh := new_server_conn()
+	mut dirtied := 0
+	$for field in ServerConn.fields {
+		$if field.typ is bool {
+			c.$(field.name) = true
+			dirtied++
+		} $else $if field.typ is u32 {
+			c.$(field.name) = 77
+			dirtied++
+		} $else $if field.typ is int {
+			c.$(field.name) = 77
+			dirtied++
+		} $else $if field.typ is i64 {
+			c.$(field.name) = 77
+			dirtied++
+		}
+	}
+	assert dirtied >= 14
+	c.hdr_block << 'half a block'.bytes()
+	c.reset()
+	$for field in ServerConn.fields {
+		$if field.typ is bool {
+			assert c.$(field.name) == fresh.$(field.name), field.name
+		} $else $if field.typ is u32 {
+			assert c.$(field.name) == fresh.$(field.name), field.name
+		} $else $if field.typ is int {
+			assert c.$(field.name) == fresh.$(field.name), field.name
+		} $else $if field.typ is i64 {
+			assert c.$(field.name) == fresh.$(field.name), field.name
+		}
+	}
+	assert c.hdr_block.len == 0
+}
+
+// A pooled connection does not keep the buffers a large message grew.
+fn test_reset_drops_large_buffers() {
+	mut c := new_server_conn()
+	mut s := c.new_stream(1)
+	s.body << []u8{len: 1 << 20}
+	s.pending << []u8{len: 1 << 20}
+	mut small := c.new_stream(3)
+	small.body << []u8{len: 1000}
+	c.dec.arena = []u8{cap: 1 << 20}
+	c.reset()
+	assert c.free_streams.len == 2
+	for st in c.free_streams {
+		assert st.body.cap <= kept_buffer_bytes && st.pending.cap <= kept_buffer_bytes
+	}
+	assert small.body.cap >= 1000 && small.body.len == 0
+	assert c.dec.arena.cap <= kept_buffer_bytes
+}
+
+// A request reset in the burst that completed it is not served: its stream's
+// state is already the next stream's, whose request it would be read as.
+fn test_a_request_reset_in_the_same_burst_is_dropped() {
+	mut c := new_server_conn()
+	handshake(mut c)
+	first := post_request_block('/first', 'a')
+	third := post_request_block('/third', 'b')
+	mut input := []u8{}
+	write_frame_header(mut input, .headers, flag_end_headers | flag_end_stream, 1, first.len)
+	input << first
+	write_rst_stream(mut input, 1, .cancel)
+	write_frame_header(mut input, .headers, flag_end_headers | flag_end_stream, 3, third.len)
+	input << third
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	consumed, closing := c.consume(input, mut out, mut reqs)
+	assert consumed == input.len && !closing
+	assert reqs.len == 1
+	assert reqs[0].stream_id == 3
+	assert reqs[0].headers.any(it.name == ':path' && it.value == '/third')
+}
+
+// The last stream a GOAWAY names never rises afterwards (§6.8), and a stream
+// whose header block is still arriving is an open one.
+fn test_goaway_keeps_its_last_stream() {
+	mut c := new_server_conn()
+	handshake(mut c)
+	block := get_request_block()
+	mut half := []u8{}
+	write_frame_header(mut half, .headers, flag_end_stream, 1, 1)
+	half << block[0]
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	c.consume(half, mut out, mut reqs)
+	assert c.open_streams() == 1
+	c.goaway(mut out, .no_error)
+	assert c.going_away() && !c.refuses(1) && c.refuses(3)
+	mut rest := []u8{}
+	write_frame_header(mut rest, .continuation, flag_end_headers, 1, block.len - 1)
+	rest << block[1..]
+	write_frame_header(mut rest, .headers, flag_end_headers | flag_end_stream, 3, block.len)
+	rest << block
+	write_frame_header(mut rest, .ping, 0, 0, 1) // a PING is 8 bytes: fatal
+	rest << u8(0)
+	out.clear()
+	_, closing := c.consume(rest, mut out, mut reqs)
+	assert closing
+	assert reqs.len == 2 && c.open_streams() == 2
+	frames := frames_of(out)
+	last := frames.last()
+	assert last.fh.type_ == .goaway
+	assert last.payload[..4] == [u8(0), 0, 0, 1]
+}
+
+// A malformed request is reset at once, and its client may never end it: it
+// does not keep a connection that is going away open.
+fn test_a_malformed_stream_is_not_an_open_one() {
+	mut c := new_server_conn()
+	handshake(mut c)
+	mut block := []u8{}
+	encode_indexed(mut block, 2) // :method alone
+	mut input := []u8{}
+	write_frame_header(mut input, .headers, flag_end_headers, 1, block.len)
+	input << block
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	_, closing := c.consume(input, mut out, mut reqs)
+	assert !closing && reqs.len == 0
+	assert frames_of(out).last().fh.type_ == .rst_stream
+	assert c.open_streams() == 0
+}

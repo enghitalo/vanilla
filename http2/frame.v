@@ -147,18 +147,27 @@ pub fn write_settings_ack(mut out []u8) {
 	write_frame_header(mut out, .settings, flag_ack, 0, 0)
 }
 
+// setting_len is the size of one entry of a SETTINGS payload (§6.5.1).
+const setting_len = 6
+
+// read_setting reads the entry of a SETTINGS payload that starts at pos.
+@[inline]
+fn read_setting(payload []u8, pos int) Setting {
+	return Setting{
+		id:  u16(payload[pos]) << 8 | u16(payload[pos + 1])
+		val: read_u32(payload, pos + 2)
+	}
+}
+
 // parse_settings decodes a SETTINGS payload (the caller passes the payload
-// view, not the whole frame).
+// view, not the whole frame) into a new array.
 pub fn parse_settings(payload []u8) ![]Setting {
-	if payload.len % 6 != 0 {
+	if payload.len % setting_len != 0 {
 		return error('SETTINGS payload not a multiple of 6')
 	}
-	mut out := []Setting{cap: payload.len / 6}
-	for pos := 0; pos < payload.len; pos += 6 {
-		out << Setting{
-			id:  u16(payload[pos]) << 8 | u16(payload[pos + 1])
-			val: read_u32(payload, pos + 2)
-		}
+	mut out := []Setting{cap: payload.len / setting_len}
+	for pos := 0; pos < payload.len; pos += setting_len {
+		out << read_setting(payload, pos)
 	}
 	return out
 }
