@@ -18,6 +18,7 @@
 
 module server
 
+import sync.stdatomic
 import time
 
 // The kinds of timer. A connection keeps the heap index of each of its own
@@ -170,10 +171,12 @@ fn (w &WinWorker) timer_wait_ms() int {
 // fire_timers runs every timer due by the batch clock, earliest first: a park
 // times out (on_park_timeout), a wake_after timer wakes its subscription with
 // .timeout (deliver_wake). Whatever they re-arm is due later than w.now, so
-// the loop ends.
+// the loop ends. It ends early once Server.shutdown() stopped the workers, as
+// the batch of completions does: with many due at once, each slow, it would
+// run long past the grace (#458). What is left ends with the worker (stop).
 @[direct_array_access]
 fn (mut w WinWorker) fire_timers() {
-	for w.timers.len > 0 && w.timers[0].at <= w.now {
+	for w.timers.len > 0 && w.timers[0].at <= w.now && stdatomic.load_i64(&w.life.n) != life_ending {
 		t := w.timers[0]
 		mut cs := w.conns[win_slot(t.fd)]
 		if t.kind == win_timer_park {
