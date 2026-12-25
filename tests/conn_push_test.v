@@ -1209,6 +1209,8 @@ fn check_push_shutdown_leaves_a_stalled_subscriber(backend server.IOBackend, cli
 		else {}
 	}
 	time.sleep(100 * time.millisecond) // the worker has seen it
+	held := cp_until_is(&srv.inflight[0].n, 0, 2000)
+	assert held == 0, '${client}: a subscriber that stopped reading holds ${held} in-flight count(s)'
 	waited := cp_shutdown_ms(srv, 5000)
 	assert waited < 2000, '${client}: a subscriber that stopped reading held shutdown(5000) for ${waited} ms'
 	$if !windows {
