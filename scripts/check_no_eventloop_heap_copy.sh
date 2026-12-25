@@ -53,6 +53,8 @@ eventloop_locals=(
     server__handle_io_uring_poll:event_loop
     server__drain_pipelined_iou:event_loop
     server__iou_run_tombstone:dead_loop
+    server__iou_run_background:bg_loop
+    server__iou_start_background:startup_loop
 )
 # The kqueue worker's, in the C generated for macOS.
 kqueue_locals=(

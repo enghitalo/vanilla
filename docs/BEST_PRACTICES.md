@@ -624,8 +624,8 @@ is a first-class guarantee — keep it that way.
   keep such state in a per-worker table indexed by fd, with the id beside
   the value: a slot whose id is not the current one is an earlier
   connection's, so overwrite it (a map keyed by the id would only grow). An
-  id of 0 means unknown (no client, a tombstone's run, or a backend other
-  than the epoll, kqueue and IOCP workers): don't cache then
+  id of 0 means unknown (no client, a tombstone's run, or the poll
+  backend): don't cache then
   ([vanilla#350](https://github.com/enghitalo/vanilla/issues/350)).
 
 **Don't**

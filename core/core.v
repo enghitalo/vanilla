@@ -231,8 +231,8 @@ pub mut:
 // clientless or background watch), the call is a tombstone's run (it drains
 // a reply no request waits for any more, after its client left or its park
 // timed out; its client_fd may be another connection's by now), or the
-// backend does not track connections. The epoll, kqueue and IOCP workers do,
-// plain HTTP and HTTPS alike; io_uring and poll always give 0.
+// backend does not track connections. The epoll, io_uring, kqueue and IOCP
+// workers do, plain HTTP and HTTPS alike; poll always gives 0.
 @[inline]
 pub fn (event_loop &EventLoop) conn_id() u64 {
 	return event_loop.conn_id
@@ -249,15 +249,17 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // client's own socket, to go on with one); the requests before it, parked or
 // not, are answered first.
 // Watch one fd per call of the handler or continuation: the request parks on
-// one. On the epoll, kqueue and IOCP workers a second watch, on another fd,
-// ends the first, as if the request had left it: a request-owned fd is closed,
-// a caller-owned one is drained by an orphaned run. So does one the kernel
-// refuses (a fd that is not open, or of a kind it does not watch): the request
-// then has no watch, and suspending closes its connection.
+// one. A second watch, on another fd, ends the first, as if the request had
+// left it: a request-owned fd is closed, a caller-owned one is drained by an
+// orphaned run. So does one the kernel refuses (a fd that is not open, or of a
+// kind it does not watch): the request then has no watch, and suspending closes
+// its connection. The io_uring worker hears of a fd that is not open only
+// after the call, so there the continuation runs once, with ready_fd_error,
+// and what is refused is a watch it then makes on a fd that is not open.
 // A fd below 0 (a timer or a pipe that failed to open) is no watch: nothing is
-// armed, and on those three workers nothing ends (the call keeps the watch it
-// made before, if any). Check the fd before the call and answer without
-// suspending when there is none.
+// armed and nothing ends (the call keeps the watch it made before, if any).
+// Check the fd before the call and answer without suspending when there is
+// none.
 // On Windows only a socket can be watched: anything else (a pipe, a file, a C
 // runtime descriptor) arms nothing. A thread or a process is waited for
 // through a connected pair of sockets (examples/auth).
@@ -286,6 +288,19 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // watch_fd() so they are closed on disconnect and do not leak. A continuation
 // that watches such an fd again (the reply came in part) calls this again: a
 // plain watch_fd() there makes the fd the request's, closed on disconnect.
+// Only fds watched this way are shared: every watch on one that other requests
+// wait on has to be persistent. (The io_uring worker takes any other watch
+// there, watch_fd() or watch_fd_background(), for one on a new file under the
+// number, and closes the connections that wait on the old one.)
+// Never close(2) one that is watched: shutdown(2) it, and every watch hears of
+// it. On io_uring the watch holds the file open, so the peer is not told of the
+// close, and the continuation still runs once the file is ready, though the
+// number is closed or another file's by then, unless this worker has given it
+// to a client meanwhile, or to a watch that is not persistent.
+// On the epoll and io_uring workers a request that shares the fd with others
+// keeps its turn even if its continuation suspends without watching anything.
+// Once the peer has closed, the fd is ready for good: a continuation that reads
+// 0 bytes, or gets ready_fd_error, must answer or close, or it runs in a loop.
 pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.set_deadline(fd, 0)
 	event_loop.persistent = true
@@ -387,12 +402,11 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 //
 // The epoll worker runs every tombstone so. On io_uring, a client that
 // disconnects while parked is noticed only when its request resumes, so that
-// run is a live one (.ready) whose answer fails to send, and no park times
-// out (deadlines are the epoll, kqueue and IOCP workers'); a park rejected
-// there, or a pipelined one that suspends without a watch, runs orphaned. The
-// kqueue and IOCP workers run their tombstones so too: a client that left while
-// parked on a caller-owned fd or on a fd others wait on, a park its handler
-// rejected, and a park that timed out.
+// run is a live one (.ready) whose answer fails to send, and no park times out
+// (deadlines are the epoll, kqueue and IOCP workers'); a park rejected there
+// runs orphaned. The kqueue and IOCP workers run their tombstones so too: a
+// client that left while parked on a caller-owned fd or on a fd others wait on,
+// a park its handler rejected, and a park that timed out.
 // Always false outside a continuation.
 @[inline]
 pub fn (event_loop &EventLoop) orphaned() bool {
@@ -407,7 +421,7 @@ pub fn (event_loop &EventLoop) orphaned() bool {
 // .suspend to keep watching; .done/.close and the runtime detaches AND closes
 // the fd. Fire-and-forget I/O tied to the worker, e.g. pg_async's
 // CancelRequest. Returns false, arming nothing, where the worker cannot run
-// clientless watches (every backend but the epoll, kqueue and IOCP workers):
+// clientless watches (the poll backend):
 // the fd is then still the caller's to close. False too for a fd below 0, which
 // is no watch on any backend (see watch_fd).
 pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) bool {
@@ -470,7 +484,7 @@ pub fn reject_register(mut event_loop EventLoop, ext_fd int, interest WatchInter
 // event_loop.watch_fd_persistent and is closed by the application, after run().
 //
 // The background watch shares the worker's event loop with normal request
-// handling. The epoll, kqueue and IOCP workers only.
+// handling. The epoll, io_uring, kqueue and IOCP workers.
 pub type WorkerStartFn = fn (worker_state voidptr, mut event_loop EventLoop)
 
 // WorkerStopFn is the counterpart of make_state: it runs ONCE per worker, on
@@ -487,8 +501,8 @@ pub type WorkerStopFn = fn (worker_state voidptr)
 // AfterStartFn runs ONCE, on the main thread, the moment the server is accepting
 // connections — every listener is bound + listening and the worker threads are
 // spawned — right before run() blocks in its accept/idle loop. Unlike
-// WorkerStartFn (which is per-worker, on the worker thread, epoll, kqueue and
-// IOCP only), this is a single process-level lifecycle hook and works on EVERY
+// WorkerStartFn (which is per-worker, on the worker thread, and not run by the
+// poll backend), this is a single process-level lifecycle hook and works on EVERY
 // backend.
 //
 // It takes no arguments: it is the "server is up" signal. Use it to log

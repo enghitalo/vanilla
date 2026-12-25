@@ -716,7 +716,7 @@ fn check_background_watch_from_a_handler(backend server.IOBackend) ! {
 
 // --- io_uring -------------------------------------------------------------------
 // Deadlines are not enforced there: a deadline park is a plain park (it
-// resumes on readiness), and watch_fd_background arms nothing.
+// resumes on readiness).
 
 fn check_deadline_is_a_plain_watch(backend server.IOBackend) ! {
 	pd_open()
@@ -737,16 +737,6 @@ fn check_deadline_is_a_plain_watch(backend server.IOBackend) ! {
 	got := testkit.fd_read_until(fd, '\r\n\r\nu', 2000)
 	assert got.ends_with('\r\n\r\nu'), 'io_uring: the park did not resume: ${got}'
 	assert pd_load(&p.timeouts) == 0
-	fd2 := pd_send(h.port(), 'GET /bg HTTP/1.1\r\nHost: x\r\n\r\n')!
-	defer {
-		transport.close_fd(fd2)
-	}
-	got2 := testkit.fd_read_until(fd2, '\r\n\r\n0', 2000)
-	assert got2.ends_with('\r\n\r\n0'), 'io_uring armed a background watch: ${got2}'
-	assert testkit.fd_write_all(fd2, 'GET /bgnone HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(),
-		1000)
-	got3 := testkit.fd_read_until(fd2, '\r\n\r\n0', 2000)
-	assert got3.ends_with('\r\n\r\n0'), 'io_uring: watch_fd_background(-1) said it armed a watch: ${got3}'
 }
 
 // --- kqueue (macOS) ----------------------------------------------------------
@@ -901,6 +891,15 @@ fn test_epoll_background_watch_from_a_handler() ! {
 
 // --- io_uring (Linux) --------------------------------------------------------
 // Self-skipping where io_uring_setup is blocked or VANILLA_NO_IOURING is set.
+
+fn test_iouring_background_watch_from_a_handler() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_background_watch_from_a_handler(.io_uring)!
+	}
+}
 
 fn test_iouring_deadline_is_a_plain_watch() ! {
 	$if linux {

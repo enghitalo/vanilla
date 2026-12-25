@@ -76,6 +76,8 @@ pub const op_poll = u8(4)
 // accept that ran out of fds is not re-armed at once, which would spin; this
 // CQE re-arms it (#256).
 pub const op_accept_resume = u8(5)
+// op_ignored: a request whose completion nobody waits for (prepare_poll_remove).
+pub const op_ignored = u8(6)
 
 // poll(2) event bits (asm-generic/poll.h; identical values to the epoll bits) for
 // prepare_poll masks and for decoding a poll CQE's res (which carries the RETURNED
@@ -102,6 +104,7 @@ const setup_no_sqarray = u32(1 << 16)
 // User data bit masks
 const op_type_shift = 48
 const ptr_mask = u64(0x0000FFFFFFFFFFFF)
+const poll_tag_shift = 32
 
 // ==================== User Data Encoding ====================
 // Encoding scheme: [63:48]=op type, [47:0]=pointer value
@@ -126,7 +129,20 @@ pub fn decode_connection_ptr(data u64) voidptr {
 // prepare_poll: the pointer bits carry the fd, not a &Connection).
 @[inline]
 pub fn decode_ext_fd(data u64) int {
-	return int(data & ptr_mask)
+	return int(u32(data))
+}
+
+// decode_poll_tag recovers the tag an op_poll CQE's poll was posted with
+// (prepare_tagged_poll).
+pub fn decode_poll_tag(data u64) u16 {
+	return u16(data >> poll_tag_shift)
+}
+
+// encode_poll is the user_data of a poll on fd: op_poll, the tag above the
+// fd's 32 bits.
+@[inline]
+fn encode_poll(fd int, tag u16) u64 {
+	return encode_user_data(op_poll, voidptr((u64(tag) << poll_tag_shift) | u64(u32(fd))))
 }
 
 // ==================== Kernel ring (no liburing) ====================
@@ -236,6 +252,7 @@ mut:
 
 // Kernel ABI constants (include/uapi/linux/io_uring.h).
 const ioring_op_poll_add = u8(6)
+const ioring_op_poll_remove = u8(7)
 const ioring_op_timeout = u8(11)
 const ioring_op_accept = u8(13)
 const ioring_op_send = u8(26)
@@ -613,6 +630,11 @@ pub struct Connection {
 pub mut:
 	// Socket file descriptor
 	fd int
+	// This connection's identity (core.EventLoop.conn_id), given at accept;
+	// 0 while the slot is free. A slot and an fd number are both reused, so
+	// whoever keeps a pointer to a connection keeps this too, to tell it from
+	// the next one there.
+	conn_id u64
 	// Backpointer to owning worker (for pool management)
 	owner &Worker = unsafe { nil }
 
@@ -698,6 +720,10 @@ pub mut:
 	//     re-arming once it is non-zero, so the worker quits accepting. nil ⇒ off.
 	inflight &core.Counter = unsafe { nil }
 	draining &core.Counter = unsafe { nil }
+	// The connection identities this worker hands out: next_conn_id up to
+	// end_conn_id, a block of the process's (server's iou_take_conn_id).
+	next_conn_id u64
+	end_conn_id  u64
 	// Accept pause (#256): how long the accept stays unarmed after it ran out
 	// of fds (the op_accept_resume timer's duration; prepare_timeout needs it
 	// to outlive the SQE), and the rate limit of the pause notice.
@@ -824,6 +850,7 @@ pub fn pool_release(mut w Worker, mut c Connection) {
 	c.send_buf = unsafe { nil }
 	c.send_total = 0
 	c.awaiting_fd = -1
+	c.conn_id = 0
 	c.owner = unsafe { nil }
 	unsafe {
 		idx := int(u64(&c) - u64(&w.conns[0])) / int(sizeof(Connection))
@@ -972,6 +999,14 @@ pub fn prepare_send(ring &Ring, mut c Connection, data &u8, data_len u64) bool {
 // the returned poll mask (or a negative errno). user_data packs the fd itself, not
 // a pointer (see op_poll). Returns false if the SQ is full.
 pub fn prepare_poll(ring &Ring, fd int, poll_mask u32) bool {
+	return prepare_tagged_poll(ring, fd, poll_mask, 0)
+}
+
+// prepare_tagged_poll is prepare_poll with a tag of the caller's, which comes
+// back in the completion (decode_poll_tag): an fd number names one file after
+// another, and the completion of a poll armed for an earlier one must not be
+// taken for the present one's.
+pub fn prepare_tagged_poll(ring &Ring, fd int, poll_mask u32, tag u16) bool {
 	sqe := get_sqe(ring)
 	if unsafe { sqe == nil } {
 		return false
@@ -986,7 +1021,29 @@ pub fn prepare_poll(ring &Ring, fd int, poll_mask u32) bool {
 			opcode:    ioring_op_poll_add
 			fd:        fd
 			op_flags:  mask
-			user_data: encode_user_data(op_poll, voidptr(u64(fd)))
+			user_data: encode_poll(fd, tag)
+		}
+	}
+	return true
+}
+
+// prepare_poll_remove posts the removal of one poll armed by
+// prepare_tagged_poll with the same fd and tag. An armed poll holds the file
+// itself, not its number: until it completes, close(fd) does not end the
+// file, so the other end of a socket or a pipe never hears of it. Both
+// completions (the poll's -ECANCELED, and this one's, op_ignored) say
+// nothing. Returns false if the SQ is full.
+pub fn prepare_poll_remove(ring &Ring, fd int, tag u16) bool {
+	sqe := get_sqe(ring)
+	if unsafe { sqe == nil } {
+		return false
+	}
+	unsafe {
+		*sqe = Sqe{
+			opcode:    ioring_op_poll_remove
+			fd:        -1
+			addr:      encode_poll(fd, tag)
+			user_data: encode_user_data(op_ignored, nil)
 		}
 	}
 	return true

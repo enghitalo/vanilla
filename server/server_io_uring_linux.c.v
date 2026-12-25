@@ -109,14 +109,28 @@ const iou_stream_body_above = 1024 * 1024
 // owner!=nil check, so it fires exactly once per accepted connection. A
 // connection released while parked (it has no op in flight then, so no path
 // is expected to) gives its park count back first (iou_unpark): the release
-// resets awaiting_fd, and the count would otherwise leak into the drain.
+// resets awaiting_fd, and the count would otherwise leak into the drain. One
+// released in the middle of an upload gives back the count of its held reply.
 @[inline]
 fn iou_release(worker &io_uring.Worker, mut conn io_uring.Connection, active_conns &core.Counter, track bool) {
 	if track && unsafe { conn.owner != nil } {
 		stdatomic.add_i64(&active_conns.n, -1)
 	}
 	iou_unpark(worker, mut conn)
+	if conn.body_drain > 0 {
+		iou_inflight_add(worker, -1) // a reply held for its upload (iou_start_body_drain)
+		conn.body_drain = 0
+	}
 	io_uring.pool_release_from_ptr(worker, mut conn)
+}
+
+// iou_inflight_add moves this worker's in-flight count, which
+// Server.shutdown() waits for.
+@[inline]
+fn iou_inflight_add(worker &io_uring.Worker, n int) {
+	if unsafe { worker.inflight != nil } {
+		stdatomic.add_i64(&worker.inflight.n, n)
+	}
 }
 
 // iou_release_closing releases a connection whose last response has gone out
@@ -244,10 +258,38 @@ fn maybe_pin_worker(cpu int) {
 // op in flight at a time (recv → send → recv …), so its buffers are never
 // touched by two operations concurrently.
 
-fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, limits Limits, active_conns &core.Counter) {
+// iou_conn_ids is where every io_uring worker of every server in the process
+// takes its connection identities (core.EventLoop.conn_id), a block at a time:
+// one shared atomic add per iou_conn_id_block connections. The epoll workers
+// have a counter of their own that starts at 0; bit 62 keeps the two apart.
+const iou_conn_ids = &core.Counter{}
+
+const iou_conn_id_block = 1 << 16
+const iou_conn_id_space = u64(1) << 62
+
+@[inline]
+fn iou_take_conn_id(worker &io_uring.Worker) u64 {
+	mut w := unsafe { &io_uring.Worker(worker) }
+	if w.next_conn_id == w.end_conn_id {
+		mut ids := unsafe { iou_conn_ids }
+		w.end_conn_id = iou_conn_id_space + u64(stdatomic.add_i64(&ids.n, iou_conn_id_block)) + 1
+		w.next_conn_id = w.end_conn_id - u64(iou_conn_id_block)
+	}
+	id := w.next_conn_id
+	w.next_conn_id++
+	return id
+}
+
+fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active_conns &core.Counter) {
 	res := cqe.res
 	if res >= 0 {
 		fd := res
+		if fd < env.watches.len && env.watches[fd].active {
+			// The number was free, so the app closed the file it is watched for:
+			// nothing would tell the watch, and it would run on this client's
+			// socket (#342).
+			env.iou_retire(fd)
+		}
 		track := limits.max_connections > 0
 		// Enforce max_connections at accept (mirrors the epoll backend): refuse
 		// once the global count is at the cap. The counter is touched only when a
@@ -259,6 +301,7 @@ fn handle_io_uring_accept(worker &io_uring.Worker, cqe &io_uring.Cqe, limits Lim
 			socket.set_tcp_nodelay(fd)
 			mut nc := io_uring.pool_acquire_from_ptr(worker, fd)
 			if unsafe { nc != nil } {
+				nc.conn_id = iou_take_conn_id(worker)
 				if track {
 					stdatomic.add_i64(&active_conns.n, 1)
 				}
@@ -365,7 +408,13 @@ fn handle_io_uring_read(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env IouE
 			}
 		} else {
 			// Whole body drained — now send the response prepared from the head.
-			iou_flush_response(worker, mut *conn, limits)
+			// The posted send takes over the count held since the head was
+			// answered; if it cannot be posted, nothing would ever end this
+			// connection, so drop it.
+			if !iou_flush_response(worker, mut *conn, limits) {
+				iou_release(worker, mut *conn, active_conns, track)
+			}
+			iou_inflight_add(worker, -1)
 		}
 		return
 	}
@@ -520,7 +569,12 @@ fn handle_io_uring_write(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 		} else {
 			unsafe { &u8(conn.response_buffer.data) + conn.bytes_sent }
 		}
-		iou_arm_send(worker, mut *conn, ptr, u64(pending_total - conn.bytes_sent), limits)
+		if !iou_arm_send(worker, mut *conn, ptr, u64(pending_total - conn.bytes_sent),
+			limits) {
+			// SQ full: no completion would ever come for it again. Drop it.
+			iou_inflight_add(worker, -1)
+			iou_release(worker, mut *conn, active_conns, track)
+		}
 		return
 	}
 	// Whole response sent — the write is no longer outstanding; release the drain
@@ -577,7 +631,7 @@ fn dispatch_io_uring_cqe(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 	op := io_uring.decode_op_type(cqe.user_data)
 	match op {
 		io_uring.op_accept {
-			handle_io_uring_accept(worker, cqe, limits, active_conns)
+			handle_io_uring_accept(worker, cqe, mut env, limits, active_conns)
 		}
 		io_uring.op_read {
 			handle_io_uring_read(worker, cqe, mut env, limits, active_conns)
@@ -633,7 +687,7 @@ fn iou_sweep_timeouts(worker &io_uring.Worker, now u64) {
 // up on the main thread and driving it here would make every submit_and_wait
 // fail; doing it all here keeps the ring single-owner (and matches how every
 // thread-per-core io_uring server sets up).
-fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, handler core.Handler, make_state fn () voidptr, limits Limits, active_conns &core.Counter, inflight &core.Counter, draining &core.Counter) {
+fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, active_conns &core.Counter, inflight &core.Counter, draining &core.Counter) {
 	maybe_pin_worker(cpu_id)
 	mut worker := &io_uring.Worker{}
 	worker.cpu_id = cpu_id
@@ -693,12 +747,19 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 		watches: []IouWatchEntry{len: iou_watch_table_min}
 	}
 
+	if on_worker_start != unsafe { nil } {
+		iou_start_background(on_worker_start, mut env)
+	}
+
 	io_uring_worker_loop(worker, mut env, limits, active_conns, ring_entries)
 }
 
 @[direct_array_access]
 fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, active_conns &core.Counter, ring_entries u32) {
-	io_uring.prepare_accept(&worker.ring, worker.socket_fd, worker.use_multishot)
+	iou_arm_accept(worker) // on_worker_start may have filled the SQ
+	if env.deferred {
+		iou_run_deferred(mut env, limits, active_conns) // and left watches for later
+	}
 
 	// The deadline sweep runs only when a timeout (read, write or idle) is
 	// configured; otherwise the loop blocks indefinitely — no clock read, no wake
@@ -787,8 +848,8 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 		// Re-queue watch polls that hit a momentarily-full SQ during the drain —
 		// the submit at the top of the next iteration flushes them. A park is
 		// never silently dropped (see iou_register_watch).
-		if env.pending_polls.len > 0 {
-			iou_retry_pending_polls(mut env)
+		if env.deferred {
+			iou_run_deferred(mut env, limits, active_conns)
 		}
 		if sweep_on {
 			// One clock read per iteration, reused by the scan.
@@ -989,13 +1050,6 @@ fn iou_release_supports_multishot(release string) bool {
 // inflight counters to drain. The accept handler stops re-arming once draining,
 // so every worker quits accepting and the process can exit cleanly.
 pub fn run_io_uring_backend(srv Server, mut threads []thread) {
-	// on_worker_start (clientless background watches) is an epoll-reactor feature;
-	// new_server rejects it for io_uring at config time. Assert defensively so a
-	// future refactor (or a Server built directly, bypassing new_server) fails loud
-	// instead of silently dropping the hook.
-	if srv.on_worker_start != unsafe { nil } {
-		panic('on_worker_start is not supported on the io_uring backend')
-	}
 	// Worker count = the thread array new_server sized from config.workers (one
 	// SO_REUSEPORT listener was created per worker, so server.listener_fds.len matches).
 	num_workers := threads.len
@@ -1022,7 +1076,7 @@ pub fn run_io_uring_backend(srv Server, mut threads []thread) {
 			exit(1)
 		}
 		threads[i] = spawn io_uring_worker_main(listener, i, ring_cap, charged, srv.handler,
-			srv.make_state, srv.limits, srv.active_conns, srv.inflight[i], srv.draining)
+			srv.make_state, srv.on_worker_start, srv.limits, srv.active_conns, srv.inflight[i], srv.draining)
 	}
 
 	if srv.unix_socket_path != '' {

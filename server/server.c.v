@@ -51,7 +51,7 @@ pub mut:
 	// Optional per-worker state; see ServerConfig. make_state runs once per worker
 	// thread, its result reaches every handler call as the worker_state parameter.
 	make_state fn () voidptr = unsafe { nil }
-	// on_worker_start runs once per epoll, kqueue or IOCP worker
+	// on_worker_start runs once per epoll, io_uring, kqueue or IOCP worker
 	// (ServerConfig.on_worker_start).
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// on_worker_stop runs once per epoll or IOCP worker, as shutdown() ends it
@@ -157,8 +157,8 @@ pub fn (s &Server) push_stats() PushStats {
 // epoll and io_uring (not yet on kqueue, IOCP and poll: #422), until its last
 // byte is handed to the kernel, whether it waits in the write buffer or is a
 // file region (core.queue_file). A client that stops reading holds the drain
-// for the whole grace, unless Limits.write_timeout_ms closes it first. On epoll
-// so is the reply to a streamed upload (a body above 1 MiB), which goes out
+// for the whole grace, unless Limits.write_timeout_ms closes it first. So,
+// there too, is the reply to a streamed upload (a body above 1 MiB), which goes out
 // only once the whole body came; Limits.read_timeout_ms bounds one that stalls.
 // What a ConnHandler has not written yet is not, unless its connection asks to
 // be waited for (below): an HTTP/2 response that waits for its client's
@@ -377,8 +377,9 @@ pub:
 	make_state fn () voidptr = unsafe { nil }
 	// on_worker_start runs once per worker (after make_state, before the loop) to
 	// arm CLIENTLESS background watches — e.g. a periodic timerfd that refreshes
-	// per-worker state with no shared state and no extra thread. Linux/epoll
-	// (with or without TLS), macOS/kqueue and Windows/IOCP. See core.WorkerStartFn.
+	// per-worker state with no shared state and no extra thread. Linux (epoll,
+	// with or without TLS, and io_uring), macOS/kqueue and Windows/IOCP. See
+	// core.WorkerStartFn.
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// on_worker_stop runs once per worker, on its thread, as the last thing it
 	// does when shutdown() ends it: the counterpart of make_state. Linux/epoll
@@ -446,17 +447,17 @@ pub fn new_server(config ServerConfig) !Server {
 		return error('provide a handler')
 	}
 	// on_worker_start arms clientless background watches on the epoll worker's
-	// reactor, the kqueue worker's and the IOCP worker's (plain HTTP or HTTPS);
-	// no other backend runs it.
+	// reactor, the io_uring, the kqueue and the IOCP worker's (plain HTTP or
+	// HTTPS); the poll backend does not run it.
 	if config.on_worker_start != unsafe { nil } {
 		$if linux {
-			if config.io_multiplexing != .epoll {
-				return error('on_worker_start requires the epoll backend')
+			if config.io_multiplexing == .poll {
+				return error('on_worker_start requires the epoll or the io_uring backend')
 			}
 		} $else $if darwin || windows {
 			// kqueue or IOCP, the only backend here (checked below), runs it.
 		} $else {
-			return error('on_worker_start is only supported on the Linux epoll, macOS kqueue and Windows IOCP backends')
+			return error('on_worker_start is only supported on the Linux epoll and io_uring, macOS kqueue and Windows IOCP backends')
 		}
 	}
 	// Nor does a backend whose workers shutdown() cannot end yet run
