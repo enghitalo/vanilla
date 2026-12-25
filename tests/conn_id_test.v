@@ -906,7 +906,7 @@ fn test_kqueue_conn_id_differs_on_a_reused_fd() ! {
 fn test_kqueue_conn_id_is_one_per_keep_alive_connection() ! {
 	$if macos {
 		check_conn_id_is_one_per_keep_alive_connection(unsafe { server.IOBackend(0) },
-			true)!
+			true, true)!
 	}
 }
 
