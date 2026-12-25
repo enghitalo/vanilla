@@ -73,7 +73,7 @@ jobs:
         # `-cc gcc -no-parallel`: -no-parallel fixes the codegen data race
         # vlang/v#27749 (unmangled `array_free` -> undefined reference at link),
         # -cc gcc: every lane builds with gcc.
-        # Matches the example matrix and the h1spec conformance workflow.
+        # Matches the Linux examples job and the h1spec conformance workflow.
         run: v -cc gcc -no-parallel examples/conformance/src
       - name: Start the conformance server
         shell: bash
