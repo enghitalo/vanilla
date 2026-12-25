@@ -176,6 +176,9 @@ mut:
 	// write_counted: a response waits to go out, and holds a count of the
 	// worker's in-flight counter (count_response).
 	write_counted bool
+	// fin: an event said that the client's FIN is in (EPOLLRDHUP). No other
+	// event will: a request that parks after it asks here (fin_while_parked).
+	fin bool
 	// The conn-mode seam (issue #136): nil (the default) means the HTTP/1.1
 	// state machine drives this connection — the hot path pays exactly one
 	// predictable nil-check in handle_readable. Set (via core.queue_takeover
@@ -614,7 +617,8 @@ fn unpark_conn(mut st PlainState, mut cs ConnState) {
 
 // client_in is the epoll mask of a client connection. EPOLLRDHUP brings no
 // event of its own: it makes the one that reports the client's FIN say so,
-// which a userspace TLS session has to be told (tls_on_readable).
+// which a userspace TLS session has to be told (tls_on_readable), and a parked
+// request too (fin_while_parked).
 @[inline]
 fn client_in() u32 {
 	return u32(C.EPOLLIN) | u32(C.EPOLLRDHUP) | u32(C.EPOLLET)
@@ -1166,6 +1170,7 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			cs.tls = tls_plain
 			cs.no_sendfile = false
 			cs.held = false
+			cs.fin = false
 			cs.tls_pend = 0
 			st.conns[fd] = unsafe { nil }
 			st.free_conns << cs

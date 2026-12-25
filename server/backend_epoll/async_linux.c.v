@@ -751,29 +751,26 @@ fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev
 	if unsafe { cs == nil } {
 		cs = state_create(mut st, fd)
 	}
+	if ev & u32(C.EPOLLRDHUP) != 0 {
+		cs.fin = true
+	}
 	// TLS (tls_conn_linux.c.v): the handshake comes first, a userspace session
 	// learns of every edge, and a connection held behind a file waits.
 	if cs.tls != tls_plain && !tls_on_readable(epoll_fd, fd, ev, mut cs, active_conns, mut st) {
 		return
 	}
-	// Already parked on a watch: a readable edge here is either the client hanging
-	// up or pipelining ahead. Peek to detect a close (tear the watch down); any
-	// data stays in the socket buffer and is read once the in-flight watch resumes.
+	// Already parked on a watch: the client hangs up or pipelines ahead.
 	if cs.awaiting_fd >= 0 {
 		if cs.takeover != unsafe { nil } {
 			read_while_parked(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
-			return
-		}
-		if cs.tls != tls_plain {
+		} else if cs.tls != tls_plain {
 			// A TLS client's bytes are records: a peek cannot tell its
 			// close_notify from a request (tls_while_parked).
-			tls_while_parked(mut reactor, epoll_fd, fd, active_conns, mut st, mut cs)
-			return
+			tls_while_parked(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
+		} else if cs.fin {
+			fin_while_parked(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
 		}
-		mut probe := [1]u8{}
-		if C.vanilla_recv(fd, &probe[0], 1, C.MSG_PEEK) == 0 {
-			close_client(mut reactor, epoll_fd, fd, active_conns, mut st)
-		}
+		// Plain bytes stay in the socket, and are read once the watch resumes.
 		return
 	}
 	// Closing, its last bytes still going out (a .close step, or a reply owed
@@ -792,6 +789,58 @@ fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev
 	serve_conn(h, mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs, state)
 }
 
+// fin_while_parked decides about a request that is parked (h1) with its
+// client's FIN in. The rule is about the client's bytes alone, whichever event
+// brought the FIN (its own, or the one that brought the request, or one while
+// an earlier request was parked), and whether or not a response before the
+// request is still going out (#429):
+//   • nothing came behind the request: the client left, or will send nothing
+//     more, and the two look the same from here. The request is dropped
+//     (client_left);
+//   • something did, in read_buf or still in the socket: the client pipelined,
+//     then closed its half. The park goes on, what it sent is answered in
+//     order, and serve_conn meets the FIN behind it. The request that parks
+//     last then has nothing behind it, and comes back here.
+//
+// A request parked on the client's own socket is not dropped: it waits for
+// room to go on answering, and the client may still be reading. If it is not,
+// the socket fails, and the watch reports it. Without that watch (vanilla#440)
+// nothing else would end the connection: the FIN does.
+@[noinline]
+fn fin_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
+	if cs.awaiting_fd == fd && reactor.watches[fd].active {
+		return
+	}
+	if cs.tls != tls_plain {
+		tls_while_parked(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
+		return
+	}
+	if cs.read_buf.len > 0 {
+		return
+	}
+	mut probe := [1]u8{}
+	if C.vanilla_recv(fd, &probe[0], 1, C.MSG_PEEK) == 0 {
+		client_left(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
+	}
+}
+
+// client_left ends the connection of a client whose FIN came while it was
+// parked. Its watch is torn down as on any close (a request-owned fd closed, a
+// persistent one's reply drained by a tombstone) and the continuation does not
+// run. What the connection already owes goes out first: responses to earlier
+// requests, or what a stream appended before it parked. The client may have
+// closed only its half, and still read (RFC 9112 §9.6).
+@[noinline]
+fn client_left(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
+	if cs.write_off >= cs.write_buf.len && cs.file_remaining <= 0 {
+		close_client(mut reactor, epoll_fd, fd, active_conns, mut st)
+		return
+	}
+	detach_rejected_watch(mut reactor, epoll_fd, cs.awaiting_fd, fd)
+	unpark_conn(mut st, mut cs)
+	flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+}
+
 // read_while_parked takes what the client of a PARKED taken-over connection
 // sends (a WebSocket or h2 connection waiting on a database or an upstream
 // mid-frame, vanilla#230). The bytes go into its read buffer, where its
@@ -802,9 +851,8 @@ fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev
 // FIN behind them, so such a connection stayed until its watch fired.
 //
 // Frame-before-FIN policy: the FIN closes the connection at once, and the
-// frames before it are dropped unprocessed. Its watch is torn down as on any
-// close (a request-owned fd closed, a persistent one's reply drained by a
-// tombstone), the continuation does not run, and a subscription gets .closed.
+// frames before it are dropped unprocessed (client_left: what was already
+// appended goes out first). A subscription gets .closed.
 // The peer is gone: a WebSocket peer that closes cleanly sends a close frame
 // first, and a bare FIN is an abnormal closure (1006) whose last frames nobody
 // could answer. Buffering stops at the request-size ceiling: the rest waits
@@ -829,6 +877,10 @@ fn read_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limi
 		}
 		spare := cs.read_buf.cap - cs.read_buf.len
 		n := conn_recv(mut cs, fd, unsafe { &u8(cs.read_buf.data) + cs.read_buf.len }, spare)
+		if n == 0 {
+			client_left(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			return
+		}
 		if n > 0 {
 			unsafe {
 				cs.read_buf.len += n
@@ -838,7 +890,7 @@ fn read_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limi
 		if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
 			return
 		}
-		close_client(mut reactor, epoll_fd, fd, active_conns, mut st) // FIN or error
+		close_client(mut reactor, epoll_fd, fd, active_conns, mut st) // error
 		return
 	}
 }
@@ -873,12 +925,8 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 			return
 		}
 		if cs.awaiting_fd >= 0 {
-			// A buffered request parked: stop reading (mirrors the in-loop park
-			// break) and flush what was produced before the park.
-			update_read_deadline(limits, mut st, mut cs) // parked ⇒ clears any armed deadline
-			if cs.write_buf.len > cs.write_off || cs.file_remaining > 0 {
-				flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs)
-			}
+			end_parked_burst(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut
+				cs)
 			return
 		}
 		if cs.takeover != unsafe { nil } {
@@ -981,7 +1029,9 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 			return
 		}
 		if cs.awaiting_fd >= 0 {
-			break // a request parked on a watch — stop reading until it resumes
+			end_parked_burst(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut
+				cs)
+			return
 		}
 		if cs.takeover != unsafe { nil } {
 			break // upgraded mid-burst — flush the 101 below, then hand the socket off
@@ -1055,6 +1105,22 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 	// Every response of this burst is out: a request boundary (arm_idle_deadline
 	// declines if anything is still pending, buffered or parked).
 	arm_idle_deadline(mut st, mut cs)
+}
+
+// end_parked_burst ends a burst whose last served request parked: reading stops
+// until it resumes, what was answered before it goes out, and a FIN that is
+// already in is acted on now, since no event will report it again.
+@[inline]
+fn end_parked_burst(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
+	update_read_deadline(limits, mut st, mut cs) // parked ⇒ clears any armed deadline
+	if cs.write_buf.len > cs.write_off || cs.file_remaining > 0 {
+		if !flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) {
+			return
+		}
+	}
+	if cs.fin {
+		fin_while_parked(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
+	}
 }
 
 // update_read_deadline arms the read deadline ONCE while a request is mid-read
@@ -1279,8 +1345,18 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 				}
 				park_conn(mut st, mut cs, fd, event_loop.last_watched, event_loop.timeout_ms)
 				update_read_deadline(limits, mut st, mut cs) // parked ⇒ clears any armed deadline
-				if cs.write_buf.len > cs.write_off {
-					flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+				if cs.write_buf.len > cs.write_off
+					&& !flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) {
+					return false
+				}
+				if cs.fin && cs.awaiting_fd != fd {
+					// The FIN came on this very event, or on one before: the same
+					// end as one that comes during the park. The frames ahead of
+					// it are read first: closed with bytes unread, the socket
+					// would send a reset, which drops what the client has not
+					// taken yet of the answers.
+					read_while_parked(mut reactor, epoll_fd, fd, limits, active_conns, mut
+						st, mut cs)
 				}
 				return false // parked — not closed; on_watch_ready resumes it
 			}
