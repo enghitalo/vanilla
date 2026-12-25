@@ -31,7 +31,8 @@ import core
 // Http2Request is one complete request: decoded header list (pseudo-headers
 // like :method/:path included, in wire order) plus the reassembled body. Both
 // live in the stream's pooled storage: valid until the response ends the
-// stream, so copy anything that must outlive it.
+// stream, or until the next consume, which may read the client's reset of it.
+// Copy anything that must outlive that.
 pub struct Http2Request {
 pub:
 	stream_id u32           // the stream to answer on
@@ -853,9 +854,12 @@ fn (mut c ServerConn) on_settings(fh FrameHeader, payload []u8, mut out []u8) Er
 		}
 		return .no_error
 	}
-	settings := parse_settings(payload) or { return .frame_size_error }
+	if payload.len % setting_len != 0 {
+		return .frame_size_error
+	}
 	mut window_changed := false
-	for st in settings {
+	for pos := 0; pos < payload.len; pos += setting_len {
+		st := read_setting(payload, pos)
 		if st.id == setting_initial_window_size {
 			if st.val > max_window {
 				return .flow_control_error

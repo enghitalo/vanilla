@@ -36,12 +36,14 @@ fn churn_heap() i64 {
 	return i64(mi.uordblks) + i64(mi.hblkhd)
 }
 
-// churn_request is one connection's whole opening: the preface, SETTINGS and
-// GET / with a literal it asks the HPACK table to index (as browsers do).
+// churn_request is one connection's whole opening: the preface, the SETTINGS
+// a browser sends, and GET / with a literal it asks the HPACK table to index
+// (as browsers do).
 fn churn_request() []u8 {
 	mut b := []u8{}
 	b << http2.preface
-	http2.write_settings(mut b, [])
+	http2.write_settings(mut b, [http2.Setting{ id: 1, val: 65536 }, http2.Setting{ id: 2, val: 0 },
+		http2.Setting{ id: 4, val: 131072 }, http2.Setting{ id: 6, val: 262144 }])
 	mut block := []u8{}
 	http2.encode_indexed(mut block, 2) // :method GET
 	http2.encode_indexed(mut block, 6) // :scheme http
@@ -168,7 +170,7 @@ fn test_large_messages_leak_nothing() ! {
 	}
 	// 600 small fields: over 16 KiB of header list.
 	mut fields := churn_request()
-	first := http2.preface.len + http2.frame_header_len // its own preface and SETTINGS
+	first := http2.preface.len + http2.frame_header_len + 4 * 6 // its own preface and SETTINGS
 	mut block := fields[first + http2.frame_header_len..].clone()
 	for _ in 0 .. 600 {
 		http2.encode_literal(mut block, 'x-a', 'b')
@@ -197,6 +199,28 @@ fn test_large_messages_leak_nothing() ! {
 	assert by_body < 2 * 1024 * 1024, '300 connections with a 60 KB echo grew the heap by ${by_body} bytes'
 }
 
+// SETTINGS frames full of entries, as many as a client cares to send.
+fn test_settings_allocate_nothing() ! {
+	if !churn_measures() {
+		return
+	}
+	mut entries := []http2.Setting{}
+	for _ in 0 .. 1000 {
+		entries << http2.Setting{
+			id:  6
+			val: 1
+		}
+	}
+	mut req := []u8{}
+	req << http2.preface
+	for _ in 0 .. 5 {
+		http2.write_settings(mut req, entries)
+	}
+	req << churn_request()[http2.preface.len..]
+	grown := churn_grown(req, churn_body, 300)!
+	assert grown < 128 * 1024, '300 connections with 5,000 settings grew the heap by ${grown} bytes'
+}
+
 // The preface as an HTTP/2 request, 20 streams of it on each connection: each
 // is refused without a state of its own.
 fn test_prefaces_over_http2_allocate_nothing() ! {
@@ -216,7 +240,7 @@ fn test_prefaces_over_http2_allocate_nothing() ! {
 		req << block
 	}
 	opening := churn_request()
-	first := http2.preface.len + http2.frame_header_len // its own preface and SETTINGS
+	first := http2.preface.len + http2.frame_header_len + 4 * 6 // its own preface and SETTINGS
 	mut get := opening[first..].clone()
 	get[8] = 41 // on stream 41, after the refused ones
 	req << get

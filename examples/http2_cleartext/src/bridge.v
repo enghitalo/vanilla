@@ -24,6 +24,7 @@ mut:
 	// buffer of its own because h1_res serves the next request in the burst.
 	parked         bool
 	park_shared    bool // the app watches a caller-owned fd (watch_fd_persistent)
+	shared_due     bool // a park on one timed out: its reply still wakes this state
 	park_stream_id u32
 	park_cont      core.WakeFn = unsafe { nil }
 	park_udata     voidptr
@@ -93,6 +94,7 @@ fn (mut b BridgeState) reset() {
 	b.conn.reset()
 	b.parked = false
 	b.park_shared = false
+	b.shared_due = false
 	b.park_stream_id = 0
 	b.park_cont = unsafe { nil }
 	b.park_udata = unsafe { nil }
@@ -121,11 +123,11 @@ fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 			return if bridge.finished() { core.Step.close } else { core.Step.done }
 		}
 		.closed {
-			// A stream parked on a caller-owned fd that others wait on: the
-			// worker still runs bridge_wake for it, to consume its reply in
-			// order, so the state cannot be another connection's. It is left
-			// out of the pool.
-			if !(bridge.parked && bridge.park_shared) {
+			// A stream parked, or timed out, on a caller-owned fd that others
+			// wait on: the worker still runs bridge_wake for it, to consume its
+			// reply in order, so the state cannot be another connection's. It
+			// is left out of the pool.
+			if !(bridge.shared_due || (bridge.parked && bridge.park_shared)) {
 				give_back_bridge(worker_state, mut bridge)
 			}
 		}
@@ -339,6 +341,9 @@ fn bridge_park(mut bridge BridgeState, stream_id u32, capture WatchCapture, mut 
 // response for exactly that stream.
 fn bridge_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	mut bridge := unsafe { &BridgeState(watch_payload) }
+	if event_loop.timed_out() && bridge.park_shared {
+		bridge.shared_due = true
+	}
 	mut capture := WatchCapture{}
 	mut probe_loop := core.EventLoop{
 		client_fd: event_loop.client_fd
