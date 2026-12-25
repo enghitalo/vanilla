@@ -10,26 +10,27 @@ import poll
 import server.backend_poll
 import socket
 import sync.stdatomic
+import time
 
 // run_poll_backend_impl runs the poll backend, and keeps for shutdown() what
 // ends it.
 fn run_poll_backend_impl(srv Server, mut threads []thread) {
+	// From here on only the workers close the listener. A drain() that came
+	// first closed it already: there is nothing to serve.
+	if !socket.hold_listener(&srv.listener_state.n) {
+		return
+	}
 	stop_fd, write_end := poll.wake_pipe()
 	stdatomic.store_i64(&srv.stop_fd.n, write_end)
 	stdatomic.store_i64(&srv.life.n, life_serving)
-	// Looked at after that store, while shutdown() sets draining and then looks
-	// at life: one of the two sees the other.
-	serve := stdatomic.load_i64(&srv.draining.n) == 0
-	if serve {
-		backend_poll.run_poll_backend(srv.socket_fd, srv.handler, srv.make_state, srv.on_worker_stop,
-			srv.after_server_start, srv.limits, srv.inflight, srv.active_conns, stop_fd, srv.stop_fd, mut
-			threads)
-	}
-	// With nothing to serve, no shutdown() may have come, and none finds
-	// workers to end after this.
-	if serve || !stdatomic.compare_and_swap_u64(unsafe { &u64(&srv.life.n) }, u64(life_serving),
-		u64(life_ending)) {
-		poll.take_wake(stop_fd)
+	backend_poll.run_poll_backend(srv.socket_fd, srv.listener_state, srv.handler, srv.make_state,
+		srv.on_worker_stop, srv.after_server_start, srv.limits, srv.inflight, srv.active_conns,
+		stop_fd, srv.stop_fd, mut threads)
+	poll.take_wake(stop_fd)
+	// shutdown() drains first, but maybe on another thread than the one that
+	// ended the workers: that one closes the listener they gave back.
+	for !socket.listener_released(&srv.listener_state.n) {
+		time.sleep(100 * time.microsecond)
 	}
 	socket.close_socket(stop_fd)
 	socket.close_socket(write_end)

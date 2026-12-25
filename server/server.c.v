@@ -73,16 +73,16 @@ pub mut:
 	// front in new_server so drain() can stop them ALL (not just worker 0's).
 	listener_fds []int
 	// Shared drain flag: the first drain() sets it, so an io_uring worker does
-	// not arm its accept again, and an IOCP acceptor stops; and run() on IOCP and
-	// poll does not start after it. Unused by the epoll backend, whose acceptor
-	// stops once its listener reports the shutdown (EPOLLHUP) or accept() says
-	// the listener is gone (socket.listener_gone).
+	// not arm its accept again, and an IOCP acceptor stops; and run() on IOCP
+	// does not start after it. Unused by the epoll and poll backends, which stop
+	// accepting once the listener reports the shutdown (EPOLLHUP) or accept()
+	// says that it is gone (socket.listener_gone).
 	draining &core.Counter = &core.Counter{}
 	// listener_state says which thread may close the listeners
-	// (socket.hold_listener): on epoll the acceptor, and on io_uring the last
-	// worker to stop accepting, while run() has them, so no number is freed under
-	// an accept (#163, #433). No acceptor of the other backends holds its own yet:
-	// there drain() closes it.
+	// (socket.hold_listener): on epoll the acceptor, and on io_uring and
+	// poll the last worker to stop accepting, while run() has them, so no number
+	// is freed under an accept (#163, #433). No acceptor of the other backends
+	// holds its own yet: there drain() closes it.
 	listener_state &core.Counter = &core.Counter{}
 	// life says whether run() has workers (life_new and the states after it),
 	// where shutdown() can end them: everywhere but on kqueue.
@@ -138,13 +138,15 @@ pub fn (s &Server) push_stats() PushStats {
 // connections); otherwise call shutdown(), which drains first.
 //
 // When it returns, the listener is closed and its number free, and so is its
-// unix_socket_path: whatever the grace, it waits for that close, microseconds,
-// or up to a second when the acceptor is held (by after_server_start, for one, or
-// on io_uring, whose workers accept, by requests that came before).
+// unix_socket_path: whatever the grace, it waits for that close, microseconds.
+// But when the acceptor is held (by after_server_start, for one, or on io_uring
+// and poll, whose workers accept, by requests that came before), it waits a
+// second and returns; the listener, which refuses clients by then, is closed
+// once the acceptor is let go.
 // An epoll listener is closed by the acceptor, woken by a shutdown(2) (#163:
 // closed from here, its number could go to a new listener while that thread
-// still called accept() on it), io_uring's by the last worker to end its
-// accept, for the same reason (#433), and the other backends' by drain()
+// still called accept() on it), io_uring's and poll's by the last worker to
+// stop accepting, for the same reason (#433), and the other backends' by drain()
 // itself.
 //
 // Only the first drain() or shutdown() stops anything. A later one, or one
@@ -258,11 +260,11 @@ fn (s Server) drain_for(grace_ms int, close_wait_ms int) {
 // examples/graceful_shutdown.
 pub fn (s Server) shutdown(grace_ms int) bool {
 	sw := time.new_stopwatch()
-	// io_uring's workers accept themselves: one that a handler holds keeps the
+	// io_uring's and poll's workers accept themselves: one that a handler holds keeps the
 	// listeners open, and must not keep the others from ending in time.
 	mut close_wait_ms := end_wait_ms
 	$if linux {
-		if s.io_multiplexing == .io_uring {
+		if s.io_multiplexing != .epoll {
 			close_wait_ms = 0
 		}
 	}
