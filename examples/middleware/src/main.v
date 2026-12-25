@@ -81,7 +81,7 @@ fn main() {
 		os.fd_read(wake.read_fd, 1) // blocks until SIGINT / SIGTERM
 		// Stop accepting, let in-flight requests log, end the workers.
 		if !srv.shutdown(2000) {
-			close_app(log, mut once) // a held worker, or a backend that cannot end its own
+			close_app(log, mut once) // a held worker
 		}
 	}()
 

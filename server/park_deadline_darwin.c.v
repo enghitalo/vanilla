@@ -19,6 +19,7 @@
 module server
 
 import kqueue
+import sync.stdatomic
 import time
 
 // KqTimer is one armed deadline, of a park or of a watch_fd_stream wait: when
@@ -159,10 +160,12 @@ fn (w &KqWorker) park_wait_ms() int {
 // fire_timers times out every park whose deadline is due by the batch clock,
 // earliest first (on_park_timeout), and every wait that did not park
 // (on_wait_timeout). Whatever they re-arm is due later than
-// w.now, so the loop ends.
+// w.now, so the loop ends. It ends early once Server.shutdown() stopped the
+// workers, as the batch of events does: with many due at once, each slow, it
+// would run long past the grace. What is left ends with the worker (stop).
 @[direct_array_access]
 fn (mut w KqWorker) fire_timers() {
-	for w.timers.len > 0 && w.timers[0].at <= w.now {
+	for w.timers.len > 0 && w.timers[0].at <= w.now && stdatomic.load_i64(&w.life.n) != life_ending {
 		fd := w.timers[0].fd
 		wait := w.timers[0].wait
 		mut cs := w.conns[fd]

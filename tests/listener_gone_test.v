@@ -26,11 +26,11 @@
 //
 // kqueue (macOS) has neither state. shutdown(2) on a listening socket fails
 // there with ENOTCONN and the socket goes on accepting, so Server.drain()
-// stops a kqueue server with the close alone. And a kqueue watches the number:
+// wakes a kqueue acceptor, which closes it. And a kqueue watches the number:
 // closing it (dup2 onto it closes it too) drops the filter even while the
 // socket lives on under another number, so no client wakes the acceptor
-// afterwards. What is left of #163 there is the acceptor that is already
-// inside its accept() burst when the close lands, and one check builds that:
+// afterwards. What is left there is the acceptor that is inside its accept()
+// burst when the drain comes, and one check builds that:
 //   - Server.drain() while a burst of connections is being accepted.
 // (An epoll acceptor is woken by the socket, so the checks that lose the
 // number already put it there every time.) Those run on kqueue as well, where
@@ -170,21 +170,15 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	addr := transport.ip_addr('127.0.0.1', h.port()) or { return error('no address') }
 	connected := C.connect(client, voidptr(&addr.data[0]), addr.len) == 0
 	cpu := cpu_us_while_idle(300)
-	$if macos {
-		// Put the listener back on its number for h.stop() (dup2 closes what took
-		// it): kqueue noticed nothing.
-		assert C.dup2(keep, lfd) == lfd
-	} $else {
-		// The server ended by itself (#470), and left alone what took the number:
-		// closing it works, and a connection still carries a byte each way.
-		assert h.server_ref().shutdown(2000), '${backend}, ${lost}: the server did not end'
-		if lost == .socket {
-			for fd in [lfd, int(other[1])] {
-				assert testkit.fd_write_all(fd, [u8(`y`)], 2000), '${backend}: the server shut down what took the number'
-			}
+	// The server ended by itself (#470; on kqueue it ends here), and left alone what took the number:
+	// closing it works, and a connection still carries a byte each way.
+	assert h.server_ref().shutdown(2000), '${backend}, ${lost}: the server did not end'
+	if lost == .socket {
+		for fd in [lfd, int(other[1])] {
+			assert testkit.fd_write_all(fd, [u8(`y`)], 2000), '${backend}: the server shut down what took the number'
 		}
-		assert (C.close(lfd) == 0) == (lost != .closed), '${backend}, ${lost}: the server closed what took the number'
 	}
+	assert (C.close(lfd) == 0) == (lost != .closed), '${backend}, ${lost}: the server closed what took the number'
 	C.close(keep)
 	C.close(client)
 	for fd in other {
@@ -196,9 +190,9 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	assert cpu < 60_000, '${backend}, ${lost}: spun once the listener number was lost: ${cpu} us of CPU in 300 ms'
 }
 
-// check_listener_closed_mid_burst has Server.drain() close the listener
-// under an acceptor that is busy accepting: its next accept() then fails with
-// EBADF. Each round queues `lg_burst` connections at once and closes the
+// check_listener_closed_mid_burst calls Server.drain() under an acceptor that
+// is busy accepting. On Windows that closes the listener, and its next accept()
+// then fails. Each round queues `lg_burst` connections at once and closes the
 // listener as soon as the first of them is counted, with the rest still in
 // the backlog. Whether the close lands before the acceptor is through is up
 // to the scheduler (about every other round, measured on the kqueue worker),
@@ -228,7 +222,7 @@ fn check_listener_closed_mid_burst(backend server.IOBackend) ! {
 		sw = time.new_stopwatch()
 		for stdatomic.load_i64(&srv.active_conns.n) == 0 && sw.elapsed().milliseconds() < 2000 {
 		}
-		h.stop() // Server.drain(): the close, from this thread
+		h.stop() // Server.drain()
 		for fd in fds {
 			C.close(fd)
 		}
@@ -261,6 +255,7 @@ fn test_kqueue_acceptor_stops_when_listener_number_is_lost() ! {
 		check_listener_number_lost(unsafe { server.IOBackend(0) }, .closed)!
 		check_listener_number_lost(unsafe { server.IOBackend(0) }, .file)!
 		check_listener_number_lost(unsafe { server.IOBackend(0) }, .socket)!
+		check_listener_number_lost(unsafe { server.IOBackend(0) }, .fresh)!
 	}
 }
 

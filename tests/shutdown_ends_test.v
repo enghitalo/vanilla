@@ -1,4 +1,3 @@
-// vtest build: linux || windows
 // suite: one-at-a-time io_uring
 // Server.shutdown() ends the server: when it gives true nothing of it is left,
 // so a process can run one server after another, and a program can clean up
@@ -10,7 +9,7 @@
 //     worker, with the worker's own fd still open; run() returns;
 //   * a response nobody reads, an upload that stalls, half a request, a request
 //     parked on its own socket and one on a fd of its own are cut, and a client
-//     whose parked request was answered does not hold its worker (Linux);
+//     whose parked request was answered does not hold its worker (not Windows);
 //   * parks that all time out at once are cut like a batch of requests;
 //   * a clientless watch on a UDP socket that has the server's port is closed
 //     (Linux);
@@ -31,7 +30,8 @@
 //     (Linux);
 //   * shutdown() with no run(), or before it, gives true, leaves no fd (Linux),
 //     and run() returns; run() returns after a drain() too;
-//   * a listener that dies with no drain() or shutdown() ends the server.
+//   * a listener that dies with no drain() or shutdown() ends the server (not
+//     macOS, where shutdown(2) does nothing to a listener).
 // Each on the platform's default backend and, on Linux, on io_uring, but for
 // what needs a subscription; and with `-d vanilla_poll` on the poll reactor,
 // but for what needs a watch. There a client in the middle of an upload stands
@@ -398,7 +398,7 @@ fn se_check_shutdown_ends_everything(backend server.IOBackend) ! {
 }
 
 fn test_work_in_every_state_is_cut() ! {
-	$if linux {
+	$if !windows {
 		for backend in se_watch_lanes()! {
 			se_check_work_in_every_state_is_cut(backend)!
 		}
@@ -875,6 +875,9 @@ fn test_a_forked_child() ! {
 // shutdown() does nothing to a listener): with nobody there to call shutdown(),
 // the server must end, not go on with its port closed (#470).
 fn test_a_lost_listener_ends_the_server() ! {
+	$if macos {
+		return
+	}
 	for backend in se_lanes()! {
 		mut st := &SeState{}
 		mut h := vtest.start(se_config(st, backend))!

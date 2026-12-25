@@ -73,26 +73,28 @@ pub mut:
 	// front in new_server so drain() can stop them ALL (not just worker 0's).
 	listener_fds []int
 	// Shared drain flag: the first drain() sets it, or listener_lost, so an
-	// io_uring worker does not arm its accept again, and an IOCP acceptor stops;
+	// io_uring worker does not arm its accept again, and a kqueue or IOCP
+	// acceptor stops;
 	// and run() on IOCP does not start after it. The epoll and poll backends
 	// stop accepting once the listener reports the shutdown (EPOLLHUP) or
 	// accept() says that it is gone (socket.listener_gone).
 	draining &core.Counter = &core.Counter{}
 	// listeners are listener_fds, and which thread may close them
-	// (socket.Listeners): on epoll the acceptor, and on io_uring and
+	// (socket.Listeners): on epoll and kqueue the acceptor, and on io_uring and
 	// poll the last worker to stop accepting, while run() has them, so no number
-	// is freed under an accept (#163, #433). No acceptor of the other backends
-	// holds its own yet: there drain() closes it.
+	// is freed under an accept (#163, #433). The acceptor of IOCP does not hold
+	// its own yet: there drain() closes it.
 	listeners &socket.Listeners = &socket.Listeners{}
 	// life says whether run() has workers (life_new and the states after it),
-	// where shutdown() can end them: everywhere but on kqueue.
+	// for shutdown() to end them.
 	life &core.Counter = &core.Counter{}
 	// stop_fd holds the eventfd that ends epoll's or io_uring's workers, or the
 	// write end of the pipe that ends poll's, once life is life_serving, and -1
 	// once shutdown() told them to (end_workers).
 	stop_fd &core.Counter = &core.Counter{}
 	// drain_fd holds 1 + the eventfd that tells io_uring's workers to stop
-	// accepting, once run() was called.
+	// accepting, or 1 + the kqueue that kqueue's acceptor waits on, once run()
+	// was called.
 	drain_fd &core.Counter = &core.Counter{}
 	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
 	// (empty on the other backends), opaque here and never freed (ConnHandles
@@ -141,13 +143,13 @@ pub fn (s &Server) push_stats() PushStats {
 // unix_socket_path: whatever the grace, it waits for that close, microseconds.
 // But when the acceptor is held (by after_server_start, for one, or on io_uring
 // and poll, whose workers accept, by requests that came before), it waits a
-// second and returns; the listener, which refuses clients by then, is closed
-// once the acceptor is let go.
+// second and returns; the listener, which refuses clients by then (not on
+// kqueue: there they wait in its backlog), is closed once the acceptor is let go.
 // An epoll listener is closed by the acceptor, woken by a shutdown(2) (#163:
 // closed from here, its number could go to a new listener while that thread
 // still called accept() on it), io_uring's and poll's by the last worker to
-// stop accepting, for the same reason (#433), and the other backends' by drain()
-// itself.
+// stop accepting, for the same reason (#433), kqueue's by the acceptor too,
+// and IOCP's by drain() itself.
 //
 // Only the first drain() or shutdown() stops anything. A later one, or one
 // made meanwhile, waits the same way, up to its own grace_ms.
@@ -233,8 +235,6 @@ fn (s Server) drain_for(grace_ms int, close_wait_ms int) {
 //     once the handler returns, and run() with it; another shutdown() then
 //     gives true. Called from a handler, shutdown() waits for that very
 //     handler, and gives false;
-//   - the backend's workers cannot be ended yet (kqueue): run()
-//     does not return, only the process's exit ends them;
 //   - on epoll, a connection that never sent a byte could not be found, and
 //     stays open: they are listed in /proc, which is not mounted, or the
 //     process is out of fds.
@@ -252,8 +252,7 @@ fn (s Server) drain_for(grace_ms int, close_wait_ms int) {
 //	srv.run()
 //	close_app(mut once)
 //
-// The `if` is not optional: without it a process with a held worker, or on a
-// backend that cannot end them, never exits. And close_app ends the process
+// The `if` is not optional: without it a process with a held worker never exits. And close_app ends the process
 // itself, once: it takes a lock that it never gives back, cleans up, and calls
 // exit(0). A held handler may return at any time, and run() with it, so both
 // threads may get there; two exit() at once can crash a process on a glibc
@@ -270,9 +269,6 @@ pub fn (s Server) shutdown(grace_ms int) bool {
 		}
 	}
 	s.drain_for(grace_ms, close_wait_ms)
-	if !ends_workers(s.io_multiplexing) {
-		return false
-	}
 	for {
 		// Once only, by whichever call finds them serving.
 		if stdatomic.compare_and_swap_u64(unsafe { &u64(&s.life.n) }, u64(life_serving),
@@ -350,6 +346,9 @@ fn (s Server) stop_listening() {
 			iou_signal_drain(s.drain_fd)
 		}
 	}
+	$if darwin {
+		kq_signal_drain(s.drain_fd)
+	}
 	// The socket file outlives the process unless removed. Before the listener
 	// closes: from then on another server may own the path
 	// (create_unix_server_socket also unlinks a stale one defensively).
@@ -409,10 +408,8 @@ pub:
 	// core.WorkerStartFn.
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// on_worker_stop runs once per worker, on its thread, as the last thing it
-	// does when shutdown() ends it: the counterpart of make_state. Linux (epoll,
-	// with or without TLS, io_uring and poll) and Windows/IOCP, the backends that
-	// shutdown() ends.
-	// See core.WorkerStopFn.
+	// does when shutdown() ends it: the counterpart of make_state. On every
+	// backend. See core.WorkerStopFn.
 	on_worker_stop core.WorkerStopFn = unsafe { nil }
 	// after_server_start runs ONCE on the main thread the moment the server is
 	// accepting connections (all listeners bound + listening, workers spawned),
@@ -487,11 +484,6 @@ pub fn new_server(config ServerConfig) !Server {
 		} $else {
 			return error('on_worker_start is only supported on the Linux epoll and io_uring, macOS kqueue and Windows IOCP backends')
 		}
-	}
-	// Nor does a backend whose workers shutdown() cannot end yet run
-	// on_worker_stop.
-	if config.on_worker_stop != unsafe { nil } && !ends_workers(config.io_multiplexing) {
-		return error('on_worker_stop is not supported on the macOS kqueue backend')
 	}
 
 	if config.unix_socket_path != '' {

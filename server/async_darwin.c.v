@@ -190,6 +190,7 @@ mut:
 	state      voidptr // make_state's value for this worker
 	inflight   &core.Counter = unsafe { nil }
 	active     &core.Counter = unsafe { nil }
+	life       &core.Counter = unsafe { nil } // Server.life: life_ending once shutdown() stopped the workers
 	tls_cfg    &tls.Config   = unsafe { nil } // the server's TLS config, nil for plain HTTP: an HTTPS connection starts with its handshake (conn_for)
 	// A continuation that answers no one (a tombstone's, run_orphan; a
 	// clientless watch's, run_background) appends to scratch. A request-owned
@@ -254,9 +255,10 @@ mut:
 }
 
 // process_kqueue_worker is the worker loop (one per worker thread). Client
-// fds (registered by the accept loop) and watched fds share this kqueue.
+// fds (registered by the accept loop) and watched fds share this kqueue. Returns
+// once the server has stopped (stop_darwin.c.v).
 @[direct_array_access]
-fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int) {
+fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int, on_worker_stop core.WorkerStopFn, life &core.Counter) {
 	mut state := voidptr(unsafe { nil })
 	if make_state != unsafe { nil } {
 		state = make_state()
@@ -279,6 +281,7 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		inflight: inflight
 		active:   active_conns
 		tls_cfg:  tls_cfg
+		life:     life
 	}
 	if !w.init_push(mbox, push_watermark) {
 		C.perror(c'kevent mailbox')
@@ -307,7 +310,7 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 	sweep_ns := u64(sweep_ms) * 1_000_000
 	mut events := [kq_max_events]C.kevent{}
 	w.batch = &events[0]
-	for {
+	for stdatomic.load_i64(&life.n) != life_ending {
 		// With a deadline armed, block only until the next scan is due (at most
 		// one interval): a traffic wake just before next_sweep skips the scan,
 		// and waiting a full interval after it would make expiry up to two
@@ -373,6 +376,10 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 			w.drain_mailbox()
 		}
 		for i in 0 .. nev {
+			// A handler may take long: shutdown() does not wait for a whole batch.
+			if stdatomic.load_i64(&life.n) == life_ending {
+				break
+			}
 			fd := int(events[i].ident)
 			failed := events[i].flags & (kqueue.ev_eof | kqueue.ev_error) != 0
 			if events[i].udata != unsafe { nil } {
@@ -435,6 +442,10 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 				w.free_closed() // it closes a connection whose wait can never end
 			}
 		}
+	}
+	w.stop()
+	if on_worker_stop != unsafe { nil } {
+		on_worker_stop(state)
 	}
 }
 

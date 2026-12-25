@@ -78,7 +78,7 @@ pub fn start(config server.ServerConfig) !&Harness
 pub fn (mut h Harness) fire(scripts []Script) !Outcome   // returns when THESE scripts' last round completed; conns stay open in the reactor
 pub fn (mut h Harness) wait(group Group, until fn (acc []u8) bool) !Outcome // block until predicate holds on every conn of the group (or EOF)
 pub fn (mut h Harness) send(group Group, bytes []u8, until fn (acc []u8) bool) !Outcome // write bytes on every still-open conn of the group, then wait like wait()
-pub fn (mut h Harness) stop()                             // close client fds, end the server (its workers too, but on kqueue; panics when they do not end)
+pub fn (mut h Harness) stop()                             // close client fds, end the server (its workers too; panics when they do not end)
 
 // Predicates (pure fns over accumulated bytes — the client-side mirror of the
 // server's pure handler):

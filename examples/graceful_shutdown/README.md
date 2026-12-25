@@ -70,9 +70,8 @@ after the request started, not at the 2 s cap.
   listener fds and the shared counters.
 - **The process ends in `close_app`, after `srv.run()`**, which returns once the
   workers have ended. `shutdown` gives `false` when that may never happen: a
-  handler that is stuck (the wait is the grace plus a second at most), or a
-  backend whose workers cannot be ended yet (kqueue). Only then the
-  thread calls `close_app` itself. A stuck handler may still return meanwhile,
+  handler that is stuck (the wait is the grace plus a second at most). Only then
+  the thread calls `close_app` itself. A stuck handler may still return meanwhile,
   and `srv.run()` with it, so `close_app` takes a lock and never gives it back:
   the cleanup runs once, and there is one `exit(0)`. Two at once can crash a
   process on a glibc older than 2.41.

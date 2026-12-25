@@ -174,11 +174,12 @@ fn (mut w KqWorker) cancel_wake_timer(mut cs KqConn) {
 }
 
 // on_push_event is an event of one of this file's two filters (see the top):
-// a connection's wake_after timer, or the mailbox's wake.
+// a connection's wake_after timer, or the mailbox's wake. The stop event
+// (stop_darwin.c.v) comes here too: the worker's loop looks for what it says.
 fn (mut w KqWorker) on_push_event(filter i16, ident u64, udata u64) {
 	if filter == kqueue.evfilt_timer {
 		w.on_wake_timer(ident, udata)
-	} else if filter == kqueue.evfilt_user {
+	} else if ident == kq_mailbox_ident {
 		w.on_mailbox_wake()
 	}
 }
@@ -334,11 +335,13 @@ fn (w &KqWorker) holds_watch(ext_fd int, fd int) bool {
 // goes to its connection only if that is still the connection the handle was
 // taken for (same id), still subscribed and not closing; otherwise it is
 // dropped and counted as stale. Each slot is freed after its delivery: the
-// wake fn's post_data() is a view into it.
+// wake fn's post_data() is a view into it. Once Server.shutdown() stopped the
+// workers what is left is not delivered: a ring of slow wake fns would run long
+// past the grace.
 @[direct_array_access]
 fn (mut w KqWorker) drain_mailbox() {
 	mut m := w.mbox
-	for n := 0; n < kq_mailbox_drain_max && m.ready(); n++ {
+	for n := 0; n < kq_mailbox_drain_max && m.ready() && stdatomic.load_i64(&w.life.n) != life_ending; n++ {
 		pos := m.head
 		mut slot := unsafe { &m.slots[int(pos & m.mask)] }
 		fd := slot.fd

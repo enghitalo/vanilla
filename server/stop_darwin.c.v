@@ -1,0 +1,138 @@
+module server
+
+// How a kqueue server ends (Server.shutdown(), once its drain is over).
+//
+// Server.life says it (life_ending), and each kqueue has a user event that
+// wakes the thread waiting on it, to look: the acceptor's is triggered by
+// drain() (kq_signal_drain), a worker's by the acceptor. A worker looks at
+// Server.life between two events, two timers and two posts too.
+// Every fd is closed by the thread that uses it: a worker closes its
+// connections and its request-owned watches (KqWorker.stop); the acceptor, the
+// listener and, once it has joined the workers, the kqueues. A worker held by a
+// handler keeps everything it has until the handler returns.
+//
+// A post through a ConnHandle that outlived the server wakes nobody: `sleeping`
+// is 0. One that was between its look at that and its kevent(2) finds the
+// kqueue closed, or its number another file's, which kevent(2) refuses.
+import core
+import kqueue
+import socket
+import sync.stdatomic
+
+// The event that wakes a thread to look whether it is to stop: an EVFILT_USER
+// ident that is not the mailbox's, and the udata its events carry (not nil: nil
+// marks a connection's own event).
+const kq_stop_ident = u64(2)
+const kq_stop_udata = voidptr(1)
+
+// new_stoppable_kqueue makes a kqueue with the stop event in it. exit(1), after
+// perror, when it cannot.
+fn new_stoppable_kqueue() int {
+	kq := kqueue.create_kqueue_fd() // reports its own failure
+	if kq < 0 {
+		exit(1)
+	}
+	if kqueue.add_user_event(kq, kq_stop_ident, kq_stop_udata) < 0 {
+		C.perror(c'kevent stop')
+		exit(1)
+	}
+	return kq
+}
+
+// kq_signal_drain wakes the acceptor for its part of drain(): shutdown(2) does
+// nothing to a listener on macOS. If run() was not called yet there is none to
+// wake, and it will look at `draining`.
+fn kq_signal_drain(drain_fd &core.Counter) {
+	kq := int(stdatomic.load_i64(&drain_fd.n)) - 1
+	if kq >= 0 {
+		kqueue.trigger_user_event(kq, kq_stop_ident, kq_stop_udata)
+	}
+}
+
+// stop is a worker's last step but on_worker_stop, on its own thread: its
+// connections are closed, whatever they were doing, its watch_fd_stream waits
+// get .cancelled and its subscriptions their .closed, and its clientless
+// watch_fd watches end. A caller-owned fd (watch_fd_persistent) stays open:
+// on_worker_stop closes it.
+@[direct_array_access]
+fn (mut w KqWorker) stop() {
+	if w.mbox_armed {
+		// What subscribed since .shutdown was delivered is due one: its wake
+		// may be behind the stop.
+		w.on_mailbox_wake()
+	}
+	w.cancel_all_waits()
+	for fd in 0 .. w.conns.len {
+		if w.is_conn(fd) {
+			mut cs := w.conns[fd]
+			w.close_conn(fd, mut cs)
+		}
+	}
+	w.notify_closed()
+	// What is left in the kqueue: out, so that close_unseen finds connections
+	// only.
+	for fd in 0 .. w.watches.len {
+		if !w.watches[fd].armed || w.closed_under(fd) {
+			continue
+		}
+		if w.watches[fd].client_fd == kq_watch_background && !w.watches[fd].persistent
+			&& w.watches[fd].queue.len == 0 {
+			C.close(fd)
+			continue
+		}
+		kqueue.change_fd_in_kqueue(w.kq, fd, if w.watches[fd].writable {
+			kqueue.evfilt_write
+		} else {
+			kqueue.evfilt_read
+		}, kqueue.ev_delete, unsafe { nil })
+	}
+}
+
+// cancel_all_waits gives every wait of a worker that ends its last call, for
+// persistent fds too: no reply will be read any more. The fds that were the
+// waits' own are closed.
+@[direct_array_access]
+fn (mut w KqWorker) cancel_all_waits() {
+	for ext_fd in 0 .. w.watches.len {
+		alone := !w.watches[ext_fd].persistent && w.watches[ext_fd].queue.len == 0
+		mut i := -1 // the head, then those behind it
+		for w.watches[ext_fd].client_fd != kq_watch_free && i < w.watches[ext_fd].queue.len {
+			slot := if i < 0 { w.watches[ext_fd].KqSlot } else { w.watches[ext_fd].queue[i] }
+			mut conn_id := u64(0)
+			if slot.client_fd == kq_watch_wait {
+				mut cs := w.conns[slot.conn]
+				conn_id = cs.conn_id
+				w.close_wait(mut cs, cs.wait_index(slot.udata))
+			} else if slot.client_fd != kq_watch_dead_wait {
+				i++
+				continue
+			}
+			w.note_cancelled(slot, conn_id, -1)
+			if i >= 0 {
+				w.watches[ext_fd].queue.delete(i)
+				continue
+			}
+			w.next_head(ext_fd)
+			if alone && !w.closed_under(ext_fd) {
+				w.watches[ext_fd].armed = false
+				C.close(ext_fd)
+			}
+		}
+	}
+}
+
+// close_unseen closes the connections that no worker knows: with no timeout to
+// arm, nothing told the worker about one that never sent a byte, and only its
+// kqueue has it. It is asked for each number up to last_fd, the highest a
+// connection had, by a change that changes nothing; nothing but connections is
+// left there (KqWorker.stop). The workers have ended.
+fn close_unseen(worker_kqs []int, last_fd int, active_conns &core.Counter) {
+	for kq in worker_kqs {
+		for fd := 0; fd <= last_fd && stdatomic.load_i64(&active_conns.n) > 0; fd++ {
+			if kqueue.change_fd_in_kqueue(kq, fd, kqueue.evfilt_read, kqueue.ev_enable, unsafe { nil }) == 0 {
+				stdatomic.add_i64(&active_conns.n, -1)
+				socket.close_socket(fd)
+			}
+		}
+	}
+}
