@@ -136,7 +136,8 @@ fn iou_park_wait_ns(w &io_uring.Worker) u64 {
 @[direct_array_access; noinline]
 fn iou_fire_timers(mut env IouEnv, limits Limits, active_conns &core.Counter) {
 	now := time.sys_mono_now()
-	for env.worker.timers.len > 0 && env.worker.timers[0].at <= now {
+	for env.worker.timers.len > 0 && env.worker.timers[0].at <= now
+		&& stdatomic.load_i64(&env.life.stop.n) >= 0 {
 		mut conn := env.worker.timers[0].conn
 		iou_on_park_timeout(mut env, mut *conn, limits, active_conns)
 	}

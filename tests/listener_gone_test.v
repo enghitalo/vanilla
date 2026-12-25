@@ -264,9 +264,8 @@ fn test_iocp_acceptor_stops_when_listener_closes_mid_burst() ! {
 	}
 }
 
-// TCP only, one server (an io_uring server's rings outlive it, #153): the
-// AF_UNIX shutdown(2) completes no accept on io_uring (see Server.drain),
-// and an armed accept holds the listening socket itself, not its number.
+// TCP only: shutdown(2) on an AF_UNIX listener completes no accept on io_uring
+// (docs/LOCAL_IPC.md).
 fn test_iouring_acceptor_stops_on_shut_down_listener() ! {
 	$if linux {
 		if !vtest.iouring_ready()! {

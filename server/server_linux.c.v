@@ -38,10 +38,10 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 
 // run starts the workers and serves on the calling thread, which it keeps:
 // it prints the listening line, calls after_server_start, then accepts
-// (epoll) or sleeps (io_uring, poll). On epoll it returns once shutdown() has
-// ended the workers, or at once when drain() or shutdown() came first; on the
-// other two it never returns, and shutdown() gives false: end the process with
-// exit() then (see Server.shutdown). A failed epoll/eventfd setup or io_uring
+// (epoll) or sleeps (io_uring, poll). On epoll and io_uring it returns once
+// shutdown() has ended the workers, or at once when drain() or shutdown() came
+// first; on poll it never returns, and shutdown() gives false: end the process
+// with exit() then (see Server.shutdown). A failed epoll/eventfd setup or io_uring
 // ring ends the process with exit(1).
 pub fn (mut srv Server) run() {
 	run_selected_backend(srv, mut srv.threads)
@@ -67,7 +67,7 @@ fn run_epoll(srv Server, mut threads []thread) {
 
 // ends_workers reports whether shutdown() can end the workers of `backend`.
 fn ends_workers(backend IOBackend) bool {
-	return backend == .epoll
+	return backend != .poll
 }
 
 // end_workers tells the workers to end (life has just left life_serving).

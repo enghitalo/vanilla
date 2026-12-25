@@ -81,6 +81,9 @@ pub const op_ignored = u8(6)
 // op_hangup: the poll that tells when a parked connection's client leaves
 // (prepare_hangup_poll).
 pub const op_hangup = u8(7)
+// op_wake: the poll on an eventfd by which another thread wakes the worker
+// (prepare_wake): only the thread that owns a ring may post to it.
+pub const op_wake = u8(8)
 
 // poll(2) event bits (asm-generic/poll.h; identical values to the epoll bits) for
 // prepare_poll masks and for decoding a poll CQE's res (which carries the RETURNED
@@ -600,6 +603,7 @@ pub fn submit_and_wait_timeout(ring &Ring, wait_nr u32, ts &KernelTimespec) int 
 // with one cq_advance(n) once the batch is dispatched. When the CQ is empty but
 // the kernel holds completions back (see cq_needs_flush), one
 // io_uring_enter(GETEVENTS) posts them first.
+@[inline]
 pub fn peek_batch_cqe(ring &Ring, cqes &&Cqe, count u32) u32 {
 	mut flushed := false
 	for {
@@ -739,9 +743,12 @@ pub mut:
 	socket_fd     int
 	use_multishot bool
 	verbose       bool
-	conns         []Connection
-	free_stack    []int
-	free_top      int
+	// accept_armed: the accept is posted, and its last completion (the one
+	// without F_MORE) has not been handled.
+	accept_armed bool
+	conns        []Connection
+	free_stack   []int
+	free_top     int
 	// Lowest conns index ever handed out. pool_acquire hands slots out top-down
 	// and reuses released ones first, so only [used_lo, conns.len) can be live —
 	// the deadline sweep scans just that range (it tracks peak concurrency, not
@@ -758,10 +765,7 @@ pub mut:
 	//   inflight — this worker's own in-flight counter (requests being handled,
 	//     posted response sends, connections parked on a watch); Server.shutdown()
 	//     sums all workers' counters to drain precisely. nil ⇒ not tracked.
-	//   draining — shared flag set by Server.shutdown(); the accept handler stops
-	//     re-arming once it is non-zero, so the worker quits accepting. nil ⇒ off.
 	inflight &core.Counter = unsafe { nil }
-	draining &core.Counter = unsafe { nil }
 	// The connection identities this worker hands out: next_conn_id up to
 	// end_conn_id, a block of the process's (server's iou_take_conn_id).
 	next_conn_id u64
@@ -905,6 +909,22 @@ pub fn pool_release(mut w Worker, mut c Connection) {
 	}
 }
 
+// pool_free frees the pool of a worker that has ended: every connection was
+// released, and the kernel holds no buffer of theirs any more (each recv and
+// send has completed).
+@[manualfree]
+pub fn pool_free(mut w Worker) {
+	unsafe {
+		for i in w.used_lo .. w.conns.len {
+			w.conns[i].read_buf.free()
+			w.conns[i].response_buffer.free()
+		}
+		w.conns.free()
+		w.free_stack.free()
+		w.timers.free()
+	}
+}
+
 // Wrapper functions that work with const pointers
 pub fn pool_acquire_from_ptr(worker &Worker, fd int) &Connection {
 	mut w := unsafe { &Worker(worker) }
@@ -932,6 +952,25 @@ pub fn prepare_accept(ring &Ring, socket_fd int, multishot bool) bool {
 			fd:        socket_fd
 			op_flags:  if multishot { u32(C.SOCK_NONBLOCK) } else { u32(0) }
 			user_data: encode_user_data(op_accept, nil)
+		}
+	}
+	return true
+}
+
+// prepare_accept_cancel posts the end of the armed accept: that completes with
+// -ECANCELED, unless it just completed otherwise. This request's own
+// completion (op_ignored) says nothing. Returns false if the SQ is full.
+pub fn prepare_accept_cancel(ring &Ring) bool {
+	sqe := get_sqe(ring)
+	if unsafe { sqe == nil } {
+		return false
+	}
+	unsafe {
+		*sqe = Sqe{
+			opcode:    ioring_op_async_cancel
+			fd:        -1
+			addr:      encode_user_data(op_accept, nil)
+			user_data: encode_user_data(op_ignored, nil)
 		}
 	}
 	return true
@@ -1052,6 +1091,12 @@ pub fn prepare_poll(ring &Ring, fd int, poll_mask u32) bool {
 // taken for the present one's.
 pub fn prepare_tagged_poll(ring &Ring, fd int, poll_mask u32, tag u16) bool {
 	return queue_poll(ring, fd, poll_mask, 0, encode_poll(fd, tag))
+}
+
+// prepare_wake polls an eventfd that another thread writes to wake this one
+// (op_wake). Returns false if the SQ is full.
+pub fn prepare_wake(ring &Ring, fd int) bool {
+	return queue_poll(ring, fd, pollin, 0, encode_user_data(op_wake, nil))
 }
 
 // prepare_lasting_poll is prepare_tagged_poll that does not end with its first

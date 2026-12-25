@@ -134,14 +134,14 @@ fn main() {
 `shutdown()` gives `true` when nothing of the server is left: its threads and
 connections are gone, and `run()` returns. It gives `false`, at most a second
 after the grace, when a handler is still running (`run()` returns once it has) or
-the backend cannot end its workers yet (io_uring, kqueue and poll, where `run()`
-never returns). Then the thread ends the process itself. Keep the `if`, so that
+the backend cannot end its workers yet (kqueue and poll, where `run()` never
+returns). Then the thread ends the process itself. Keep the `if`, so that
 otherwise the end is `main`'s; and keep the lock, because a slow handler may
 return just then, and two `exit()` at once can crash a process on a glibc older
 than 2.41.
 
 What each worker made in `make_state` is released in
-`ServerConfig.on_worker_stop` (epoll and IOCP), the last thing a worker runs. If
+`ServerConfig.on_worker_stop` (epoll, io_uring and IOCP), the last thing a worker runs. If
 your workers have something left to do once the server has stopped accepting,
 call `srv.drain(grace_ms)` first: it stops accepting and waits for the requests
 in flight, and leaves the workers running until `shutdown()`.

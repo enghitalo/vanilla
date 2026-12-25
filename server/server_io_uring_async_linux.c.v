@@ -173,6 +173,7 @@ mut:
 	h        core.Handler = unsafe { nil }
 	state    voidptr
 	worker   &io_uring.Worker = unsafe { nil }
+	life     &IouLife         = unsafe { nil } // shared with the server's other workers
 	watches  []IouWatchEntry
 	cur_conn &io_uring.Connection = unsafe { nil }
 	// Polls that could not be queued because the SQ was momentarily full. The
@@ -209,6 +210,9 @@ mut:
 	// another that is not open either; each watch would fail at once, and run
 	// the continuation again, for good (#153). See iou_names_no_file.
 	failed_fd int = -1
+	// accept_over: this worker takes no connection any more
+	// (iou_stop_accepting).
+	accept_over bool
 	// The reused `response` of a tombstone's continuation, whose output is
 	// discarded (the epoll Reactor.scratch twin: a fresh array per tombstone
 	// grew per disconnect, a leak under -gc none).
@@ -1129,9 +1133,9 @@ fn iou_run_background(mut env IouEnv, ext_fd int, cont core.WakeFn, udata voidpt
 
 // iou_hold_free_number is backend_epoll's hold_free_number (#257): it holds fd
 // number n, a dead client's, for its tombstone's run, so that no fd the run
-// creates (nor another thread) gets it. The duplicate is of this worker's
-// listener, which the run never sees: a watch on n is refused before any
-// poll. Returns n, held, or -1 when n is taken. iou_release_hold undoes it.
+// creates (nor another thread) gets it. The duplicate is of the server's
+// stop eventfd, open for as long as a worker runs, which the run never sees: a
+// watch on n is refused before any poll. Returns n, held, or -1 when n is taken. iou_release_hold undoes it.
 fn iou_hold_free_number(src int, n int) int {
 	held := C.fcntl(src, C.F_DUPFD_CLOEXEC, n)
 	if held == n {
@@ -1198,7 +1202,7 @@ fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err boo
 	// The dead client's number, unless its connection still holds it, is
 	// held for the run (#257): see iou_hold_free_number.
 	hold := if slot.client_fd >= 0 && !iou_serves(slot.conn, slot.conn_id) {
-		iou_hold_free_number(env.worker.socket_fd, slot.client_fd)
+		iou_hold_free_number(env.life.stop_fd, slot.client_fd)
 	} else {
 		-1
 	}
@@ -1206,7 +1210,7 @@ fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err boo
 	dead_step := call_wake(slot.cont, mut env.scratch, ext_fd, ready_err, slot.udata, env.state, mut
 		dead_loop)
 	if hold >= 0 {
-		iou_release_hold(env.worker.socket_fd, hold)
+		iou_release_hold(env.life.stop_fd, hold)
 	}
 	env.rearming_dead = false
 	env.dead_held = false

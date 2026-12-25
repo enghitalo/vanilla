@@ -14,7 +14,7 @@ module main
 //
 // The end of the process is close_app(), after srv.run(). shutdown() gives false
 // when run() may never return: a handler that is stuck, or a backend whose
-// workers it cannot end yet (io_uring, kqueue). Only then does the thread call
+// workers it cannot end yet (kqueue). Only then does the thread call
 // close_app() itself. The stuck handler may still return, and run() with it, so
 // close_app() is made for two callers: the first one ends the process.
 //

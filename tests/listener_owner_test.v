@@ -1,5 +1,7 @@
 // vtest build: linux
-// An epoll listener is closed by the thread that uses it last (#163).
+// suite: one-at-a-time io_uring
+// A listener is closed by the thread that uses it last (#163, #433): on epoll
+// the server's acceptor, on io_uring the last worker to end its accept.
 // Server.shutdown() used to shut the listener down and close it from the
 // calling thread, while the server's acceptor could still call accept() on
 // its number. The next socket() in the process took that number at once: in
@@ -89,6 +91,13 @@ fn lo_target(fd int) string {
 	return os.readlink('/proc/self/fd/${fd}') or { '' }
 }
 
+// lo_open reports whether the AF_UNIX socket `inode` still exists: an armed
+// accept holds it after its number is closed. (A TCP listener that was shut
+// down is in no list.)
+fn lo_open(inode string) bool {
+	return (os.read_lines('/proc/net/unix') or { []string{} }).any(it.split(' ').contains(inode))
+}
+
 // lo_wait_free waits up to `ms` for the number `fd` to be free.
 fn lo_wait_free(fd int, ms int) bool {
 	for _ in 0 .. ms {
@@ -121,9 +130,10 @@ fn lo_answers(mut h vtest.Harness, n int, want string) !int {
 
 // lo_start_busy starts a one-worker server whose worker is inside a request,
 // until lo_busy.hold is 0.
-fn lo_start_busy(path string) !&vtest.Harness {
+fn lo_start_busy(backend server.IOBackend, path string) !&vtest.Harness {
 	stdatomic.store_i64(&lo_busy.hold, 1)
 	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing:  backend
 		unix_socket_path: path
 		workers:          1
 		handler:          lo_handler_slow
@@ -143,20 +153,27 @@ fn lo_start_busy(path string) !&vtest.Harness {
 	return error('the request did not reach its handler')
 }
 
-fn check_listener_left_to_acceptor(uds bool) ! {
+fn check_listener_left_to_acceptor(backend server.IOBackend, uds bool) ! {
 	entered := chan bool{cap: 1}
 	release := chan bool{cap: 1}
+	// The acceptor holds the listener, and waits on it only once this returns:
+	// on epoll the thread in run(), on io_uring the worker.
+	hold := fn [entered, release] () {
+		entered <- true
+		_ := <-release
+	}
+	hold_worker := fn [hold] () voidptr {
+		hold()
+		return unsafe { nil }
+	}
 	mut srv := server.new_server(server.ServerConfig{
+		io_multiplexing:    backend
 		port:               0
 		unix_socket_path:   lo_path('held', uds)
 		workers:            1
 		handler:            lo_handler_a
-		after_server_start: fn [entered, release] () {
-			// The acceptor holds the listener, and waits on it only once
-			// this returns.
-			entered <- true
-			_ := <-release
-		}
+		make_state:         if backend == .io_uring { hold_worker } else { unsafe { nil } }
+		after_server_start: if backend == .io_uring { unsafe { nil } } else { hold }
 	})!
 	lfd := srv.socket_fd
 	listener := lo_target(lfd)
@@ -178,7 +195,7 @@ fn check_listener_left_to_acceptor(uds bool) ! {
 	kept := lo_target(lfd)
 	release <- true
 	freed := lo_wait_free(lfd, 2000)
-	assert started, 'uds ${uds}: after_server_start did not run within 2 s'
+	assert started, 'uds ${uds}: the acceptor did not start within 2 s'
 	assert listener.starts_with('socket:'), 'uds ${uds}: ${listener}'
 	assert kept == listener, 'uds ${uds}: drain() closed the listener while its acceptor held it (the number now names "${kept}")'
 	assert waited >= 900 && waited < 3000, 'uds ${uds}: drain(0) waited ${waited} ms for a held acceptor, not one second'
@@ -186,25 +203,29 @@ fn check_listener_left_to_acceptor(uds bool) ! {
 }
 
 // With no grace too: the wait for the close is not the drain.
-fn check_listener_number_free_on_return(uds bool, grace_ms int) ! {
+fn check_listener_number_free_on_return(backend server.IOBackend, uds bool, grace_ms int) ! {
 	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing:  backend
 		unix_socket_path: lo_path('free', uds)
 		workers:          1
 		handler:          lo_handler_a
 	})!
 	lfd := h.server_ref().socket_fd
+	inode := lo_target(lfd).all_after('[').all_before(']')
 	served := lo_answers(mut h, 1, lo_a)!
 	h.server_ref().drain(grace_ms)
 	left := lo_target(lfd)
+	open := lo_open(inode)
 	assert served == 1, 'uds ${uds}: the server did not answer'
 	h.stop()
 	assert left == '', 'uds ${uds}: the listener was still open when drain(${grace_ms}) returned (${left})'
+	assert !open, 'uds ${uds}: something still held the listening socket when drain(${grace_ms}) returned'
 }
 
 // Two calls at once: neither returns while the request is still running, and
 // the one with no grace does not wait for it.
-fn check_calls_meanwhile(uds bool) ! {
-	mut h := lo_start_busy(lo_path('meanwhile', uds))!
+fn check_calls_meanwhile(backend server.IOBackend, uds bool) ! {
+	mut h := lo_start_busy(backend, lo_path('meanwhile', uds))!
 	inflight := h.server_ref().inflight[0]
 	srv := h.server_ref()
 	done := chan i64{cap: 2}
@@ -224,8 +245,9 @@ fn check_calls_meanwhile(uds bool) ! {
 	assert left == [i64(0), 0], 'uds ${uds}: a drain(5000) returned with the request still running'
 }
 
-fn check_second_drain_leaves_number_alone(uds bool) ! {
+fn check_second_drain_on(backend server.IOBackend, uds bool) ! {
 	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing:  backend
 		unix_socket_path: lo_path('twice', uds)
 		workers:          1
 		handler:          lo_handler_a
@@ -256,28 +278,58 @@ fn check_second_drain_leaves_number_alone(uds bool) ! {
 	assert read, 'uds ${uds}: a second drain() shut down or closed what took the listener number'
 }
 
-fn test_epoll_drain_leaves_listener_to_its_acceptor() ! {
-	check_listener_left_to_acceptor(false)!
-	check_listener_left_to_acceptor(true)!
+fn check_drain_leaves_listener_to_its_acceptor(backend server.IOBackend) ! {
+	check_listener_left_to_acceptor(backend, false)!
+	check_listener_left_to_acceptor(backend, true)!
 }
 
-fn test_epoll_listener_number_free_when_drain_returns() ! {
-	for grace_ms in [0, 500] {
-		check_listener_number_free_on_return(false, grace_ms)!
-		check_listener_number_free_on_return(true, grace_ms)!
+fn test_epoll_drain_leaves_listener_to_its_acceptor() ! {
+	check_drain_leaves_listener_to_its_acceptor(.epoll)!
+}
+
+fn test_iouring_drain_leaves_listener_to_its_acceptor() ! {
+	if vtest.iouring_ready()! {
+		check_drain_leaves_listener_to_its_acceptor(.io_uring)!
 	}
 }
 
+fn check_listener_number_free_when_drain_returns(backend server.IOBackend) ! {
+	for grace_ms in [0, 500] {
+		check_listener_number_free_on_return(backend, false, grace_ms)!
+		check_listener_number_free_on_return(backend, true, grace_ms)!
+	}
+}
+
+fn test_epoll_listener_number_free_when_drain_returns() ! {
+	check_listener_number_free_when_drain_returns(.epoll)!
+}
+
+fn test_iouring_listener_number_free_when_drain_returns() ! {
+	if vtest.iouring_ready()! {
+		check_listener_number_free_when_drain_returns(.io_uring)!
+	}
+}
+
+fn check_drain_calls_meanwhile_wait_too(backend server.IOBackend) ! {
+	check_calls_meanwhile(backend, false)!
+	check_calls_meanwhile(backend, true)!
+}
+
 fn test_epoll_drain_calls_meanwhile_wait_too() ! {
-	check_calls_meanwhile(false)!
-	check_calls_meanwhile(true)!
+	check_drain_calls_meanwhile_wait_too(.epoll)!
+}
+
+fn test_iouring_drain_calls_meanwhile_wait_too() ! {
+	if vtest.iouring_ready()! {
+		check_drain_calls_meanwhile_wait_too(.io_uring)!
+	}
 }
 
 // The path is free as soon as the listener is closed: the server that takes it
 // then must not lose its socket file when the first one's drain ends.
 fn test_epoll_drain_leaves_the_next_servers_path() ! {
 	path := lo_path('next', true)
-	mut a := lo_start_busy(path)!
+	mut a := lo_start_busy(.epoll, path)!
 	lfd := a.server_ref().socket_fd
 	srv := a.server_ref()
 	done := chan bool{cap: 1}
@@ -302,19 +354,30 @@ fn test_epoll_drain_leaves_the_next_servers_path() ! {
 	assert served == 4, 'server B answered ${served} of 4 after server A had drained'
 }
 
+fn check_second_drain_leaves_number_alone(backend server.IOBackend) ! {
+	check_second_drain_on(backend, false)!
+	check_second_drain_on(backend, true)!
+}
+
 fn test_epoll_second_drain_leaves_number_alone() ! {
-	check_second_drain_leaves_number_alone(false)!
-	check_second_drain_leaves_number_alone(true)!
+	check_second_drain_leaves_number_alone(.epoll)!
+}
+
+fn test_iouring_second_drain_leaves_number_alone() ! {
+	if vtest.iouring_ready()! {
+		check_second_drain_leaves_number_alone(.io_uring)!
+	}
 }
 
 // No acceptor holds the listener: drain() closes it. A run() after it has
 // nothing to serve, and returns (it used to register the closed number with
 // epoll, which then failed, and end the process with exit(1)).
-fn test_epoll_drain_before_run_closes_listener() ! {
+fn check_drain_before_run_closes_listener(backend server.IOBackend) ! {
 	mut srv := server.new_server(server.ServerConfig{
-		port:    0
-		workers: 1
-		handler: lo_handler_a
+		io_multiplexing: backend
+		port:            0
+		workers:         1
+		handler:         lo_handler_a
 	})!
 	lfd := srv.socket_fd
 	srv.drain(0)
@@ -336,18 +399,29 @@ fn test_epoll_drain_before_run_closes_listener() ! {
 	assert returned, 'run() after drain() did not return within 2 s'
 }
 
+fn test_epoll_drain_before_run_closes_listener() ! {
+	check_drain_before_run_closes_listener(.epoll)!
+}
+
+fn test_iouring_drain_before_run_closes_listener() ! {
+	if vtest.iouring_ready()! {
+		check_drain_before_run_closes_listener(.io_uring)!
+	}
+}
+
 // The issue's sequence, many times over: each server B gets the number of the
 // listener server A had, and every connection must reach B's handler, none a
 // stopped server's acceptor.
 // The old race hit only now and then, so this one is a smoke test:
 // the held acceptor and the second call above always caught it.
-fn test_epoll_stopped_server_takes_no_connection_of_the_next() ! {
+fn check_stopped_server_takes_no_connection_of_the_next(backend server.IOBackend) ! {
 	path := lo_path('ab', true)
 	rounds := 16
 	conns := 16
 	mut reused := 0
 	for round in 0 .. rounds {
 		mut a := vtest.start(server.ServerConfig{
+			io_multiplexing:  backend
 			unix_socket_path: path
 			workers:          2
 			handler:          lo_handler_a
@@ -357,6 +431,7 @@ fn test_epoll_stopped_server_takes_no_connection_of_the_next() ! {
 		served_a := lo_answers(mut a, 4, lo_a)!
 		a.stop()
 		mut b := vtest.start(server.ServerConfig{
+			io_multiplexing:  backend
 			unix_socket_path: path
 			workers:          2
 			handler:          lo_handler_b
@@ -370,4 +445,14 @@ fn test_epoll_stopped_server_takes_no_connection_of_the_next() ! {
 		assert served_b == conns, 'round ${round}: server B answered ${served_b} of ${conns} itself'
 	}
 	assert reused > 0, 'no server B got the number of A`s listener: the sequence was not exercised'
+}
+
+fn test_epoll_stopped_server_takes_no_connection_of_the_next() ! {
+	check_stopped_server_takes_no_connection_of_the_next(.epoll)!
+}
+
+fn test_iouring_stopped_server_takes_no_connection_of_the_next() ! {
+	if vtest.iouring_ready()! {
+		check_stopped_server_takes_no_connection_of_the_next(.io_uring)!
+	}
 }
