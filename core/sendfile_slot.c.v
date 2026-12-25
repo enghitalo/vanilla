@@ -81,20 +81,19 @@ pub fn set_queue_file_allowed(allowed bool) {
 // same rules on a plain-HTTP connection with macOS's sendfile(2), which
 // copies the file's pages into the socket buffer inside the kernel, and
 // refuses the hand-off on an HTTPS one. The IOCP worker (Windows) follows them
-// too, on plain HTTP and HTTPS, and reads the file a chunk at a time. A
-// response that also hands its connection over (core.queue_takeover) may queue
-// a region there of up to max_pending_write_bytes: the kqueue and IOCP workers
-// read it into memory, so that the new protocol's bytes follow it. A larger one
-// is sent whole, and the connection then closes without being taken over. That
-// bound is on a region handed off, not on the response: a handler that appends
-// the bytes itself, as it must where queue_file returns false (every HTTPS
-// connection on kqueue), is taken over whatever their size. The fd must stay
-// open and is never closed by the worker (assets keep one fd open for their
-// whole life; sendfile() with an explicit offset never touches the fd's own
-// position, so the same fd is safe to send concurrently from many
-// connections/threads. On Windows, where one opened for ordinary reads lets a
-// single thread read at a time, open it for overlapped reads, as static_assets
-// does: file_sig.h).
+// too, on plain HTTP and HTTPS, and reads the file a chunk at a time. On all
+// three a response that also hands its connection over (core.queue_takeover) may
+// queue a region of up to max_pending_write_bytes: the worker reads it into
+// memory, so that the new protocol's bytes follow it. A larger one is sent
+// whole, and the connection then closes without being taken over. That bound is
+// on a region handed off, not on the response: a handler that appends the bytes
+// itself, as it must where queue_file returns false (every HTTPS connection on
+// kqueue), is taken over whatever their size. The fd must stay open and is
+// never closed by the worker (assets keep one fd open for their whole life;
+// sendfile() with an explicit offset never touches the fd's own position, so
+// the same fd is safe to send concurrently from many connections/threads. On
+// Windows, where one opened for ordinary reads lets a single thread read at a
+// time, open it for overlapped reads, as static_assets does: file_sig.h).
 @[inline]
 pub fn queue_file(file_fd int, off i64, len i64) bool {
 	return C.vanilla_sf_queue(file_fd, off, len)

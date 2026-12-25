@@ -240,17 +240,31 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // is handed back to the continuation as its watch_payload parameter. After
 // calling watch_fd, return .suspend. The park is bounded by
 // Limits.park_timeout_ms when that is set (see watch_fd_deadline).
+// Watch one fd per call of the handler or continuation: the request parks on
+// one. On the epoll, kqueue and IOCP workers a second watch, on another fd,
+// ends the first, as if the request had left it: a request-owned fd is closed,
+// a caller-owned one is drained by an orphaned run. So does one the kernel
+// refuses (a fd that is not open, or of a kind it does not watch): the request
+// then has no watch, and suspending closes its connection.
 // A fd below 0 (a timer or a pipe that failed to open) is no watch: nothing is
-// armed. Check the fd before the call and answer without suspending when
-// there is none: what becomes of a watch the same call made before it, and of
-// a request that then suspends, differs between backends (the kqueue and IOCP
-// workers keep the earlier watch and park the request on it).
+// armed, and on those three workers nothing ends (the call keeps the watch it
+// made before, if any). Check the fd before the call and answer without
+// suspending when there is none.
 // On Windows only a socket can be watched: anything else (a pipe, a file, a C
 // runtime descriptor) arms nothing. A thread or a process is waited for
 // through a connected pair of sockets (examples/auth).
 pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
-	event_loop.timeout_ms = 0
+	event_loop.set_deadline(fd, 0)
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)
+}
+
+// set_deadline notes the deadline of the watch about to be made. A fd below 0
+// is no watch: the one the call made before keeps its own.
+@[inline]
+fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
+	if fd >= 0 {
+		event_loop.timeout_ms = timeout_ms
+	}
 }
 
 // watch_fd_persistent is watch_fd() for an fd the CALLER owns and reuses across
@@ -265,7 +279,7 @@ pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, conti
 // that watches such an fd again (the reply came in part) calls this again: a
 // plain watch_fd() there makes the fd the request's, closed on disconnect.
 pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
-	event_loop.timeout_ms = 0
+	event_loop.set_deadline(fd, 0)
 	event_loop.persistent = true
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)
 	event_loop.persistent = false
@@ -285,7 +299,7 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInte
 // A clientless background watch (on_worker_start, watch_fd_background) has no
 // deadline.
 pub fn (mut event_loop EventLoop) watch_fd_deadline(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr, timeout_ms int) {
-	event_loop.timeout_ms = timeout_ms
+	event_loop.set_deadline(fd, timeout_ms)
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)
 }
 
@@ -297,7 +311,7 @@ pub fn (mut event_loop EventLoop) watch_fd_deadline(fd int, interest WatchIntere
 // discarded response buffer, exactly as after a client disconnect (see
 // EventLoop.timed_out and EventLoop.orphaned).
 pub fn (mut event_loop EventLoop) watch_fd_persistent_deadline(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr, timeout_ms int) {
-	event_loop.timeout_ms = timeout_ms
+	event_loop.set_deadline(fd, timeout_ms)
 	event_loop.persistent = true
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)
 	event_loop.persistent = false

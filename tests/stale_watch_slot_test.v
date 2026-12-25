@@ -30,9 +30,14 @@
 //   * a continuation done with its fd closes it, opens a socket that gets the
 //     number and hands that one to a clientless watch
 //     (watch_fd_background: pg_async's CancelRequest), after a readiness,
-//     after a park deadline, and as a tombstone. The watch it runs from must
+//     after a park deadline, as a tombstone (#413), and as the last head of a
+//     queue. The watch it runs from must
 //     not keep the number: the new watch is a watch of its own, which waits
 //     for its own file.
+//   * a call that watches one fd, then another (#415): the first watch ends
+//     with the call, whether the second is taken or the kernel refuses it.
+//     Left armed, it ran against the next client on the connection's number,
+//     which received the earlier client's response.
 // Every client must be served, the closed fd's continuations must never run
 // again, and a request still parked on the closed fd is closed: nothing can
 // resume it (except in the guard's case, where its slot stays as it was).
@@ -92,6 +97,7 @@ mut:
 	again_fd  i64 = -1 // /again: the new fd that got the freed number
 	old_runs  i64 // runs of a closed fd's continuation after the close
 	old_fd    i64 = -1 // the ready_fd of the last such run
+	last_fd   i64 = -1 // client_fd of the last request answered ok_resp
 	bg_runs   i64 // /give-*: runs of the clientless watch on the new fd
 	bg_got    i64 = -2 // what its last run read there: 8 when the fd was ready, -9 on ready_fd_error
 }
@@ -105,7 +111,7 @@ fn ss_reset(hold bool) {
 		stdatomic.store_i64(f, 0)
 	}
 	stdatomic.store_i64(&p.bg_got, -2)
-	for f in [&p.freed, &p.loop_fd, &p.shared_fd, &p.again_fd, &p.old_fd] {
+	for f in [&p.freed, &p.loop_fd, &p.shared_fd, &p.again_fd, &p.old_fd, &p.last_fd] {
 		stdatomic.store_i64(f, -1)
 	}
 }
@@ -199,6 +205,36 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 		stdatomic.store_i64(&p.parks, parks + 1)
 		return .suspend
 	}
+	if req.len > 9 && req[5] == `t` { // GET /two, /two-bad: two watches from one call
+		fd := testkit.signal_fd(false)
+		event_loop.watch_fd(fd, .readable, parked, unsafe { nil })
+		mut p := unsafe { ss }
+		stdatomic.store_i64(&p.shared_fd, fd)
+		// The second one: a fd of the request's own, or a number nothing has
+		// open, which the kernel refuses (EBADF).
+		event_loop.watch_fd(if req[8] == `-` { 900 } else { testkit.signal_fd(false) }, .readable,
+			on_again, unsafe { nil })
+		stdatomic.store_i64(&p.loop_fd, event_loop.loop_fd)
+		stdatomic.store_i64(&p.freed, client_fd)
+		stdatomic.store_i64(&p.parks, 1)
+		return .suspend
+	}
+	if req.len > 12 && req[5] == `g` && req[10] == `q` { // GET /give-queue
+		// Two requests on one pooled fd: the first answers its reply, the second
+		// gives the fd up on the same edge, as the only slot left in the queue.
+		mut p := unsafe { ss }
+		parks := stdatomic.load_i64(&ss.parks)
+		if parks == 0 {
+			stdatomic.store_i64(&p.shared_fd, testkit.signal_fd(false))
+		}
+		event_loop.watch_fd_persistent(int(stdatomic.load_i64(&ss.shared_fd)), .readable, if parks == 0 {
+			core.WakeFn(answer_first)
+		} else {
+			core.WakeFn(give_up)
+		}, unsafe { nil })
+		stdatomic.store_i64(&p.parks, parks + 1)
+		return .suspend
+	}
 	if req.len > 12 && req[5] == `g` { // GET /give-ready, /give-late, /give-pool, /give-swap
 		// A fd of the request's own, or a pooled one (a payload marks it),
 		// that its continuation gives up.
@@ -236,6 +272,8 @@ fn handle(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event
 		stdatomic.store_i64(&p.again_fd, fd)
 		return .suspend
 	}
+	mut p := unsafe { ss }
+	stdatomic.store_i64(&p.last_fd, client_fd)
 	core.append_str(mut out, ok_resp)
 	return .done
 }
@@ -351,6 +389,14 @@ fn give_up(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 			C.close(fd)
 		}
 	}
+	return .done
+}
+
+// answer_first is /give-queue's head: it takes its reply and answers. The
+// request behind it then runs on the same edge.
+fn answer_first(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	drain(ready_fd)
+	core.append_str(mut out, late_resp)
 	return .done
 }
 
@@ -799,10 +845,46 @@ fn check_background_watch_on_the_number_a_timed_out_request_closed(backend serve
 	handed_over_case(backend, 'late')
 }
 
-// On kqueue only: the epoll worker fails this one (the new watch runs at once,
-// on the tombstone's event), which is reported and not fixed with this check.
 fn check_background_watch_on_the_number_a_tombstone_closed(backend server.IOBackend) {
 	handed_over_case(backend, 'pool')
+}
+
+// The same from a queue: two requests wait on one pooled fd, the first
+// answers, and the second, the only one left there, gives the fd up. Its slot
+// goes with the closed file, so the worker finds no slot to take off the queue
+// once the run returns: it must not take one off an empty queue (array.delete
+// panics, which ends the process), nor end the new watch.
+fn check_background_watch_on_the_number_a_queued_request_closed(backend server.IOBackend) {
+	ss_reset(false)
+	mut h := start(backend, server.ServerConfig{})
+	defer {
+		h.stop()
+	}
+	ca := tcp_socket()
+	cb := tcp_socket()
+	defer {
+		C.close(ca)
+		C.close(cb)
+	}
+	tcp_connect(ca, h.port())
+	send_str(ca, 'GET /give-queue HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert wait_for(&ss.parks, 1), 'the first request did not park'
+	tcp_connect(cb, h.port())
+	send_str(cb, 'GET /give-queue HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert wait_for(&ss.parks, 2), 'the second request did not park'
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.shared_fd)))
+	assert read_until(ca, late_resp.len) == late_resp
+	assert read_until(cb, closed_resp.len) == closed_resp
+	assert wait_for(&ss.again_fd, 0), 'interleaving not reached: the new socket did not get the number'
+	send_str(ca, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert read_until(ca, ok_resp.len) == ok_resp
+	assert stdatomic.load_i64(&ss.bg_runs) == 0, 'the clientless watch ran before its socket reported anything'
+	testkit.signal_fd_fire(int(stdatomic.load_i64(&ss.again_fd)))
+	ran := wait_for(&ss.bg_runs, 1)
+	report('fd handed over, queue')
+	assert ran, 'the clientless watch on the new socket never ran'
+	assert stdatomic.load_i64(&ss.bg_got) == 8, 'the clientless watch did not find its own readiness'
+	assert old_runs() == 0, 'the continuation that gave the fd up ran again, on the new socket'
 }
 
 // A request parked on a pooled fd (watch_fd_persistent) whose continuation
@@ -836,6 +918,79 @@ fn check_request_owned_fd_on_the_number_of_a_pooled_one(backend server.IOBackend
 	report("request-owned fd on a pooled one's number")
 	assert swapped, 'interleaving not reached: the new fd did not get the number'
 	assert closed, "the fd of a request whose client left stayed open: its slot kept the pooled fd's mark"
+}
+
+// Two watches from one call, on r and then on another fd. The request parks on
+// the second, or on nothing when the kernel refuses that one, and its
+// connection closes: the client leaves, or the worker closes it. A new client
+// then gets the connection's number. The watch on r ended when the second one
+// was asked for: r is closed, and its continuation, whose answer would go to
+// the new client, never runs.
+fn two_watches_case(backend server.IOBackend, path string) {
+	ss_reset(false)
+	mut h := start(backend, server.ServerConfig{})
+	defer {
+		h.stop()
+	}
+	c := tcp_socket()
+	mut socks := []int{cap: victims}
+	$if !windows {
+		socks << tcp_sockets(victims) // made before the number is free
+	}
+	defer {
+		C.close(c)
+		close_all(socks)
+	}
+	tcp_connect(c, h.port())
+	send_str(c, 'GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n')
+	assert wait_for(&ss.parks, 1), 'the request did not run'
+	r := int(stdatomic.load_i64(&ss.shared_fd))
+	ended := !testkit.loop_has_fd(loop_fd(), r)
+	C.shutdown(c, C.SHUT_RDWR)
+	mut srv := h.server_ref()
+	for _ in 0 .. 3000 {
+		if stdatomic.load_i64(&srv.active_conns.n) == 0 {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	mut next := -1
+	for i in 0 .. victims {
+		$if windows {
+			testkit.next_accept_gets(freed())
+			socks << tcp_socket()
+		}
+		s := socks[i]
+		tcp_connect(s, h.port())
+		send_str(s, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
+		assert read_until(s, ok_resp.len) == ok_resp
+		if stdatomic.load_i64(&ss.last_fd) == i64(freed()) {
+			next = s
+			break
+		}
+	}
+	assert next >= 0, 'interleaving not reached: no client got the freed number ${freed()}'
+	mut fire := !ended
+	$if windows {
+		fire = true // loop_has_fd knows connections only; this writes to r's peer
+	}
+	if fire {
+		testkit.signal_fd_fire(r)
+		time.sleep(100 * time.millisecond)
+	}
+	mut b := u8(0)
+	extra := C.vanilla_recv(next, &b, 1, C.MSG_DONTWAIT)
+	assert extra < 0, "the next client on the number received the earlier request's response"
+	assert ended, 'the first watch of the call is still armed'
+	assert old_runs() == 0
+}
+
+fn check_two_watches_and_the_next_client(backend server.IOBackend) {
+	two_watches_case(backend, '/two')
+}
+
+fn check_two_watches_the_second_refused(backend server.IOBackend) {
+	two_watches_case(backend, '/two-bad')
 }
 
 // --- kqueue (macOS) ----------------------------------------------------------
@@ -896,9 +1051,27 @@ fn test_kqueue_background_watch_on_the_number_a_tombstone_closed() {
 	}
 }
 
+fn test_kqueue_background_watch_on_the_number_a_queued_request_closed() {
+	$if macos {
+		check_background_watch_on_the_number_a_queued_request_closed(unsafe { server.IOBackend(0) })
+	}
+}
+
 fn test_kqueue_request_owned_fd_on_the_number_of_a_pooled_one() {
 	$if macos {
 		check_request_owned_fd_on_the_number_of_a_pooled_one(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_two_watches_and_the_next_client() {
+	$if macos {
+		check_two_watches_and_the_next_client(unsafe { server.IOBackend(0) })
+	}
+}
+
+fn test_kqueue_two_watches_the_second_refused() {
+	$if macos {
+		check_two_watches_the_second_refused(unsafe { server.IOBackend(0) })
 	}
 }
 
@@ -952,9 +1125,33 @@ fn test_epoll_background_watch_on_the_number_a_timed_out_request_closed() {
 	}
 }
 
+fn test_epoll_background_watch_on_the_number_a_tombstone_closed() {
+	$if linux {
+		check_background_watch_on_the_number_a_tombstone_closed(.epoll)
+	}
+}
+
+fn test_epoll_background_watch_on_the_number_a_queued_request_closed() {
+	$if linux {
+		check_background_watch_on_the_number_a_queued_request_closed(.epoll)
+	}
+}
+
 fn test_epoll_request_owned_fd_on_the_number_of_a_pooled_one() {
 	$if linux {
 		check_request_owned_fd_on_the_number_of_a_pooled_one(.epoll)
+	}
+}
+
+fn test_epoll_two_watches_and_the_next_client() {
+	$if linux {
+		check_two_watches_and_the_next_client(.epoll)
+	}
+}
+
+fn test_epoll_two_watches_the_second_refused() {
+	$if linux {
+		check_two_watches_the_second_refused(.epoll)
 	}
 }
 
@@ -1017,5 +1214,23 @@ fn test_iocp_background_watch_on_the_number_a_tombstone_closed() {
 fn test_iocp_request_owned_fd_on_the_number_of_a_pooled_one() {
 	$if windows {
 		check_request_owned_fd_on_the_number_of_a_pooled_one(.iocp)
+	}
+}
+
+fn test_iocp_background_watch_on_the_number_a_queued_request_closed() {
+	$if windows {
+		check_background_watch_on_the_number_a_queued_request_closed(.iocp)
+	}
+}
+
+fn test_iocp_two_watches_and_the_next_client() {
+	$if windows {
+		check_two_watches_and_the_next_client(.iocp)
+	}
+}
+
+fn test_iocp_two_watches_the_second_refused() {
+	$if windows {
+		check_two_watches_the_second_refused(.iocp)
 	}
 }

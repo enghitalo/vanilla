@@ -35,7 +35,7 @@
 //     reads no answer, are closed;
 //   - a file region the upgrade response handed off (core.queue_file) is
 //     sent, all of it, before anything the ConnHandler appends, also when
-//     the request came with its FIN; on kqueue it does not count against the
+//     the request came with its FIN; it does not count against the
 //     pending-write cap, one larger than that cap is sent and the connection
 //     closed, and one that comes short leaves no watch behind;
 //   - a connection is taken over once: a takeover queued by the continuation
@@ -88,6 +88,11 @@ const tk_blob_len = 512 * 1024
 // POST /up's body: above the 1 MiB past which a body is streamed, so its
 // handler sees the head alone.
 const tk_big_len = 2 * 1024 * 1024
+
+// GET /plainfile's answer: below core.max_pending_write_bytes, so it alone is
+// no flood, and more than the socket takes from a client that is not reading.
+const tk_ahead_len = 6 * 1024 * 1024
+const tk_plain_head = 'HTTP/1.1 200 OK\r\nContent-Length: ${tk_ahead_len}\r\n\r\n'
 
 // TkShared is what the handlers (a worker thread) and the checks (the test
 // thread) share: atomics. One check runs at a time.
@@ -179,6 +184,15 @@ fn tk_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		file_len := stdatomic.load_i64(&s.file_len)
 		if !core.queue_file(file_fd, 0, file_len) {
 			core.append_file_region(mut out, file_fd, 0, file_len)
+		}
+		return .done
+	}
+	if tk_prefix(req, 'GET /plainfile ') {
+		// No upgrade: tk_ahead_len bytes of the same file as a response's body.
+		core.append_str(mut out, tk_plain_head)
+		file_fd := int(stdatomic.load_i64(&unsafe { tk }.file_fd))
+		if !core.queue_file(file_fd, 0, tk_ahead_len) {
+			core.append_file_region(mut out, file_fd, 0, tk_ahead_len)
 		}
 		return .done
 	}
@@ -1004,9 +1018,7 @@ fn tk_file_run(backend server.IOBackend, port int, path string, length int, apar
 // The upgrade response's file region goes out whole before what the
 // ConnHandler appends: with the line in the same write as the request (its
 // echo is appended before the first flush), and with a region too large for
-// the socket, still on its way when the line arrives. kqueue only: the epoll
-// worker sends the ConnHandler's bytes inside a region that is still going
-// out (the large runs fail there), which is its own fix to make.
+// the socket, still on its way when the line arrives.
 fn check_takeover_follows_its_file_region(backend server.IOBackend) ! {
 	tk_reset()
 	path := os.join_path(os.temp_dir(), 'vanilla_tk_file_${os.getpid()}.bin')
@@ -1057,15 +1069,16 @@ fn tk_file_then_close(backend server.IOBackend, port int, path string, length in
 }
 
 // The file region of an upgrade's response and the limits on a peer that
-// does not read (kqueue reads the region into the write buffer, where those
-// limits look). A region of the largest size it reads in,
+// does not read (the worker reads the region into the write buffer, where
+// those limits look). A region of the largest size it reads in,
 // core.max_pending_write_bytes, with a frame in the same read as the
 // request: the frame is answered behind the region, which is a response's
 // body and not answers left unread. A region one byte larger is not read
 // in: the response goes out whole, then the connection closes, and it was
-// never taken over. Both limits are met before the first flush, so the send
-// buffer keeps its default size here (GET /upfull): 8 MiB through 4 KiB of
-// it took seconds.
+// never taken over. The send buffer keeps its default size here (GET
+// /upfull): 8 MiB through 4 KiB of it took seconds. A worker that sends
+// before it runs the ConnHandler may have less than the cap left by then;
+// check_takeover_file_behind_a_response holds it above the cap.
 fn check_takeover_file_region_and_the_limits(backend server.IOBackend) ! {
 	tk_reset()
 	max := core.max_pending_write_bytes
@@ -1081,6 +1094,42 @@ fn check_takeover_file_region_and_the_limits(backend server.IOBackend) ! {
 	tk_file_run(backend, h.port(), '/upfull', max, false)!
 	tk_file_then_close(backend, h.port(), '/upfull', max + 1, max + 1)!
 	assert tk_conns_until(mut h, 0, 3000) == 0
+}
+
+// An upgrade with a file region of the largest size, pipelined behind a
+// response that is still going out, with a frame in the same write, from a
+// client that reads nothing at first: far more than
+// core.max_pending_write_bytes is unsent when the ConnHandler runs, and all
+// of it is HTTP's. The frame is answered, behind every byte of it.
+fn check_takeover_file_behind_a_response(backend server.IOBackend) ! {
+	tk_reset()
+	max := core.max_pending_write_bytes
+	mut f, path := tk_fixture(max)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut s := unsafe { tk }
+	stdatomic.store_i64(&s.file_len, max)
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	mut c := tk_dial(h.port())!
+	defer {
+		c.close()
+	}
+	c.send('GET /plainfile HTTP/1.1\r\nHost: x\r\n\r\nGET /upfull HTTP/1.1\r\nHost: x\r\n\r\none\n')!
+	time.sleep(300 * time.millisecond)
+	want := tk_plain_head + 'f'.repeat(tk_ahead_len) + tk_101 + 'f'.repeat(max) + 'echo:one\n'
+	deadline := time.sys_mono_now() + u64(30) * 1_000_000_000
+	for c.acc.len < want.len && time.sys_mono_now() < deadline {
+		if c.eof(50) {
+			break
+		}
+	}
+	assert c.acc.len == want.len, '${backend}: a file upgrade behind a response: ${c.acc.len} bytes read, ${want.len} expected'
+	assert c.acc.bytestr() == want, '${backend}: a file upgrade behind a response: the bytes are out of order'
 }
 
 // An upgrade whose response hands a file region off and whose request
@@ -1208,7 +1257,7 @@ fn tk_park_pipe_gone() bool {
 	return int(p.revents) & (C.POLLHUP | C.POLLERR) != 0
 }
 
-// A watch on a fd that is none (-1) is no watch on the kqueue worker: a
+// A watch on a fd that is none (-1) is no watch (#415): a
 // ConnHandler that watched a pipe before it in the same call still has that
 // watch, and the worker reads it after the call as if the second call had not
 // been made.
@@ -1218,8 +1267,6 @@ fn tk_park_pipe_gone() bool {
 //   - nothing carries from one call of a burst to the next: a call that only
 //     watches -1 and suspends, right behind one that watched a pipe, has
 //     nothing to park on, and the connection closes.
-// kqueue only: what becomes of the earlier watch, and of a request that then
-// suspends, differs between backends (core's watch_fd).
 fn check_takeover_watch_then_no_fd(backend server.IOBackend) ! {
 	tk_reset()
 	defer {
@@ -1404,6 +1451,14 @@ fn test_kqueue_takeover_file_region_and_the_limits() ! {
 	}
 }
 
+fn test_kqueue_takeover_file_behind_a_response() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_file_behind_a_response(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
 fn test_kqueue_takeover_file_with_fin() ! {
 	$if macos {
 		if !tk_skip() {
@@ -1534,6 +1589,14 @@ fn test_epoll_takeover_queued_with_no_client_is_dropped() ! {
 	}
 }
 
+fn test_epoll_takeover_watch_then_no_fd() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_watch_then_no_fd(.epoll)!
+		}
+	}
+}
+
 fn test_epoll_takeover_request_with_fin() ! {
 	$if linux {
 		if !tk_skip() {
@@ -1554,6 +1617,38 @@ fn test_epoll_takeover_flood() ! {
 	$if linux {
 		if !tk_skip() {
 			check_takeover_flood(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_follows_its_file_region() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_follows_its_file_region(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_file_region_and_the_limits() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_file_region_and_the_limits(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_short_file_takes_its_watch_back() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_short_file_takes_its_watch_back(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_file_behind_a_response() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_file_behind_a_response(.epoll)!
 		}
 	}
 }
@@ -1740,6 +1835,14 @@ fn test_iocp_takeover_short_file_takes_its_watch_back() ! {
 	$if windows {
 		if !tk_skip() {
 			check_takeover_short_file_takes_its_watch_back(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_file_behind_a_response() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_file_behind_a_response(.iocp)!
 		}
 	}
 }
