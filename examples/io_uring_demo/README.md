@@ -50,8 +50,7 @@ worker a full-size ring. Raise the limit (`ulimit -l unlimited`,
 
 Where io_uring is unavailable (a kernel without it,
 `kernel.io_uring_disabled`, a seccomp policy that denies `io_uring_setup`
-such as Docker's default or GitHub's hosted runners, or
-`VANILLA_NO_IOURING=1`) the same command serves on epoll, with the same
+such as Docker's default, or `VANILLA_NO_IOURING=1`) the same command serves on epoll, with the same
 bytes:
 
 ```

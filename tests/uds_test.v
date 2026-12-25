@@ -2,7 +2,7 @@
 // End-to-end coverage for unix-domain-socket listeners (issue #122 step 0)
 // and the transport/ dial helpers (step 2): serve HTTP/1.1 over
 // `unix_socket_path` on epoll and io_uring (io_uring self-skips where
-// io_uring_setup is sandboxed, e.g. GitHub's hosted runners), assert prompt
+// io_uring_setup is sandboxed, e.g. Docker's default), assert prompt
 // idle shutdown (on io_uring shutdown(2) on an AF_UNIX listener ends no
 // accept: each worker is woken to cancel its own), assert the socket file
 // is unlinked on shutdown, and prove the path is immediately rebindable.
