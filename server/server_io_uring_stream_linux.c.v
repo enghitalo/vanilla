@@ -17,8 +17,13 @@ module server
 // the same: held until the client has read, it would hold up those that wait
 // behind it on a shared fd (watch_fd_persistent).
 //
-// A request that goes on writing to a client that does not read is cut once more
-// than core.max_pending_write_bytes are unsent.
+// A request that goes on writing to a client that takes less is cut once more
+// than core.max_pending_write_bytes are unsent. How much of the send in flight
+// the socket has taken is only known when it completes: that is when both are
+// counted together (iou_over_cap). Until then only what waits behind the send is,
+// which is unsent for certain, so a client that reads is not cut for bytes that
+// it has got, and one that does not may leave as much as the send had, and the
+// cap, unsent.
 import core
 import io_uring
 import time
@@ -29,7 +34,7 @@ import time
 @[noinline]
 fn iou_send_parked(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
 	if conn.out_buf.len > 0 {
-		if conn.out_buf.len - conn.out_sent + conn.response_buffer.len > core.max_pending_write_bytes {
+		if conn.response_buffer.len > core.max_pending_write_bytes {
 			iou_cut_parked(mut env, mut conn, limits, active_conns)
 		}
 		return
@@ -63,6 +68,15 @@ fn iou_cut_parked(mut env IouEnv, mut conn io_uring.Connection, limits Limits, a
 	C.shutdown(conn.fd, C.SHUT_RDWR)
 }
 
+// iou_over_cap reports whether a request that is not done has written more than
+// its client may leave unsent, as a send completes, which says how much is. A
+// single piece may be larger than the cap: only one with more behind it counts.
+@[inline]
+fn iou_over_cap(conn &io_uring.Connection) bool {
+	return conn.response_buffer.len > 0 && conn.awaiting_fd >= 0
+		&& conn.out_buf.len - conn.out_sent + conn.response_buffer.len > core.max_pending_write_bytes
+}
+
 // handle_io_uring_parked_write runs when the send of iou_send_parked completes.
 // The connection may have resumed since, and be waiting for this to send the
 // rest and go on.
@@ -79,7 +93,7 @@ fn handle_io_uring_parked_write(cqe &io_uring.Cqe, mut env IouEnv, limits Limits
 	}
 	if cqe.res > 0 {
 		conn.out_sent += cqe.res
-		if conn.out_sent < conn.out_buf.len {
+		if conn.out_sent < conn.out_buf.len && !iou_over_cap(conn) {
 			if io_uring.prepare_parked_send_rest(&env.worker.ring, mut *conn) {
 				iou_inflight_add(env.worker, 1)
 				return
@@ -90,7 +104,7 @@ fn handle_io_uring_parked_write(cqe &io_uring.Cqe, mut env IouEnv, limits Limits
 	io_uring.parked_send_done(mut *conn)
 	conn.write_deadline = 0
 	if failed {
-		// The client is gone, or nothing would ever send the rest.
+		// The client is gone or too slow, or nothing would ever send the rest.
 		if conn.awaiting_fd >= 0 {
 			iou_cut_parked(mut env, mut *conn, limits, active_conns)
 		} else {

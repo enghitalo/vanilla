@@ -13,7 +13,9 @@
 //   - a client that leaves, one that closes its half, and one that does not read
 //     within write_timeout_ms: the request's fd is closed, and nothing stays in
 //     flight. The second one is sent all that was written before;
-//   - a response that goes on being written is cut at
+//   - a client that reads gets a response written faster than a send completes,
+//     which adds up to more than the cap;
+//   - one that does not is cut at
 //     core.max_pending_write_bytes (not on epoll yet: #471);
 //   - Server.shutdown() ends the worker.
 //
@@ -62,6 +64,7 @@ mut:
 	piece  i64 // the length of the others
 	total  i64 // the body's length
 	sent   i64 // the body bytes written so far
+	ahead  i64 // the bytes that are in the pipe of the next /feed from the start
 }
 
 const ps = &PsState{}
@@ -101,6 +104,9 @@ fn ps_handler(req []u8, mut res []u8, _client_fd int, _worker_state voidptr, mut
 			mut fds := [2]i32{}
 			C.pipe(&fds[0])
 			stdatomic.store_i64(&s.feed_w, i64(fds[1]))
+			for _ in 0 .. stdatomic.load_i64(&s.ahead) {
+				ps_feed()
+			}
 			event_loop.watch_fd(int(fds[0]), .readable, ps_feed_step, unsafe { nil })
 		}
 		stdatomic.add_i64(&s.parked, 1)
@@ -142,6 +148,7 @@ fn ps_start(backend server.IOBackend, first int, piece int, pieces int, limits s
 	stdatomic.store_i64(&s.parked, 0)
 	stdatomic.store_i64(&s.steps, 0)
 	stdatomic.store_i64(&s.feed_w, -1)
+	stdatomic.store_i64(&s.ahead, 0)
 	stdatomic.store_i64(&s.first, first)
 	stdatomic.store_i64(&s.piece, piece)
 	stdatomic.store_i64(&s.total, first + pieces * piece)
@@ -420,6 +427,33 @@ fn check_slow_reader_is_cut(backend server.IOBackend) ! {
 	C.close(other)
 }
 
+// The continuation runs before the send that it follows has been heard of: what
+// the client has got by then must not count as unsent.
+fn check_quick_writer_is_not_cut(backend server.IOBackend) ! {
+	size := 9 * 512 * 1024
+	mut h := ps_start(backend, size, size, 2, server.Limits{})!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { ps }
+	stdatomic.store_i64(&s.ahead, 1)
+	fd := ps_dial(h.port())!
+	defer {
+		C.close(fd)
+	}
+	ps_send(fd, ps_feed_req)!
+	head := ps_head(3 * size)
+	mut got := ps_read(fd, head.len + size)
+	assert ps_until(&s.steps, 1)
+	got << ps_read(fd, size)
+	assert got.len == head.len + 2 * size, '${backend}: a client that reads was cut after ${got.len} bytes'
+	assert ps_feed()
+	got << ps_read(fd, size)
+	wrong := ps_wrong(got, head.len, 3 * size)
+	assert wrong == '', '${backend}: ${wrong}'
+	assert ps_gone(mut h) == '', '${backend}'
+}
+
 fn check_shutdown_while_sending(backend server.IOBackend) ! {
 	mut h := ps_start(backend, ps_first, 20_000, 20, server.Limits{})!
 	fd := ps_dial(h.port())!
@@ -444,6 +478,7 @@ fn check_all(backend server.IOBackend) ! {
 	check_client_leaves_while_sending(backend, false)!
 	check_client_leaves_while_sending(backend, true)!
 	check_write_timeout_while_parked(backend)!
+	check_quick_writer_is_not_cut(backend)!
 	check_shutdown_while_sending(backend)!
 }
 

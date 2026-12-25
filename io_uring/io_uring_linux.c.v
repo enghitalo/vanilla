@@ -922,7 +922,8 @@ pub fn pool_release(mut w Worker, mut c Connection) {
 }
 
 // pool_drop_out_buf frees the second buffer of a connection that sent while it
-// was parked. The slot keeps the one of base size, whichever of the two it is.
+// was parked. The slot keeps the one of base size, whichever of the two it is, or
+// none.
 @[noinline]
 fn pool_drop_out_buf(mut c Connection) {
 	if c.out_buf.cap == write_buf_cap {
@@ -931,6 +932,10 @@ fn pool_drop_out_buf(mut c Connection) {
 	unsafe {
 		c.out_buf.free()
 		c.response_buffer.len = 0
+		if c.response_buffer.cap < write_buf_cap {
+			c.response_buffer.free()
+			c.response_buffer = []u8{} // pool_acquire makes one
+		}
 	}
 	c.out_buf = []u8{}
 	c.out_sent = 0

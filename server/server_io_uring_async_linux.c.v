@@ -27,9 +27,10 @@ module server
 // as on epoll: a `dead` slot in the fd's queue, whose run consumes that reply
 // in order against a scratch buffer, with event_loop.orphaned() true.
 //
-// Read and write deadlines are cleared at park (neither applies, nor the idle
-// one: a parked request is never idle-reaped) and re-arm at resume (a read
-// deadline for a buffered partial, else the idle deadline, via iou_arm_recv).
+// The read deadline is cleared at park (it does not apply, nor does the idle
+// one: a parked request is never idle-reaped) and re-arms at resume (a read
+// deadline for a buffered partial, else the idle deadline, via iou_arm_recv). The
+// write deadline runs while a send does, parked or not.
 import io_uring
 import core
 import poll
@@ -1075,9 +1076,7 @@ fn iou_resume_step(mut env IouEnv, mut conn io_uring.Connection, step core.Step,
 		.suspend {
 			if last_watched < 0 {
 				// Suspended without re-arming a watch (watch_fd got a failed fd, or
-				// was never called): nothing would ever resume this connection — no
-				// op in flight, no poll, and a parked connection holds no deadline.
-				// Flush what was appended, then release (the epoll rule).
+				// was never called): nothing would ever resume this connection. Flush what was appended, then release (the epoll rule).
 				conn.close_after_send = true
 				iou_finish_resume(mut env, mut conn, limits, active_conns)
 			} else {
