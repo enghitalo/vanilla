@@ -197,7 +197,7 @@ fn pc_check(slow_path string, live bool) ! {
 	for f in [&c.timeouts, &c.cancels, &c.cancelled, &c.orphaned] {
 		stdatomic.store_i64(f, 0)
 	}
-	mut fake := if live { testkit.FakePg{} } else { testkit.start_fake_pg([])! }
+	mut fake := if live { testkit.Fake{} } else { testkit.start_fake_pg([])! }
 	defer {
 		if !live {
 			fake.stop()

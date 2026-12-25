@@ -31,11 +31,8 @@ const fake_src = os.join_path(@DIR, '..', 'fake_upstream', 'main.v')
 
 // Fake is one fake_upstream process.
 struct Fake {
-mut:
-	port  int
-	dir   string
+	testkit.Fake
 	certs string
-	proc  &os.Process = unsafe { nil }
 }
 
 fn (f &Fake) certs_dir() string {
@@ -89,57 +86,15 @@ fn start_fake_on(ip string, certs string, cert string) !Fake {
 // the fake sends two TLS 1.3 NewSessionTickets after each handshake, as
 // OpenSSL-based servers do by default (#236); `extra` may override it.
 fn start_fake_args(ip string, certs string, cert string, extra []string) !Fake {
-	bin := fake_bin()!
-	dir := os.join_path(os.temp_dir(), 'vanilla_fake_upstream_${os.getpid()}_${time.sys_mono_now()}')
-	os.mkdir_all(dir)!
-	mut p := os.new_process(bin)
-	mut a := ['--bind', ip, '--port-file', os.join_path(dir, 'port'), '--stats-file',
-		os.join_path(dir, 'stats')]
+	mut a := ['--bind', ip]
 	if certs != '' {
 		a << ['--tls', certs, '--cert', cert, '--tickets', '2']
 	}
 	a << extra
-	p.set_args(a)
-	p.run()
-	for _ in 0 .. 500 {
-		port := (os.read_file(os.join_path(dir, 'port')) or { '' }).int()
-		if port > 0 {
-			return Fake{
-				port:  port
-				dir:   dir
-				certs: certs
-				proc:  p
-			}
-		}
-		if !p.is_alive() {
-			break
-		}
-		time.sleep(10 * time.millisecond)
+	return Fake{
+		Fake:  testkit.start_fake(fake_bin()!, a)!
+		certs: certs
 	}
-	p.signal_kill()
-	return error('fake_upstream did not start')
-}
-
-fn (mut f Fake) stop() {
-	if f.proc != unsafe { nil } {
-		f.proc.signal_kill()
-		f.proc.wait()
-		f.proc.close()
-		f.proc = unsafe { nil }
-	}
-	os.rmdir_all(f.dir) or {}
-}
-
-// stat is one of the fake's counters (accepted, handshakes, held_handshakes,
-// tickets, requests, path:<path>), 0 when not seen yet.
-fn (f &Fake) stat(key string) int {
-	content := os.read_file(os.join_path(f.dir, 'stats')) or { return 0 }
-	for line in content.split_into_lines() {
-		if line.starts_with(key + '=') {
-			return line.all_after('=').int()
-		}
-	}
-	return 0
 }
 
 // stat_reaching is stat once it has reached `want`, or after two seconds: the
