@@ -3,8 +3,9 @@ module server
 // How a kqueue server ends (Server.shutdown(), once its drain is over).
 //
 // Server.life says it (life_ending), and each kqueue has a user event that
-// wakes the thread waiting on it, to look: the acceptor's is triggered by
-// drain() (kq_signal_drain), a worker's by the acceptor. A worker looks at
+// wakes the thread waiting on it, to look: that of the thread in run(), which
+// accepts, is triggered by drain() and by shutdown() (kq_signal_stop), a
+// worker's by that thread. A worker looks at
 // Server.life between two events, two timers and two posts too.
 // Every fd is closed by the thread that uses it: a worker closes its
 // connections and its request-owned watches (KqWorker.stop); the acceptor, the
@@ -18,6 +19,9 @@ import core
 import kqueue
 import socket
 import sync.stdatomic
+
+fn C.getsockopt(fd int, level int, optname int, optval voidptr, optlen &u32) int
+fn C.getsockname(fd int, addr voidptr, addrlen &u32) int
 
 // The event that wakes a thread to look whether it is to stop: an EVFILT_USER
 // ident that is not the mailbox's, and the udata its events carry (not nil: nil
@@ -39,10 +43,11 @@ fn new_stoppable_kqueue() int {
 	return kq
 }
 
-// kq_signal_drain wakes the acceptor for its part of drain(): shutdown(2) does
-// nothing to a listener on macOS. If run() was not called yet there is none to
-// wake, and it will look at `draining`.
-fn kq_signal_drain(drain_fd &core.Counter) {
+// kq_signal_stop wakes the thread in run() for its part of drain() (shutdown(2)
+// does nothing to a listener on macOS) and of shutdown(). If run() was not
+// called yet there is none to wake, and it will look at `draining`. After the
+// end of run() the number is closed, or another file's: kevent(2) refuses that.
+fn kq_signal_stop(drain_fd &core.Counter) {
 	kq := int(stdatomic.load_i64(&drain_fd.n)) - 1
 	if kq >= 0 {
 		kqueue.trigger_user_event(kq, kq_stop_ident, kq_stop_udata)
@@ -60,6 +65,11 @@ fn (mut w KqWorker) stop() {
 		// What subscribed since .shutdown was delivered is due one: its wake
 		// may be behind the stop.
 		w.on_mailbox_wake()
+	}
+	for fd in 0 .. w.watches.len {
+		if (w.watches[fd].armed || w.watches[fd].client_fd != kq_watch_free) && w.is_unseen(fd) {
+			w.retire_stale(fd) // nothing waits on that: close_unseen closes it
+		}
 	}
 	w.cancel_all_waits()
 	for fd in 0 .. w.conns.len {
@@ -86,6 +96,27 @@ fn (mut w KqWorker) stop() {
 			kqueue.evfilt_read
 		}, kqueue.ev_delete, unsafe { nil })
 	}
+}
+
+// is_unseen reports whether fd is a connection of the server that this worker
+// did not hear of (close_unseen): a watch on it is on a file that the program
+// closed, whose number the accept thread got. As epoll's leftover_fd tells.
+fn (w &KqWorker) is_unseen(fd int) bool {
+	mut kind := i32(0)
+	mut len := u32(4)
+	if w.is_conn(fd) || C.getsockopt(fd, C.SOL_SOCKET, C.SO_TYPE, &kind, &len) != 0
+		|| kind != C.SOCK_STREAM {
+		return false
+	}
+	if w.listen_port != 0 {
+		return socket.local_port(fd) == w.listen_port
+	}
+	// Accepted on a unix socket: it has the listener's path. sockaddr_un: a byte
+	// of length, one of family, the path.
+	mut name := [128]u8{}
+	len = 128
+	return C.getsockname(fd, voidptr(&name[0]), &len) == 0 && int(name[1]) == C.AF_UNIX
+		&& name[2] != 0
 }
 
 // cancel_all_waits gives every wait of a worker that ends its last call, for

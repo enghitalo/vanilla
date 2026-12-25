@@ -22,7 +22,7 @@
 //   * a handler that does not return: false a second after the grace, true once
 //     it has returned; a shutdown() called by a handler gives false, and the
 //     server ends once that handler returns;
-//   * a hundred requests that wait for one worker do not hold it past the grace,
+//   * forty slow requests that wait for one worker do not hold it past the grace,
 //     nor do a hundred posts;
 //   * calls made at once: none gives true before the end;
 //   * a post through a handle that outlived its server writes to no fd;
@@ -186,7 +186,7 @@ fn se_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			}
 		}
 		'/slow' {
-			time.sleep(20 * time.millisecond)
+			time.sleep(60 * time.millisecond)
 			stdatomic.add_i64(&st.ticks, 1)
 		}
 		'/shutdown' {
@@ -258,7 +258,7 @@ fn se_late(mut out []u8, fd int, failed bool, payload voidptr, worker_state void
 	mut w := unsafe { &SeWorker(worker_state) }
 	mut st := unsafe { w.st }
 	stdatomic.add_i64(&st.ticks, 1)
-	time.sleep(20 * time.millisecond)
+	time.sleep(60 * time.millisecond)
 	return se_answer(mut out, fd, failed, payload, worker_state, mut el)
 }
 
@@ -616,14 +616,15 @@ fn se_check_a_held_worker_gives_false(backend server.IOBackend) ! {
 }
 
 // Their requests come while the worker is held, so it takes them in one batch:
-// two seconds of handlers.
+// 2.4 s of handlers. (Few and slow: a macOS shell allows 256 fds, and each may
+// take four.)
 fn test_a_batch_of_slow_requests_is_cut() ! {
 	for backend in se_lanes()! {
 		se_check_a_batch_of_slow_requests_is_cut(backend, '/slow')!
 	}
 }
 
-// Two seconds of timeouts, due at about the same time.
+// As many timeouts, due at about the same time.
 fn test_a_batch_of_timeouts_is_cut() ! {
 	for backend in se_watch_lanes()! {
 		se_check_a_batch_of_slow_requests_is_cut(backend, '/late')!
@@ -648,10 +649,10 @@ fn se_check_a_batch_of_slow_requests_is_cut(backend server.IOBackend, path strin
 	// Connected before: a poll or io_uring worker is its own acceptor, and the
 	// drain refuses what it did not accept yet.
 	mut fds := []int{}
-	for _ in 0 .. 101 {
+	for _ in 0 .. 41 {
 		fds << se_client(h, '')!
 	}
-	assert se_wait(&h.server_ref().active_conns.n, 101)
+	assert se_wait(&h.server_ref().active_conns.n, 41)
 	for i, fd in fds {
 		target := if i == 0 { '/hold' } else { path }
 		assert testkit.fd_write_all(fd, 'GET ${target} HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
@@ -660,10 +661,10 @@ fn se_check_a_batch_of_slow_requests_is_cut(backend server.IOBackend, path strin
 	stdatomic.store_i64(&st.hold, 0)
 	if path == '/late' {
 		// Held until every deadline has passed, so they are all due at once.
-		assert se_wait(&st.entered, 101)
+		assert se_wait(&st.entered, 41)
 		stdatomic.store_i64(&st.hold, 1)
 		fds << se_client(h, '/hold')!
-		assert se_wait(&st.entered, 102)
+		assert se_wait(&st.entered, 42)
 		time.sleep(1100 * time.millisecond)
 		stdatomic.store_i64(&st.hold, 0)
 		assert se_wait(&st.ticks, 1)
@@ -671,7 +672,7 @@ fn se_check_a_batch_of_slow_requests_is_cut(backend server.IOBackend, path strin
 	gave := h.server_ref().shutdown(100)
 	served := stdatomic.load_i64(&st.ticks)
 	assert gave, 'false, with no handler stuck: ${served} requests were served'
-	assert served < 100, 'none was cut'
+	assert served < 40, 'none was cut'
 	for fd in fds {
 		assert se_ended(fd)
 	}

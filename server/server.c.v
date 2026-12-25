@@ -53,7 +53,7 @@ pub mut:
 	// on_worker_start runs once per epoll, io_uring, kqueue or IOCP worker
 	// (ServerConfig.on_worker_start).
 	on_worker_start core.WorkerStartFn = unsafe { nil }
-	// on_worker_stop runs once per epoll, io_uring, IOCP or poll worker, as
+	// on_worker_stop runs once per worker, on every backend, as
 	// shutdown() ends it (ServerConfig.on_worker_stop).
 	on_worker_stop core.WorkerStopFn = unsafe { nil }
 	// Runs ONCE on the main thread the instant the server is accepting (all
@@ -93,7 +93,7 @@ pub mut:
 	// once shutdown() told them to (end_workers).
 	stop_fd &core.Counter = &core.Counter{}
 	// drain_fd holds 1 + the eventfd that tells io_uring's workers to stop
-	// accepting, or 1 + the kqueue that kqueue's acceptor waits on, once run()
+	// accepting, or 1 + the kqueue that the thread in run() waits on, once run()
 	// was called.
 	drain_fd &core.Counter = &core.Counter{}
 	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
@@ -349,7 +349,7 @@ fn (s Server) stop_listening() {
 		}
 	}
 	$if darwin {
-		kq_signal_drain(s.drain_fd)
+		kq_signal_stop(s.drain_fd)
 	}
 	// The socket file outlives the process unless removed. Before the listener
 	// closes: from then on another server may own the path

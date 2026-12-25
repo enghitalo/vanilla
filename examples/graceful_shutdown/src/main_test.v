@@ -65,9 +65,7 @@ fn test_graceful_drain() ! {
 	ended := h.server_ref().shutdown(2000)
 	elapsed := sw.elapsed().milliseconds()
 	assert elapsed < 1000, 'idle shutdown should be prompt (precise drain), took ${elapsed}ms'
-	$if linux || windows {
-		assert ended
-	}
+	assert ended
 
 	// 3. Every listener is closed: fresh connects must be refused — a connect
 	// error, or an immediate close with no response ever arriving.

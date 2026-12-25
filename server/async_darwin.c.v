@@ -173,25 +173,26 @@ mut:
 @[heap]
 struct KqWorker {
 mut:
-	kq         int
-	conns      []&KqConn // by fd: nil (none), a live connection, or dead
-	free_conns []&KqConn // closed connections' states, buffers kept
-	dead       &KqConn = unsafe { nil } // in conns: closed since the current batch was read, so its remaining events are stale
-	closed     []int     // the slots holding dead
-	watches    []KqWatch // by watched fd; empty until the first watch
-	watch_gen  u64
-	parked     int // armed deadlines, read + write (gates the sweep)
-	idle_ns    u64 // Limits.idle_ms() in ns; 0 = no idle deadlines
-	now        u64 // monotonic ns, read once per wake (only when a timeout is set) and reused by every arm and the sweep
-	next_sweep u64 // monotonic ns; the sweep is rate-limited to one scan per sweep interval
-	req_cap    int // Limits.max_request_bytes, or its default
-	limits     Limits
-	handler    core.Handler = unsafe { nil }
-	state      voidptr // make_state's value for this worker
-	inflight   &core.Counter = unsafe { nil }
-	active     &core.Counter = unsafe { nil }
-	life       &core.Counter = unsafe { nil } // Server.life: life_ending once shutdown() stopped the workers
-	tls_cfg    &tls.Config   = unsafe { nil } // the server's TLS config, nil for plain HTTP: an HTTPS connection starts with its handshake (conn_for)
+	kq          int
+	conns       []&KqConn // by fd: nil (none), a live connection, or dead
+	free_conns  []&KqConn // closed connections' states, buffers kept
+	dead        &KqConn = unsafe { nil } // in conns: closed since the current batch was read, so its remaining events are stale
+	closed      []int     // the slots holding dead
+	watches     []KqWatch // by watched fd; empty until the first watch
+	watch_gen   u64
+	parked      int // armed deadlines, read + write (gates the sweep)
+	idle_ns     u64 // Limits.idle_ms() in ns; 0 = no idle deadlines
+	now         u64 // monotonic ns, read once per wake (only when a timeout is set) and reused by every arm and the sweep
+	next_sweep  u64 // monotonic ns; the sweep is rate-limited to one scan per sweep interval
+	req_cap     int // Limits.max_request_bytes, or its default
+	limits      Limits
+	handler     core.Handler = unsafe { nil }
+	state       voidptr // make_state's value for this worker
+	inflight    &core.Counter = unsafe { nil }
+	active      &core.Counter = unsafe { nil }
+	life        &core.Counter = unsafe { nil } // Server.life: life_ending once shutdown() stopped the workers
+	listen_port int // the server's TCP port, 0 on a unix socket (is_unseen)
+	tls_cfg     &tls.Config = unsafe { nil } // the server's TLS config, nil for plain HTTP: an HTTPS connection starts with its handshake (conn_for)
 	// A continuation that answers no one (a tombstone's, run_orphan; a
 	// clientless watch's, run_background) appends to scratch. A request-owned
 	// fd that a tombstone's watches (orphan_fd) is closed after its run.
@@ -258,7 +259,7 @@ mut:
 // fds (registered by the accept loop) and watched fds share this kqueue. Returns
 // once the server has stopped (stop_darwin.c.v).
 @[direct_array_access]
-fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int, on_worker_stop core.WorkerStopFn, life &core.Counter) {
+fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits Limits, inflight &core.Counter, active_conns &core.Counter, tls_cfg &tls.Config, mbox voidptr, push_watermark int, on_worker_stop core.WorkerStopFn, listen_port int, life &core.Counter) {
 	mut state := voidptr(unsafe { nil })
 	if make_state != unsafe { nil } {
 		state = make_state()
@@ -267,21 +268,22 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 	// machine (takeover_darwin.c.v): handlers upgrade via core.queue_takeover.
 	core.enable_takeover()
 	mut w := &KqWorker{
-		kq:       kq
-		conns:    []&KqConn{len: kq_table_min, init: unsafe { nil }}
-		dead:     &KqConn{}
-		req_cap:  if limits.max_request_bytes > 0 {
+		kq:          kq
+		conns:       []&KqConn{len: kq_table_min, init: unsafe { nil }}
+		dead:        &KqConn{}
+		req_cap:     if limits.max_request_bytes > 0 {
 			limits.max_request_bytes
 		} else {
 			core.default_max_request_bytes
 		}
-		limits:   limits
-		handler:  handler
-		state:    state
-		inflight: inflight
-		active:   active_conns
-		tls_cfg:  tls_cfg
-		life:     life
+		limits:      limits
+		handler:     handler
+		state:       state
+		inflight:    inflight
+		active:      active_conns
+		tls_cfg:     tls_cfg
+		life:        life
+		listen_port: listen_port
 	}
 	if !w.init_push(mbox, push_watermark) {
 		C.perror(c'kevent mailbox')

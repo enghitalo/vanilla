@@ -27,7 +27,7 @@ fn C.open(path &char, flags int) int
 // worker's kqueue. Limits.max_connections is enforced here (a connection over
 // the cap is closed unanswered), and a connection is counted in active_conns
 // before its worker can see it, so the worker's close can never run ahead of
-// the count. Returns when Server.drain() says so (draining; kq_signal_drain
+// the count. Returns when Server.drain() says so (draining; kq_signal_stop
 // wakes it), when the listener is gone, or when waiting on main_kq fails: the
 // highest number a connection had, -1 for none.
 fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limits, active_conns &core.Counter, draining &core.Counter) int {
@@ -135,14 +135,13 @@ fn handle_accept_loop(socket_fd int, main_kq int, worker_kqs []int, limits Limit
 // kqueue cannot be created or the listener cannot be registered.
 pub fn run_kqueue_backend(srv Server, mut threads []thread) {
 	mut life := srv.life // srv may be gone at the end, once shutdown() has returned
-	main_kq := new_stoppable_kqueue()
-	// Known to drain() before the listener is held: from then on it relies on
-	// this thread.
-	stdatomic.store_i64(&srv.drain_fd.n, main_kq + 1) // 0 is a fd, and no fd yet
 	if !srv.listeners.hold() {
-		C.close(main_kq)
 		return
 	}
+	main_kq := new_stoppable_kqueue()
+	// A drain() that came before this wakes nobody: handle_accept_loop looks at
+	// `draining` after it, while drain() sets that and then looks here.
+	stdatomic.store_i64(&srv.drain_fd.n, main_kq + 1) // 0 is a fd, and no fd yet
 	if kqueue.add_fd_to_kqueue(main_kq, srv.socket_fd, kqueue.evfilt_read) < 0 {
 		exit(1)
 	}
@@ -167,7 +166,8 @@ pub fn run_kqueue_backend(srv Server, mut threads []thread) {
 		mbox := if i < srv.mailboxes.len { srv.mailboxes[i] } else { unsafe { nil } }
 		t := spawn process_kqueue_worker(worker_kqs[i], srv.handler, srv.make_state,
 			srv.on_worker_start, srv.limits, srv.inflight[i], srv.active_conns, srv.tls_config, mbox,
-			srv.push_watermark, srv.on_worker_stop, life)
+			srv.push_watermark, srv.on_worker_stop,
+			if srv.unix_socket_path == '' { srv.port } else { 0 }, life)
 		threads[i] = t
 		workers[i] = t
 	}
@@ -189,8 +189,11 @@ pub fn run_kqueue_backend(srv Server, mut threads []thread) {
 	srv.listeners.release()
 	listener_lost(unsafe { &srv })
 	// After Server.drain the workers go on until Server.shutdown ends them.
+	mut event := C.kevent{}
 	for stdatomic.load_i64(&life.n) == life_serving {
-		time.sleep(time.millisecond)
+		if kqueue.wait_kqueue(main_kq, &event, 1, -1) < 0 {
+			time.sleep(time.millisecond)
+		}
 	}
 	for kq in worker_kqs {
 		kqueue.trigger_user_event(kq, kq_stop_ident, kq_stop_udata)
@@ -234,8 +237,11 @@ pub fn (mut srv Server) run() {
 	run_selected_backend(srv, mut srv.threads)
 }
 
-// end_workers has nothing to add: run_kqueue_backend looks at Server.life.
-fn (s Server) end_workers() {}
+// end_workers wakes the thread in run(), which looks at Server.life and ends
+// them.
+fn (s Server) end_workers() {
+	kq_signal_stop(s.drain_fd)
+}
 
 // never_ran has nothing to do: run() makes the kqueues.
 fn (s Server) never_ran() {}

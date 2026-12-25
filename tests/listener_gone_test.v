@@ -69,6 +69,8 @@ const lg_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'
 const lg_burst = 64 // connections queued at once; under the listen backlog
 const lg_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'
 
+const lg_stops = &core.Counter{} // on_worker_stop calls
+
 fn lg_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	core.append_str(mut out, lg_ok)
 	return .done
@@ -88,6 +90,9 @@ fn lg_start(backend server.IOBackend, path string) !&vtest.Harness {
 		unix_socket_path: path
 		handler:          lg_handler
 		workers:          4
+		on_worker_stop:   fn (_ voidptr) {
+			stdatomic.add_i64(&lg_stops.n, 1)
+		}
 	})!
 }
 
@@ -197,9 +202,16 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 // the backlog. Whether the close lands before the acceptor is through is up
 // to the scheduler (about every other round, measured on the kqueue worker),
 // hence the rounds. Each one is measured on its own: an acceptor that retries
-// spins only until the next server's listener takes the number.
-fn check_listener_closed_mid_burst(backend server.IOBackend) ! {
-	for round in 0 .. 8 {
+// spins only until the next server's listener takes the number. With `by_us` the
+// close is the test's own instead, and a server that notices ends by itself
+// (#470): one of the rounds must.
+fn check_listener_closed_mid_burst(backend server.IOBackend, by_us bool) ! {
+	mut ended := 0
+	for round in 0 .. if by_us { 40 } else { 8 } {
+		if ended > 0 {
+			break
+		}
+		stops := stdatomic.load_i64(&lg_stops.n)
 		mut h := lg_start(backend, '')!
 		lg_serves(h, '')!
 		addr := transport.ip_addr('127.0.0.1', h.port()) or { return error('no address') }
@@ -222,6 +234,13 @@ fn check_listener_closed_mid_burst(backend server.IOBackend) ! {
 		sw = time.new_stopwatch()
 		for stdatomic.load_i64(&srv.active_conns.n) == 0 && sw.elapsed().milliseconds() < 2000 {
 		}
+		if by_us {
+			C.close(srv.socket_fd)
+			time.sleep(20 * time.millisecond)
+			if stdatomic.load_i64(&lg_stops.n) > stops {
+				ended++
+			}
+		}
 		h.stop() // Server.drain()
 		for fd in fds {
 			C.close(fd)
@@ -230,6 +249,7 @@ fn check_listener_closed_mid_burst(backend server.IOBackend) ! {
 		cpu := cpu_us_while_idle(150)
 		assert cpu < 60_000, '${backend}, round ${round}: spun once the listener was closed under a burst: ${cpu} us of CPU in 150 ms'
 	}
+	assert !by_us || ended > 0, 'no server ended by itself once its listener was closed'
 }
 
 fn test_epoll_acceptor_stops_on_shut_down_listener() ! {
@@ -261,7 +281,8 @@ fn test_kqueue_acceptor_stops_when_listener_number_is_lost() ! {
 
 fn test_kqueue_acceptor_stops_when_listener_closes_mid_burst() ! {
 	$if macos {
-		check_listener_closed_mid_burst(unsafe { server.IOBackend(0) })!
+		check_listener_closed_mid_burst(unsafe { server.IOBackend(0) }, false)!
+		check_listener_closed_mid_burst(unsafe { server.IOBackend(0) }, true)!
 	}
 }
 
@@ -275,7 +296,7 @@ fn test_iocp_acceptor_stops_when_listener_number_is_lost() ! {
 
 fn test_iocp_acceptor_stops_when_listener_closes_mid_burst() ! {
 	$if windows {
-		check_listener_closed_mid_burst(.iocp)!
+		check_listener_closed_mid_burst(.iocp, false)!
 	}
 }
 
