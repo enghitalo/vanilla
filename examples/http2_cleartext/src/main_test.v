@@ -421,7 +421,7 @@ fn test_park_and_resume_allocate_nothing() {
 	}
 }
 
-// Server.shutdown() while a stream is parked: GOAWAY names the last stream the
+// Server.drain() while a stream is parked: GOAWAY names the last stream the
 // client opened, a later one is refused, and the parked stream is answered
 // before the connection closes (RFC 9113 §6.8).
 fn test_shutdown_finishes_the_parked_stream() ! {

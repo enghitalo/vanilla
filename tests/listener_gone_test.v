@@ -1,5 +1,5 @@
 // Once its listener is gone, an acceptor must stop, not retry (#163).
-// Server.shutdown() shut the listener down, then closed it, from another
+// Server.drain() shut the listener down, then closed it, from another
 // thread (on epoll the acceptor closes it now: tests/listener_owner_test.v;
 // the listener's number can still be lost behind the server's back). The
 // epoll acceptor retried every accept() error at once except EAGAIN and the
@@ -20,17 +20,17 @@
 //     close landing between the wake and the accept(), every time.
 // The poll reactor polls the number itself: a file or a socket that took it
 // can poll readable for good, and its accept() fails the same way. io_uring
-// stopped re-arming its accept only once Server.shutdown() had set the
+// stopped re-arming its accept only once Server.drain() had set the
 // draining flag: a listener shut down without it spun the worker.
 //
 // kqueue (macOS) has neither state. shutdown(2) on a listening socket fails
-// there with ENOTCONN and the socket goes on accepting, so Server.shutdown()
+// there with ENOTCONN and the socket goes on accepting, so Server.drain()
 // stops a kqueue server with the close alone. And a kqueue watches the number:
 // closing it (dup2 onto it closes it too) drops the filter even while the
 // socket lives on under another number, so no client wakes the acceptor
 // afterwards. What is left of #163 there is the acceptor that is already
 // inside its accept() burst when the close lands, and one check builds that:
-//   - Server.shutdown() while a burst of connections is being accepted.
+//   - Server.drain() while a burst of connections is being accepted.
 // (An epoll acceptor is woken by the socket, so the checks that lose the
 // number already put it there every time.) Those run on kqueue as well, where
 // they hold for the reason above.
@@ -112,7 +112,7 @@ fn cpu_us_while_idle(ms int) i64 {
 	return C.clock() - cpu0
 }
 
-// check_listener_shut_down does what Server.shutdown() does first, without
+// check_listener_shut_down does what Server.drain() does first, without
 // the close that follows it.
 fn check_listener_shut_down(backend server.IOBackend, uds bool) ! {
 	path := if uds { os.join_path(os.temp_dir(), 'vanilla_lg_${os.getpid()}.sock') } else { '' }
@@ -177,7 +177,7 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	assert cpu < 60_000, '${backend}, ${lost}: spun once the listener number was lost: ${cpu} us of CPU in 300 ms'
 }
 
-// check_listener_closed_mid_burst has Server.shutdown() close the listener
+// check_listener_closed_mid_burst has Server.drain() close the listener
 // under an acceptor that is busy accepting: its next accept() then fails with
 // EBADF. Each round queues `lg_burst` connections at once and closes the
 // listener as soon as the first of them is counted, with the rest still in
@@ -209,7 +209,7 @@ fn check_listener_closed_mid_burst(backend server.IOBackend) ! {
 		sw = time.new_stopwatch()
 		for stdatomic.load_i64(&srv.active_conns.n) == 0 && sw.elapsed().milliseconds() < 2000 {
 		}
-		h.stop() // Server.shutdown(): the close, from this thread
+		h.stop() // Server.drain(): the close, from this thread
 		for fd in fds {
 			C.close(fd)
 		}
@@ -264,7 +264,7 @@ fn test_iocp_acceptor_stops_when_listener_closes_mid_burst() ! {
 }
 
 // TCP only, one server (an io_uring server's rings outlive it, #153): the
-// AF_UNIX shutdown(2) completes no accept on io_uring (see Server.shutdown),
+// AF_UNIX shutdown(2) completes no accept on io_uring (see Server.drain),
 // and an armed accept holds the listening socket itself, not its number.
 fn test_iouring_acceptor_stops_on_shut_down_listener() ! {
 	$if linux {

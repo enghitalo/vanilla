@@ -232,7 +232,8 @@ fn main() {
 	// accepts and drain in-flight requests before exit, so deploys drop no work.
 	// The handler runs in async-signal context, on whichever thread the kernel
 	// interrupts, so it only write(2)s a byte to a pipe; the spawned thread
-	// below does the shutdown + exit in normal context.
+	// below shuts the server down in normal context: run() then returns, and
+	// main with it.
 	wake := os.pipe()!
 	on_signal := fn [wake] (_ os.Signal) {
 		saved := C.errno
@@ -243,8 +244,9 @@ fn main() {
 	os.signal_opt(.int, on_signal)!
 	spawn fn [srv, wake] () {
 		os.fd_read(wake.read_fd, 1) // blocks until SIGTERM / SIGINT
-		srv.shutdown(2000)
-		exit(0)
+		if !srv.shutdown(2000) {
+			exit(0) // a held worker, or a backend that cannot end its own
+		}
 	}()
 
 	println('veb-like (production) on http://localhost:3000/')
