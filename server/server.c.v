@@ -53,8 +53,8 @@ pub mut:
 	// on_worker_start runs once per epoll, io_uring, kqueue or IOCP worker
 	// (ServerConfig.on_worker_start).
 	on_worker_start core.WorkerStartFn = unsafe { nil }
-	// on_worker_stop runs once per epoll, io_uring or IOCP worker, as shutdown()
-	// ends it (ServerConfig.on_worker_stop).
+	// on_worker_stop runs once per epoll, io_uring, IOCP or poll worker, as
+	// shutdown() ends it (ServerConfig.on_worker_stop).
 	on_worker_stop core.WorkerStopFn = unsafe { nil }
 	// Runs ONCE on the main thread the instant the server is accepting (all
 	// listeners bound + workers spawned), right before run() blocks. See
@@ -73,9 +73,10 @@ pub mut:
 	// front in new_server so drain() can stop them ALL (not just worker 0's).
 	listener_fds []int
 	// Shared drain flag: the first drain() sets it, so an io_uring worker does
-	// not arm its accept again, and an IOCP acceptor stops. Unused by the epoll
-	// backend, whose acceptor stops once its listener reports the shutdown
-	// (EPOLLHUP) or accept() says the listener is gone (socket.listener_gone).
+	// not arm its accept again, and an IOCP acceptor stops; and run() on IOCP and
+	// poll does not start after it. Unused by the epoll backend, whose acceptor
+	// stops once its listener reports the shutdown (EPOLLHUP) or accept() says
+	// the listener is gone (socket.listener_gone).
 	draining &core.Counter = &core.Counter{}
 	// listener_state says which thread may close the listeners
 	// (socket.hold_listener): on epoll the acceptor, and on io_uring the last
@@ -84,11 +85,11 @@ pub mut:
 	// there drain() closes it.
 	listener_state &core.Counter = &core.Counter{}
 	// life says whether run() has workers (life_new and the states after it),
-	// where shutdown() can end them: epoll, io_uring and IOCP.
+	// where shutdown() can end them: everywhere but on kqueue.
 	life &core.Counter = &core.Counter{}
-	// stop_fd holds the eventfd that ends epoll's or io_uring's workers, once life is
-	// life_serving, and -1 once shutdown() told them to
-	// (backend_epoll.signal_stop).
+	// stop_fd holds the eventfd that ends epoll's or io_uring's workers, or the
+	// write end of the pipe that ends poll's, once life is life_serving, and -1
+	// once shutdown() told them to (end_workers).
 	stop_fd &core.Counter = &core.Counter{}
 	// drain_fd holds 1 + the eventfd that tells io_uring's workers to stop
 	// accepting, once run() was called.
@@ -229,7 +230,7 @@ fn (s Server) drain_for(grace_ms int, close_wait_ms int) {
 //     once the handler returns, and run() with it; another shutdown() then
 //     gives true. Called from a handler, shutdown() waits for that very
 //     handler, and gives false;
-//   - the backend's workers cannot be ended yet (kqueue, poll): run()
+//   - the backend's workers cannot be ended yet (kqueue): run()
 //     does not return, only the process's exit ends them;
 //   - on epoll, a connection that never sent a byte could not be found, and
 //     stays open: they are listed in /proc, which is not mounted, or the
@@ -389,7 +390,7 @@ pub:
 	on_worker_start core.WorkerStartFn = unsafe { nil }
 	// on_worker_stop runs once per worker, on its thread, as the last thing it
 	// does when shutdown() ends it: the counterpart of make_state. Linux (epoll,
-	// with or without TLS, and io_uring) and Windows/IOCP, the backends that
+	// with or without TLS, io_uring and poll) and Windows/IOCP, the backends that
 	// shutdown() ends.
 	// See core.WorkerStopFn.
 	on_worker_stop core.WorkerStopFn = unsafe { nil }
@@ -470,7 +471,7 @@ pub fn new_server(config ServerConfig) !Server {
 	// Nor does a backend whose workers shutdown() cannot end yet run
 	// on_worker_stop.
 	if config.on_worker_stop != unsafe { nil } && !ends_workers(config.io_multiplexing) {
-		return error('on_worker_stop is only supported on the Linux epoll and io_uring and Windows IOCP backends')
+		return error('on_worker_stop is not supported on the macOS kqueue backend')
 	}
 
 	if config.unix_socket_path != '' {
