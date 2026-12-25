@@ -1035,6 +1035,16 @@ fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active
 	}
 }
 
+// iou_start_background runs ServerConfig.on_worker_start on this worker, once,
+// before its loop: the watches it arms have no client. No request is being
+// answered, so a buffer queued here would go out with the first response.
+@[noinline]
+fn iou_start_background(on_worker_start core.WorkerStartFn, mut env IouEnv) {
+	core.set_queue_buf_allowed(false)
+	mut startup_loop := iou_event_loop(mut env, -1, 0)
+	on_worker_start(env.state, mut startup_loop)
+}
+
 // iou_run_background runs the continuation of a clientless watch
 // (on_worker_start, watch_fd_background) whose fd is ready: there is no
 // connection, and its output is discarded. Its slot was cleared before, so the

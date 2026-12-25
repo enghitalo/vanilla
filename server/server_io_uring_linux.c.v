@@ -736,13 +736,8 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 		watches: []IouWatchEntry{len: iou_watch_table_min}
 	}
 
-	// Arm this worker's clientless background watches (a timerfd refresh, a
-	// pool's maintenance), once, before serving. No request is being answered,
-	// so a buffer queued here would go out with the first response.
 	if on_worker_start != unsafe { nil } {
-		core.set_queue_buf_allowed(false)
-		mut startup_loop := iou_event_loop(mut env, -1, 0)
-		on_worker_start(state, mut startup_loop)
+		iou_start_background(on_worker_start, mut env)
 	}
 
 	io_uring_worker_loop(worker, mut env, limits, active_conns, ring_entries)
