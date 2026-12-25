@@ -1,13 +1,12 @@
 module main
 
 // End-to-end proof of the conn-mode seam (issue #136) through a real worker
-// (epoll on Linux, kqueue on macOS: the platform's default backend), on
-// vtest: the same connection speaks HTTP/1.1 (the upgrade request), then
+// (epoll on Linux, kqueue on macOS, IOCP on Windows: the platform's default
+// backend), on vtest: the same connection speaks HTTP/1.1 (the upgrade request), then
 // RFC 6455 frames — including the seam's trickiest ordering, frames pipelined
 // in the SAME segment as the upgrade request. Raw bytes in scripts,
 // until-predicates over raw bytes out (WebSocket frames are not
 // Content-Length-framed, so `want` counting never applies here).
-// Not on Windows: the IOCP worker takes no connection over.
 import server
 import vtest
 
@@ -76,80 +75,78 @@ fn test_websocket_echo_end_to_end() {
 		eprintln('[test] takeover is inert under tcc; skipping')
 		return
 	}
-	$if !windows {
-		out := vtest.drive(server.ServerConfig{
-			handler: handle
-		}, [
-			// Conn 0 — the full choreography, one round per protocol step:
-			// handshake -> echo -> ping/pong -> close handshake -> server EOF.
-			vtest.Script{
-				rounds:   [
-					vtest.Round{
-						send:  hs
-						until: vtest.count(rfc_accept, 1)
-					},
-					vtest.Round{
-						send:  masked_frame(0x1, 'hello over the seam')
-						until: until_bytes([u8(0x81), 0x13]) // unmasked echo header, len 19
-					},
-					vtest.Round{
-						send:  masked_frame(0x9, 'ka')
-						until: until_bytes([u8(0x8a), 0x02, `k`, `a`]) // the pong
-					},
-					vtest.Round{
-						send:  masked_frame(0x8, '\x03\xe8') // close, code 1000
-						until: until_bytes(close_normal_frame)
-					},
-				]
-				then_eof: true
-			},
-			// Conn 1 — handshake AND a frame in ONE write: the frame bytes sit
-			// behind the upgrade request in the same segment, so they MUST be
-			// consumed by the takeover drain, not the HTTP parser (the seam's
-			// ordering rule).
-			vtest.Script{
-				rounds: [
-					vtest.Round{
-						send:  hs_with_pipelined_frame()
-						until: until_bytes([u8(0x81), 0x09, `p`, `i`, `p`, `e`, `l`, `i`, `n`,
-							`e`, `d`])
-					},
-				]
-			},
-			// Conn 2 — an UNMASKED client frame after the handshake: the server
-			// must fail the connection (close 1002 + EOF), RFC 6455 §5.1.
-			vtest.Script{
-				rounds:   [
-					vtest.Round{
-						send:  hs
-						until: vtest.count(rfc_accept, 1)
-					},
-					vtest.Round{
-						send:  [u8(0x81), 0x02, `h`, `i`] // unmasked — a violation
-						until: until_bytes(close_protocol_frame)
-					},
-				]
-				then_eof: true
-			},
-		]) or {
-			assert false, err.msg()
-			return
-		}
-		full := out.conns[0]
-		assert full.connect_err == '', full.connect_err
-		assert !full.unmet, 'choreography ended early: ${full.raw.bytestr()}'
-		assert full.eof, 'server must close after the close handshake'
-		echoed := index_bytes(full.raw, 'hello over the seam'.bytes())
-		assert echoed >= 0, 'echo payload missing'
-
-		pipelined := out.conns[1]
-		assert pipelined.connect_err == '', pipelined.connect_err
-		assert !pipelined.unmet, 'pipelined-behind-upgrade frame lost: ${pipelined.raw.bytestr()}'
-
-		violated := out.conns[2]
-		assert violated.connect_err == '', violated.connect_err
-		assert !violated.unmet
-		assert violated.eof, 'an unmasked client frame must end the connection'
-		assert out.inflight_after == 0
+	out := vtest.drive(server.ServerConfig{
+		handler: handle
+	}, [
+		// Conn 0 — the full choreography, one round per protocol step:
+		// handshake -> echo -> ping/pong -> close handshake -> server EOF.
+		vtest.Script{
+			rounds:   [
+				vtest.Round{
+					send:  hs
+					until: vtest.count(rfc_accept, 1)
+				},
+				vtest.Round{
+					send:  masked_frame(0x1, 'hello over the seam')
+					until: until_bytes([u8(0x81), 0x13]) // unmasked echo header, len 19
+				},
+				vtest.Round{
+					send:  masked_frame(0x9, 'ka')
+					until: until_bytes([u8(0x8a), 0x02, `k`, `a`]) // the pong
+				},
+				vtest.Round{
+					send:  masked_frame(0x8, '\x03\xe8') // close, code 1000
+					until: until_bytes(close_normal_frame)
+				},
+			]
+			then_eof: true
+		},
+		// Conn 1 — handshake AND a frame in ONE write: the frame bytes sit
+		// behind the upgrade request in the same segment, so they MUST be
+		// consumed by the takeover drain, not the HTTP parser (the seam's
+		// ordering rule).
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  hs_with_pipelined_frame()
+					until: until_bytes([u8(0x81), 0x09, `p`, `i`, `p`, `e`, `l`, `i`, `n`, `e`,
+						`d`])
+				},
+			]
+		},
+		// Conn 2 — an UNMASKED client frame after the handshake: the server
+		// must fail the connection (close 1002 + EOF), RFC 6455 §5.1.
+		vtest.Script{
+			rounds:   [
+				vtest.Round{
+					send:  hs
+					until: vtest.count(rfc_accept, 1)
+				},
+				vtest.Round{
+					send:  [u8(0x81), 0x02, `h`, `i`] // unmasked — a violation
+					until: until_bytes(close_protocol_frame)
+				},
+			]
+			then_eof: true
+		},
+	]) or {
+		assert false, err.msg()
+		return
 	}
+	full := out.conns[0]
+	assert full.connect_err == '', full.connect_err
+	assert !full.unmet, 'choreography ended early: ${full.raw.bytestr()}'
+	assert full.eof, 'server must close after the close handshake'
+	echoed := index_bytes(full.raw, 'hello over the seam'.bytes())
+	assert echoed >= 0, 'echo payload missing'
+
+	pipelined := out.conns[1]
+	assert pipelined.connect_err == '', pipelined.connect_err
+	assert !pipelined.unmet, 'pipelined-behind-upgrade frame lost: ${pipelined.raw.bytestr()}'
+
+	violated := out.conns[2]
+	assert violated.connect_err == '', violated.connect_err
+	assert !violated.unmet
+	assert violated.eof, 'an unmasked client frame must end the connection'
+	assert out.inflight_after == 0
 }

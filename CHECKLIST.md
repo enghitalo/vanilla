@@ -54,7 +54,7 @@ concatenates, interpolates or allocates per request. The
   ([#239](https://github.com/enghitalo/vanilla/issues/239)).
 
 ### 3. Windows IOCP Overlapped Structure — ✅ RESOLVED
-- **File:** `server/server_windows.c.v`
+- **File:** `server/async_windows.c.v`
 - **Issue:** `h_event` in OVERLAPPED structure never initialized
 - **Resolution:** The IOCP backend was rewritten around completion-port
   dispatch only — no event handles at all. Each connection embeds two
@@ -183,18 +183,23 @@ concatenates, interpolates or allocates per request. The
   covers what that worker serves for plain HTTP: pipelining, `.suspend` on a
   watched fd, streamed uploads, `Expect: 100-continue`, flush-then-close, the
   timeouts and shutdown.
+- **IOCP (Windows, [#115](https://github.com/enghitalo/vanilla/issues/115)):** the same
+  design again, in `server/tls_windows.c.v`: userspace Mbed TLS, with
+  everything that worker serves for plain HTTP, `core.queue_file` included (a
+  chunk at a time).
 - **Testing:** `tests/tls_async_test.v` (the async features above, over
   userspace TLS and kTLS), `tls_pipelining_test.v`, `tls_static_test.v`,
   `tls_timeouts_test.v`, `tls_workers_test.v` (`.github/workflows/tls_backend.yml`).
   The same files run their `test_kqueue_*` cases on macOS (the `tls` job of
-  `.github/workflows/build_test_examples_on_darwin.yml`).
+  `.github/workflows/build_test_examples_on_darwin.yml`), and `test_iocp_*` on
+  Windows, not in CI yet.
 - **Also done:** `new_server` refuses `tls_config` on every backend but
-  epoll and kqueue, before it binds anything; io_uring and kqueue used to
+  epoll, kqueue and IOCP, before it binds anything; io_uring and kqueue used to
   accept it and serve plaintext ([#156](https://github.com/enghitalo/vanilla/issues/156)).
   Tested by `test_new_server_refuses_tls_where_it_is_not_served` in
   `server/server_test.v`, on Linux, Windows and in a macOS job.
 - **Remains:**
-  - TLS on io_uring (refused for now), and on IOCP ([#115](https://github.com/enghitalo/vanilla/issues/115)),
+  - TLS on io_uring (refused for now), a CI job for it on Windows,
     HTTP/2 over TLS + ALPN ([#142](https://github.com/enghitalo/vanilla/issues/142)),
     kTLS + `sendfile` for every static path ([#76](https://github.com/enghitalo/vanilla/issues/76)).
 
@@ -241,7 +246,7 @@ concatenates, interpolates or allocates per request. The
   pipelined behind a parked one.
 
 ### 20. Complete IOCP Keep-Alive Implementation — ✅ RESOLVED
-- **File:** `server/server_windows.c.v`
+- **File:** `server/async_windows.c.v`
 - **Issue:** Partial keep-alive implementation
 - **Resolution:** Full rewrite: per-worker IOCP ports (shared-nothing),
   persistent pooled per-connection buffers, request framing via
@@ -252,9 +257,14 @@ concatenates, interpolates or allocates per request. The
 - **Testing:** `tests/backend_behaviors_test.v` (pipelining, split
   framing, max_connections, read timeout, graceful shutdown, 2 MiB upload
   drain) passes on Windows; sustained-load run: ~287K req/s, 0 errors.
-- **Follow-ups:** watch reactor for `.suspend` ([#117](https://github.com/enghitalo/vanilla/issues/117)),
-  batch dequeue ([#116](https://github.com/enghitalo/vanilla/issues/116)),
-  `TransmitFile` ([#114](https://github.com/enghitalo/vanilla/issues/114)).
+- **Since then:** the watch reactor for `.suspend` ([#117](https://github.com/enghitalo/vanilla/issues/117))
+  and what builds on it (park deadlines, clientless watches, takeover, server
+  push, connection identity), batch dequeue
+  (`GetQueuedCompletionStatusEx`, [#116](https://github.com/enghitalo/vanilla/issues/116)),
+  large files from disk ([#114](https://github.com/enghitalo/vanilla/issues/114);
+  a piece at a time, not `TransmitFile`), TLS (#16) and unix domain sockets.
+  The worker is `server/async_windows.c.v` now; its suites in `tests/` run as
+  `test_iocp_*`.
 
 ### 21. Add Timeout Support to Event Loops — ✅ RESOLVED
 - **Files:** All backend files
@@ -273,7 +283,7 @@ concatenates, interpolates or allocates per request. The
   original plan (a fixed 5-second `epoll_wait`/`kevent` timeout) was not used:
   a rate-limited sweep costs nothing when no timeout is configured (PR #151).
   Parked requests are bounded by `Limits.park_timeout_ms` /
-  `watch_fd_deadline` (PR #249, #200; the epoll and kqueue workers). An
+  `watch_fd_deadline` (PR #249, #200; the epoll, kqueue and IOCP workers). An
   `http1_1.upstream` exchange ends at whichever passes first, its own deadline
   (the pool's maintenance timer) or `park_timeout_ms`, which bounds each wait,
   with `.timeout` either way (#322).
@@ -618,7 +628,7 @@ Open and partial items only.
 
 ### Phase 2: TLS/HTTPS
 - [x] #15 - TLS bindings
-- [ ] #16 - TLS on io_uring and IOCP, h2 over TLS (#156, async over TLS and kqueue done)
+- [ ] #16 - TLS on io_uring, h2 over TLS (#156, async over TLS, kqueue and IOCP done)
 - [x] #17 - Self-signed certificates
 - [x] #34 - HTTPS example
 
@@ -679,7 +689,7 @@ kqueue parity (#154, done):
       shutdown_drain, listener_gone, epoll_timeouts)
 
 TLS:
-  #156 (reject tls_config where TLS isn't served, done) → #16 on more backends (#115, #142)
+  #156 (reject tls_config where TLS isn't served, done) → #115 (IOCP, done) → #16 on io_uring, h2 (#142)
 
 Server push / close paths:
   #23 (outbound queue) ← #270, #271, #272, #275

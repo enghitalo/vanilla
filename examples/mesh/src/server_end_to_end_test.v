@@ -4,8 +4,8 @@ module main
 // connection pool, twice — the second request proves the keep-alive pool
 // reuses a connection instead of redialing. Client plumbing is
 // transport.dial_tcp + testkit's fd_* deadline loops (the raw-fd pattern
-// every transport e2e in the tree shares). Linux-only invocation (the
-// .epoll enum value); the wiring mirrors main() with ephemeral everything.
+// every transport e2e in the tree shares). On Linux and Windows; the wiring
+// mirrors main() with ephemeral everything.
 import os
 import time
 import server
@@ -15,6 +15,7 @@ import transport
 import vtest
 import sync.stdatomic
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -24,7 +25,7 @@ fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 const e2e_req = 'GET /mesh HTTP/1.1\r\nHost: e\r\nConnection: keep-alive\r\n\r\n'.bytes()
 
 fn test_mesh_end_to_end() {
-	$if linux {
+	$if linux || windows {
 		path := os.join_path(os.temp_dir(), 'vanilla_mesh_e2e_${os.getpid()}.sock')
 		backend_ready := chan bool{cap: 1}
 		mut backend := server.new_server(server.ServerConfig{
@@ -91,7 +92,7 @@ fn test_mesh_end_to_end() {
 // all answer 200, not 503. The backend is a fake on a unix socket that can
 // hold its replies.
 fn test_mesh_parked_client_disconnects_do_not_leak_pool_slots() {
-	$if linux {
+	$if linux || windows {
 		mut f := unsafe { fake_backend }
 		path := os.join_path(os.temp_dir(), 'vanilla_mesh_hold_${os.getpid()}.sock')
 		lfd := socket.create_unix_server_socket(path) or {

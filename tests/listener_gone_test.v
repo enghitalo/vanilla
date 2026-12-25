@@ -1,4 +1,3 @@
-// vtest build: !windows
 // Once its listener is gone, an acceptor must stop, not retry (#163).
 // Server.shutdown() shuts the listener down, then closes it, from another
 // thread. The epoll acceptor retried every accept() error at once except
@@ -33,6 +32,12 @@
 // (An epoll acceptor is woken by the socket, so the checks that lose the
 // number already put it there every time.) Those run on kqueue as well, where
 // they hold for the reason above.
+//
+// Windows accepts with a blocking accept(), which the close ends. It has the
+// states of a lost number too: a client that connects then ends an accept() that
+// was already waiting, and the next one fails. A number that names a file is
+// left out there: it is as if it were closed (WSAENOTSOCK). shutdown() on a
+// listener does nothing, as on macOS.
 import os
 import server
 import core
@@ -43,6 +48,7 @@ import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <fcntl.h>
 #include <sys/socket.h>
 
@@ -121,6 +127,10 @@ fn check_listener_shut_down(backend server.IOBackend, uds bool) ! {
 // check_listener_number_lost has `lost` take the listener's number while the
 // socket stays open as `keep`, then connects a client.
 fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
+	testkit.one_cpu() // for the listener to get its number back
+	defer {
+		testkit.all_cpus()
+	}
 	mut h := lg_start(backend, '')!
 	defer {
 		h.stop()
@@ -153,7 +163,7 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	cpu := cpu_us_while_idle(300)
 	// Put the listener back on its number for h.stop() (dup2 closes what took
 	// it), then drop the rest.
-	C.dup2(keep, lfd)
+	assert C.dup2(keep, lfd) == lfd
 	C.close(keep)
 	C.close(client)
 	for fd in other {
@@ -235,6 +245,19 @@ fn test_kqueue_acceptor_stops_when_listener_number_is_lost() ! {
 fn test_kqueue_acceptor_stops_when_listener_closes_mid_burst() ! {
 	$if macos {
 		check_listener_closed_mid_burst(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_acceptor_stops_when_listener_number_is_lost() ! {
+	$if windows {
+		check_listener_number_lost(.iocp, .closed)!
+		check_listener_number_lost(.iocp, .socket)!
+	}
+}
+
+fn test_iocp_acceptor_stops_when_listener_closes_mid_burst() ! {
+	$if windows {
+		check_listener_closed_mid_burst(.iocp)!
 	}
 }
 

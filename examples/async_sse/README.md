@@ -19,8 +19,9 @@ HTTP/1.1.
 v -prod run examples/async_sse
 ```
 
-It listens on `:8092` (fixed in [main.v](main.v)) on the epoll worker (Linux)
-or the kqueue worker (macOS). Build it with gcc or clang (`-prod`): connection takeover is inert
+It listens on `:8092` (fixed in [main.v](main.v)) on the epoll worker
+(Linux), the kqueue worker (macOS) or the IOCP worker (Windows). Build it with
+gcc or clang (`-prod`): connection takeover is inert
 in a tcc build, the default without `-prod`, and there `/events` answers
 `501 Not Implemented`. Any other path gets `404 Not Found`.
 

@@ -2,7 +2,7 @@ module server
 
 import core
 
-// The io_uring and kqueue workers call every handler and continuation that
+// The io_uring, kqueue and IOCP workers call every handler and continuation that
 // they read from a struct field or a local (IouEnv.h, a park slot, a watch)
 // through these helpers, never directly. V since 2026-11 copies the
 // `mut event_loop` local to the heap, a memdup per request or async resume,

@@ -1,6 +1,6 @@
-// vtest build: !windows
 // core.queue_file end to end on the workers that send a queued file region
-// with sendfile(2): epoll (Linux) and kqueue (macOS). The slot's hygiene
+// themselves: epoll (Linux) and kqueue (macOS) with sendfile(2), IOCP
+// (Windows) from a buffer of its own. The slot's hygiene
 // (which steps keep a region, which calls may queue one) is in
 // tests/backend_behaviors_test.v, and the interim 100 Continue behind a
 // region in tests/expect_100_file_test.v. Here, what happens to the bytes:
@@ -13,6 +13,8 @@
 //   * a request pipelined behind a region, in the same write, on a later one
 //     while the region is still going out, and behind another region: the
 //     answers arrive whole and in order;
+//   * requests behind a file too large to be copied ahead of them wait for it,
+//     however slowly the client takes it (IOCP);
 //   * .close after a region, and a client that half-closes while one is
 //     going out: all of it arrives, then an orderly close;
 //   * a client that stops reading mid-file is closed by write_timeout_ms, one
@@ -38,6 +40,7 @@ import testkit
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -104,7 +107,7 @@ fn qf_make_file() &QfFile {
 	path := os.join_path(os.temp_dir(), 'vanilla_queue_file_${os.getpid()}.bin')
 	os.write_file_array(path, data) or { panic(err) }
 	fd := C.open(&char(path.str), C.O_RDONLY)
-	os.rm(path) or {}
+	testkit.remove_open(path, fd) or {}
 	if fd < 0 {
 		panic('queue_file_test: cannot open ${path}')
 	}
@@ -843,6 +846,54 @@ fn check_held_continue_outlives_read_timeout(backend server.IOBackend) ! {
 	qf_handoffs(backend, accepted, 1)!
 }
 
+// check_requests_behind_a_held_file: GET /whole and GET /tail in one write,
+// from a client that reads 256 KiB and then nothing for three read timeouts
+// (300 ms each), and sends GET / meanwhile, in two writes, with GET /tail
+// behind it. The file is past the pending cap, so the worker cannot copy it
+// ahead of the second answer: the requests wait, with no read deadline, and
+// what comes meanwhile is neither lost nor served early. Reading again, the
+// client gets the four answers whole and in order. IOCP only: over plaintext the
+// other workers copy the file into the write buffer, and its cap ends the
+// connection (TLS ones hold: check_past_cap_file in tests/tls_static_test.v).
+fn check_requests_behind_a_held_file(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(false, accepted)
+		workers:         1
+		limits:          server.Limits{
+			read_timeout_ms: 300
+			idle_timeout_ms: -1
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	mut req := qf_get_whole.clone()
+	req << qf_get_tail
+	fd := qf_dial_first(h.port(), req)!
+	defer {
+		transport.close_fd(fd)
+	}
+	mut later := qf_get_ok.clone()
+	later << qf_get_tail
+	time.sleep(100 * time.millisecond) // held by now
+	assert C.vanilla_send(fd, later.data, u64(qf_partial.len), 0) == qf_partial.len
+	time.sleep(900 * time.millisecond)
+	assert C.vanilla_send(fd, unsafe { &u8(later.data) + qf_partial.len }, u64(later.len - qf_partial.len),
+		0) == later.len - qf_partial.len
+	time.sleep(50 * time.millisecond)
+	mut want := qf_want(qf_get_whole)
+	for r in [qf_get_tail, qf_get_ok, qf_get_tail] {
+		want << qf_want(r)
+	}
+	rest := qf_read_exact(fd, want.len - qf_read_first)
+	// The first qf_read_first bytes were read and dropped by qf_dial_first.
+	tail_want := unsafe { (&want[qf_read_first]).vbytes(want.len - qf_read_first) }
+	qf_same('${backend}: requests behind a held file', rest, tail_want)!
+	qf_handoffs(backend, accepted, 3)!
+}
+
 // check_oversized_request_behind_region: GET /mid through a 4 KiB send
 // buffer and, once its head has arrived, the start of a request that
 // outgrows Limits.max_request_bytes without ever completing. The 413 that
@@ -1189,5 +1240,133 @@ fn test_epoll_unsendable_region_closes() ! {
 			return
 		}
 		check_unsendable_region_closes(.epoll)!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_region_that_fills_the_socket() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_region_that_fills_the_socket(.iocp)!
+	}
+}
+
+fn test_iocp_large_file_keeps_connection() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_large_file_keeps_connection(.iocp)!
+	}
+}
+
+fn test_iocp_region_through_small_socket() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_region_through_small_socket(.iocp)!
+	}
+}
+
+fn test_iocp_pipelined_behind_region() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_pipelined_behind_region(.iocp)!
+	}
+}
+
+fn test_iocp_close_after_region() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_close_after_region(.iocp)!
+	}
+}
+
+fn test_iocp_half_close_mid_region() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_half_close_mid_region(.iocp)!
+	}
+}
+
+fn test_iocp_write_timeout_mid_region() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_write_timeout_mid_region(.iocp)!
+	}
+}
+
+fn test_iocp_client_leaves_mid_region() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_client_leaves_mid_region(.iocp)!
+	}
+}
+
+fn test_iocp_read_timeout_behind_region() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_read_timeout_behind_region(.iocp)!
+	}
+}
+
+fn test_iocp_oversized_request_behind_region() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_oversized_request_behind_region(.iocp)!
+	}
+}
+
+fn test_iocp_requests_behind_a_held_file() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_requests_behind_a_held_file(.iocp)!
+	}
+}
+
+fn test_iocp_held_continue_outlives_read_timeout() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_held_continue_outlives_read_timeout(.iocp)!
+	}
+}
+
+fn test_iocp_region_past_end_of_file() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_region_past_end_of_file(.iocp)!
+	}
+}
+
+fn test_iocp_unsendable_region_closes() ! {
+	$if windows {
+		if qf_skip() {
+			return
+		}
+		check_unsendable_region_closes(.iocp)!
 	}
 }

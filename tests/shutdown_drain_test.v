@@ -1,4 +1,3 @@
-// vtest build: !windows
 // Server.shutdown(grace_ms) drains requests PARKED on a watch (.suspend) — a
 // DB query, a timer, an upstream call — not only the ones running at that
 // instant (issue #187). Before the fix, epoll held the in-flight count only
@@ -38,6 +37,7 @@ import transport
 import testkit
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -639,5 +639,50 @@ fn test_kqueue_shutdown_bounded_by_park_deadline() ! {
 fn test_kqueue_shutdown_waits_for_pipelined_parks() ! {
 	$if macos {
 		check_shutdown_waits_for_pipelined_parks(unsafe { server.IOBackend(0) }, true)!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_shutdown_waits_for_running() ! {
+	$if windows {
+		check_shutdown_waits_for_running(.iocp)!
+	}
+}
+
+fn test_iocp_shutdown_waits_for_parked() ! {
+	$if windows {
+		check_shutdown_waits_for_parked(.iocp)!
+	}
+}
+
+fn test_iocp_shutdown_grace_bounds_parked() ! {
+	$if windows {
+		check_shutdown_grace_bounds_parked(.iocp)!
+	}
+}
+
+fn test_iocp_shutdown_after_parked_client_left() ! {
+	$if windows {
+		check_shutdown_after_parked_client_left(.iocp, sd_long_req,
+			2000)!
+	}
+}
+
+fn test_iocp_shutdown_waits_for_reparked_chain() ! {
+	$if windows {
+		check_shutdown_waits_for_reparked_chain(.iocp)!
+	}
+}
+
+fn test_iocp_shutdown_bounded_by_park_deadline() ! {
+	$if windows {
+		check_shutdown_bounded_by_park_deadline(.iocp)!
+	}
+}
+
+fn test_iocp_shutdown_waits_for_pipelined_parks() ! {
+	$if windows {
+		check_shutdown_waits_for_pipelined_parks(.iocp, true)!
 	}
 }

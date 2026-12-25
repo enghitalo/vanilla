@@ -1,4 +1,3 @@
-// vtest build: !windows
 // A watch slot that stays active after the app closed its fd must never get
 // a later file's events (vanilla#342), on the epoll and on the kqueue worker.
 // The epoll worker sends an event on a
@@ -56,6 +55,7 @@ import testkit
 import time
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <fcntl.h>
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
@@ -103,8 +103,6 @@ mut:
 }
 
 const ss = &Ss{}
-
-const ss_dontwait = $if linux { C.MSG_DONTWAIT } $else { 0x80 } // macOS's value
 
 fn ss_reset(hold bool) {
 	mut p := unsafe { ss }
@@ -588,6 +586,7 @@ fn report(name string) {
 }
 
 fn start(backend server.IOBackend, cfg server.ServerConfig) &vtest.Harness {
+	testkit.one_cpu()
 	return vtest.start(server.ServerConfig{
 		...cfg
 		io_multiplexing: backend
@@ -934,7 +933,10 @@ fn two_watches_case(backend server.IOBackend, path string) {
 		h.stop()
 	}
 	c := tcp_socket()
-	socks := tcp_sockets(victims) // made before the number is free
+	mut socks := []int{cap: victims}
+	$if !windows {
+		socks << tcp_sockets(victims) // made before the number is free
+	}
 	defer {
 		C.close(c)
 		close_all(socks)
@@ -953,7 +955,12 @@ fn two_watches_case(backend server.IOBackend, path string) {
 		time.sleep(time.millisecond)
 	}
 	mut next := -1
-	for s in socks {
+	for i in 0 .. victims {
+		$if windows {
+			testkit.next_accept_gets(freed())
+			socks << tcp_socket()
+		}
+		s := socks[i]
 		tcp_connect(s, h.port())
 		send_str(s, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n')
 		assert read_until(s, ok_resp.len) == ok_resp
@@ -963,12 +970,16 @@ fn two_watches_case(backend server.IOBackend, path string) {
 		}
 	}
 	assert next >= 0, 'interleaving not reached: no client got the freed number ${freed()}'
-	if !ended {
+	mut fire := !ended
+	$if windows {
+		fire = true // loop_has_fd knows connections only; this writes to r's peer
+	}
+	if fire {
 		testkit.signal_fd_fire(r)
 		time.sleep(100 * time.millisecond)
 	}
 	mut b := u8(0)
-	extra := C.vanilla_recv(next, &b, 1, ss_dontwait)
+	extra := C.vanilla_recv(next, &b, 1, C.MSG_DONTWAIT)
 	assert extra < 0, "the next client on the number received the earlier request's response"
 	assert ended, 'the first watch of the call is still armed'
 	assert old_runs() == 0
@@ -1141,5 +1152,85 @@ fn test_epoll_two_watches_and_the_next_client() {
 fn test_epoll_two_watches_the_second_refused() {
 	$if linux {
 		check_two_watches_the_second_refused(.epoll)
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_timed_out_continuation_closing_its_persistent_fd() {
+	$if windows {
+		check_timed_out_continuation_closing_its_persistent_fd(.iocp)
+	}
+}
+
+fn test_iocp_timed_out_continuation_closing_its_persistent_fd_births_on() {
+	$if windows {
+		check_timed_out_continuation_closing_its_persistent_fd_births_on(.iocp)
+	}
+}
+
+fn test_iocp_queue_whose_head_closes_the_fd() {
+	$if windows {
+		check_queue_whose_head_closes_the_fd(.iocp)
+	}
+}
+
+fn test_iocp_request_parked_on_an_fd_closed_under_it() {
+	$if windows {
+		check_request_parked_on_an_fd_closed_under_it(.iocp)
+	}
+}
+
+fn test_iocp_new_watch_on_the_number_of_a_closed_fd() {
+	$if windows {
+		check_new_watch_on_the_number_of_a_closed_fd(.iocp)
+	}
+}
+
+fn test_iocp_head_reopening_its_fd_under_the_same_number() {
+	$if windows {
+		check_head_reopening_its_fd_under_the_same_number(.iocp)
+	}
+}
+
+fn test_iocp_background_watch_on_the_number_a_resumed_request_closed() {
+	$if windows {
+		check_background_watch_on_the_number_a_resumed_request_closed(.iocp)
+	}
+}
+
+fn test_iocp_background_watch_on_the_number_a_timed_out_request_closed() {
+	$if windows {
+		check_background_watch_on_the_number_a_timed_out_request_closed(.iocp)
+	}
+}
+
+fn test_iocp_background_watch_on_the_number_a_tombstone_closed() {
+	$if windows {
+		check_background_watch_on_the_number_a_tombstone_closed(.iocp)
+	}
+}
+
+fn test_iocp_request_owned_fd_on_the_number_of_a_pooled_one() {
+	$if windows {
+		check_request_owned_fd_on_the_number_of_a_pooled_one(.iocp)
+	}
+}
+
+fn test_iocp_background_watch_on_the_number_a_queued_request_closed() {
+	$if windows {
+		check_background_watch_on_the_number_a_queued_request_closed(.iocp)
+	}
+}
+
+fn test_iocp_two_watches_and_the_next_client() {
+	$if windows {
+		check_two_watches_and_the_next_client(.iocp)
+	}
+}
+
+fn test_iocp_two_watches_the_second_refused() {
+	$if windows {
+		check_two_watches_the_second_refused(.iocp)
 	}
 }

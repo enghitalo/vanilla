@@ -1,6 +1,5 @@
-// vtest build: !windows
-// Park deadlines (vanilla#200) on the two workers that enforce them: epoll on
-// Linux, kqueue on macOS. A request parked on
+// Park deadlines (vanilla#200) on the workers that enforce them: epoll on
+// Linux, kqueue on macOS, IOCP on Windows. A request parked on
 // a watch whose fd never becomes ready (a hung database or upstream: here the
 // read end of a pipe nobody writes) used to wait forever, with every Limits
 // timeout set, because a parked request has no read, write or idle deadline.
@@ -18,7 +17,8 @@
 //   * a caller-owned (persistent) fd: the late reply is drained in order by a
 //     tombstone run, so the next request on that fd gets its own reply; also
 //     with a pipelined queue, where the slot that times out is not the head;
-//   * a continuation that re-arms on timeout keeps waiting, with a new deadline;
+//   * a continuation that re-arms on timeout keeps waiting, with a new
+//     deadline, and gets the reply that comes in time;
 //   * a taken-over connection parked with a deadline resumes its protocol
 //     (gcc or clang: takeover is inert under tcc);
 //   * watch_fd_background arms a clientless watch from a handler, and answers
@@ -26,9 +26,9 @@
 //   * io_uring: the deadline is not enforced and nothing breaks.
 // The shutdown drain bounded by a park deadline is in shutdown_drain_test.v.
 //
-// Each check is a check_*(backend) function with a test_kqueue_* and a
-// test_epoll_* wrapper, as in watch_park_test.v: only pipes and socketpairs
-// are watched, so the checks are the same on both.
+// Each check is a check_*(backend) function with a test_kqueue_*, a
+// test_epoll_* and a test_iocp_* wrapper, as in watch_park_test.v: only pipes
+// and socketpairs are watched, so the checks are the same on all of them.
 import server
 import core
 import sync.stdatomic
@@ -37,6 +37,7 @@ import transport
 import testkit
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
@@ -177,6 +178,12 @@ fn pd_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			200)
 		return .suspend
 	}
+	if pd_has_prefix(req, 'GET /pqkeep ') {
+		// Times out, then keeps waiting on the same fd (pd_keep_flag).
+		event_loop.watch_fd_persistent_deadline(db, .readable, pd_pq_cont, voidptr(u64(150) | pd_keep_flag),
+			150)
+		return .suspend
+	}
 	if pd_has_prefix(req, 'GET /pq5000 ') {
 		event_loop.watch_fd_persistent_deadline(db, .readable, pd_pq_cont, voidptr(u64(5000)),
 			5000)
@@ -242,6 +249,10 @@ fn pd_never_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload 
 // watch on a fresh pipe, as pg_async's cancel() does from a continuation.
 const pd_bg_flag = u64(1) << 20
 
+// pd_keep_flag in a /pq watch_payload: its timeout run keeps waiting, once, for
+// up to 5 s, instead of answering 504.
+const pd_keep_flag = u64(1) << 21
+
 // pd_pq_cont is a pooled-DB continuation (pg_async's shape): one byte is one
 // result. watch_payload is the deadline to re-arm with (and pd_bg_flag). On
 // timeout it answers 504 and leaves the result still due alone: the
@@ -250,6 +261,11 @@ fn pd_pq_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voi
 	mut p := unsafe { pd }
 	if event_loop.timed_out() {
 		stdatomic.add_i64(&p.timeouts, 1)
+		if u64(watch_payload) & pd_keep_flag != 0 {
+			event_loop.watch_fd_persistent_deadline(ready_fd, .readable, pd_pq_cont, voidptr(u64(5000)),
+				5000)
+			return .suspend
+		}
 		core.append_str(mut out, pd_504)
 		return .done
 	}
@@ -620,6 +636,28 @@ fn check_rearm_on_timeout_keeps_waiting(backend server.IOBackend) ! {
 	assert el >= 280 && el < 1500, 'two 150 ms deadlines answered after ${el} ms'
 }
 
+// The same on a pooled fd, whose watch is still armed when the deadline passes:
+// the new watch takes its place, and the reply, when it comes, is the request's.
+fn check_rearm_on_timeout_gets_the_reply(backend server.IOBackend) ! {
+	pd_open()
+	mut h := vtest.start(pd_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+		pd_close()
+	}
+	fd := pd_send(h.port(), 'GET /pqkeep HTTP/1.1\r\nHost: x\r\n\r\n')!
+	defer {
+		transport.close_fd(fd)
+	}
+	p := unsafe { pd }
+	assert pd_until(&p.timeouts, 1) == 1
+	time.sleep(50 * time.millisecond) // it is waiting again
+	pd_write(&p.db1, 'Z')
+	got := testkit.fd_read_until(fd, '\r\n\r\nZ', 2000)
+	assert got.ends_with('\r\n\r\nZ'), 'the request that kept waiting did not get its reply: ${got}'
+	assert pd_load(&p.timeouts) == 1 && pd_load(&p.drained) == 1
+}
+
 // A taken-over connection parked with a deadline: the timeout continuation's
 // bytes go out and the protocol carries on. Takeover is inert under tcc
 // (#173): gcc/clang only.
@@ -756,6 +794,12 @@ fn test_kqueue_rearm_on_timeout_keeps_waiting() ! {
 	}
 }
 
+fn test_kqueue_rearm_on_timeout_gets_the_reply() ! {
+	$if macos {
+		check_rearm_on_timeout_gets_the_reply(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_pipelined_slot_times_out_behind_the_head() ! {
 	$if macos {
 		check_pipelined_slot_times_out_behind_the_head(unsafe { server.IOBackend(0) })!
@@ -836,6 +880,12 @@ fn test_epoll_rearm_on_timeout_keeps_waiting() ! {
 	}
 }
 
+fn test_epoll_rearm_on_timeout_gets_the_reply() ! {
+	$if linux {
+		check_rearm_on_timeout_gets_the_reply(.epoll)!
+	}
+}
+
 fn test_epoll_takeover_park_deadline() ! {
 	$if linux {
 		check_takeover_park_deadline(.epoll)!
@@ -858,5 +908,79 @@ fn test_iouring_deadline_is_a_plain_watch() ! {
 			return
 		}
 		check_deadline_is_a_plain_watch(.io_uring)!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_park_timeout_answers_hung_park() ! {
+	$if windows {
+		check_park_timeout_answers_hung_park(.iocp)!
+	}
+}
+
+fn test_iocp_watch_deadline_fires_with_default_limits() ! {
+	$if windows {
+		check_watch_deadline_fires_with_default_limits(.iocp)!
+	}
+}
+
+fn test_iocp_park_timeout_zero_keeps_parks_unbounded() ! {
+	$if windows {
+		check_park_timeout_zero_keeps_parks_unbounded(.iocp)!
+	}
+}
+
+fn test_iocp_negative_watch_deadline_exempts_park() ! {
+	$if windows {
+		check_negative_watch_deadline_exempts_park(.iocp)!
+	}
+}
+
+fn test_iocp_late_readiness_wakes_nothing() ! {
+	$if windows {
+		check_late_readiness_wakes_nothing(.iocp)!
+	}
+}
+
+fn test_iocp_persistent_late_reply_is_drained_in_order() ! {
+	$if windows {
+		check_persistent_late_reply_is_drained_in_order(.iocp)!
+	}
+}
+
+fn test_iocp_rearm_on_timeout_keeps_waiting() ! {
+	$if windows {
+		check_rearm_on_timeout_keeps_waiting(.iocp)!
+	}
+}
+
+fn test_iocp_rearm_on_timeout_gets_the_reply() ! {
+	$if windows {
+		check_rearm_on_timeout_gets_the_reply(.iocp)!
+	}
+}
+
+fn test_iocp_pipelined_slot_times_out_behind_the_head() ! {
+	$if windows {
+		check_pipelined_slot_times_out_behind_the_head(.iocp)!
+	}
+}
+
+fn test_iocp_takeover_park_deadline() ! {
+	$if windows {
+		check_takeover_park_deadline(.iocp)!
+	}
+}
+
+fn test_iocp_background_watch_from_a_tombstone_run() ! {
+	$if windows {
+		check_background_watch_from_a_tombstone_run(.iocp)!
+	}
+}
+
+fn test_iocp_background_watch_from_a_handler() ! {
+	$if windows {
+		check_background_watch_from_a_handler(.iocp)!
 	}
 }

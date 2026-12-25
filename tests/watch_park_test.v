@@ -1,9 +1,9 @@
-// vtest build: !windows
 // A request parked on a watched fd (event_loop.watch_fd + .suspend), end to
-// end, on the two backends that resume a client's request from a watch
-// whatever the platform offers: epoll on Linux, kqueue on macOS. Only pipes
-// and the client's own socket are watched, so every check is the same on both
-// (vanilla#154 lists what the kqueue runtime got wrong):
+// end, on the backends that resume a client's request from a watch whatever
+// the platform offers: epoll on Linux, kqueue on macOS, IOCP on Windows. Only
+// pipes (on Windows, connected sockets: testkit/windows) and the client's own
+// socket are watched, so every check is the same on all of them (vanilla#154
+// lists what the kqueue runtime got wrong):
 //
 //   - requests pipelined behind a parked one, in the same write or a later
 //     one, are answered after it, in order;
@@ -27,8 +27,11 @@
 //     has the next client on the connection's number). A fd below 0 is no
 //     watch: the first one stays the call's;
 //   - a continuation that appends and parks again has that piece sent at once;
+//   - a request that dials out (transport.dial_addr) parks on the connect, and
+//     resumes when it is done or has failed;
 //   - a clientless watch armed in on_worker_start runs when its fd is ready,
-//     as often as it watches again, and its fd is closed once it is done.
+//     as often as it watches again, and its fd is closed once it is done;
+//   - one fd that every worker watches reports to every one of them.
 //
 // The raw-socket checks read until the server closes, with no deadline of
 // their own, like the rest of the suite: a hang is a failure, and the CI
@@ -42,6 +45,7 @@ import transport
 import testkit
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <unistd.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -76,6 +80,7 @@ const wp_two_req = 'GET /two HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_two_none_req = 'GET /two-none HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_two_done_req = 'GET /two-done HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 
+const wp_dial_failed = 'HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n'.bytes()
 const wp_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok'.bytes()
 const wp_waited = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nwaited'.bytes()
 const wp_self = 'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-alive\r\n\r\nself'.bytes()
@@ -173,6 +178,8 @@ fn wp_target_is(req []u8, target string) bool {
 //              /two another one (wait_w), /two-none and /two-done a fd that is
 //              none. /two-done answers wp_ok and returns .done, the others
 //              suspend
+//   /dial/P  — connects to port P on loopback, parked, and answers wp_ok, or
+//              wp_dial_failed
 //   other    — wp_ok, .done
 fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	mut s := unsafe { wp }
@@ -257,6 +264,20 @@ fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut 
 		res << wp_nowatch
 		return .suspend
 	}
+	if req.len > 10 && req[5] == `d` { // GET /dial/P
+		mut port := 0
+		for i := 10; req[i] != ` `; i++ {
+			port = port * 10 + int(req[i] - `0`)
+		}
+		addr := transport.ip_addr('127.0.0.1', port) or { return .close }
+		fd := transport.dial_addr(&addr, transport.TcpOpts{})
+		if fd < 0 {
+			res << wp_dial_failed
+			return .done
+		}
+		event_loop.watch_fd(fd, .writable, wp_dial_done, unsafe { nil })
+		return .suspend
+	}
 	res << wp_ok
 	return .done
 }
@@ -268,6 +289,17 @@ fn wp_first_done(mut res []u8, ready_fd int, _ready_fd_error bool, _watch_payloa
 	stdatomic.add_i64(&s.first, 1)
 	C.close(ready_fd)
 	res << wp_self
+	return .done
+}
+
+// wp_dial_done ends a /dial/P: the connect is over, one way or the other.
+fn wp_dial_done(mut res []u8, ready_fd int, ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
+	if ready_fd_error || transport.socket_error(ready_fd) != 0 {
+		res << wp_dial_failed
+	} else {
+		res << wp_ok
+	}
+	transport.close_fd(ready_fd)
 	return .done
 }
 
@@ -410,6 +442,21 @@ fn wp_bg_step(mut _res []u8, ready_fd int, _ready_fd_error bool, _watch_payload 
 	return .suspend
 }
 
+// wp_on_start_shared is wp_on_start for a fd that every worker watches.
+fn wp_on_start_shared(_worker_state voidptr, mut event_loop core.EventLoop) {
+	mut s := unsafe { wp }
+	event_loop.watch_fd(int(stdatomic.load_i64(&s.bg_r)), .readable, wp_shared_step, unsafe { nil })
+	stdatomic.add_i64(&s.parked, 1)
+}
+
+// wp_shared_step leaves the byte for the other workers and watches no more:
+// .suspend with no watch, so the fd stays open and the check's.
+fn wp_shared_step(mut _res []u8, _ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
+	mut s := unsafe { wp }
+	stdatomic.add_i64(&s.bg_runs, 1)
+	return .suspend
+}
+
 // wp_start brings up a one-worker server on `backend`.
 fn wp_start(backend server.IOBackend) !&vtest.Harness {
 	wp_reset()
@@ -433,6 +480,19 @@ fn wp_until(counter &i64, want i64) bool {
 		time.sleep(time.millisecond)
 	}
 	return stdatomic.load_i64(counter) == want
+}
+
+// wp_none_in_flight waits, for at most two seconds, until no request of a live
+// server counts as in flight, and reports whether that came: the last answer's
+// request leaves the count as its pass ends, a moment after the answer is out.
+fn wp_none_in_flight(mut h vtest.Harness) !bool {
+	for _ in 0 .. 2000 {
+		if h.wait(vtest.Group([]int{}), wp_any)!.inflight_after == 0 {
+			return true
+		}
+		time.sleep(time.millisecond)
+	}
+	return false
 }
 
 // wp_parked waits until `n` requests have parked, then a moment more: the
@@ -543,7 +603,7 @@ fn check_pipelined_behind_parked(backend server.IOBackend) ! {
 	assert c.frames[0] == wp_waited, '${backend}: the parked request must be answered first, got ${c.frames[0].bytestr()}'
 	assert c.frames[1] == wp_ok && c.frames[2] == wp_ok
 	assert !c.eof, '${backend}: the connection must stay open'
-	assert done.inflight_after == 0
+	assert wp_none_in_flight(mut h)!
 }
 
 // A client that leaves while its request is parked is noticed without the
@@ -562,8 +622,7 @@ fn check_parked_client_gone(backend server.IOBackend) ! {
 	assert stdatomic.load_i64(&srv.active_conns.n) == 1
 	transport.close_fd(fd)
 	assert wp_until(&srv.active_conns.n, 0), '${backend}: the parked connection outlived its client'
-	o := h.wait(vtest.Group([]int{}), wp_any)!
-	assert o.inflight_after == 0, '${backend}: a request whose client left still counts as in flight'
+	assert wp_none_in_flight(mut h)!, '${backend}: a request whose client left still counts as in flight'
 	// The read end is closed, so the write fails instead of waking anything.
 	w := int(stdatomic.load_i64(&s.wait_w))
 	b := u8(1)
@@ -1027,7 +1086,37 @@ fn check_stream_as_you_go(backend server.IOBackend) ! {
 	want << wp_ok
 	assert c.raw == want, '${backend}: got ${c.raw.bytestr()}'
 	assert !c.eof
-	assert done.inflight_after == 0
+	assert wp_none_in_flight(mut h)!
+}
+
+// A handler dials out without waiting for the connect, and parks on it: the
+// request resumes once it is done (here to the server's own port) or has failed
+// (to a port that nobody listens on any more).
+fn check_dial_from_handler(backend server.IOBackend) ! {
+	mut gone := wp_start(backend)!
+	refused := gone.port()
+	gone.stop()
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	for port, want in {
+		h.port(): wp_ok
+		refused:  wp_dial_failed
+	} {
+		out := h.fire([
+			vtest.Script{
+				rounds: [
+					vtest.Round{
+						send: 'GET /dial/${port} HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+					},
+				]
+			},
+		])!
+		c := out.conns[0]
+		assert c.connect_err == '', c.connect_err
+		assert c.raw == want, '${backend}: port ${port} (${h.port()} is open, ${refused} is not): ${c.raw.bytestr()}'
+	}
 }
 
 // A clientless watch armed in on_worker_start (ServerConfig.on_worker_start)
@@ -1090,6 +1179,35 @@ fn check_worker_start_watch(backend server.IOBackend) ! {
 	assert stdatomic.load_i64(&s.bg_runs) == 3
 	again := h.send(o.group, wp_ok_req, vtest.frames(2))!
 	assert again.conns[0].frames.len == 2 && !again.conns[0].eof
+}
+
+// One fd that every worker watches: a signal to all of them at once. Each
+// worker has an event loop of its own, and each is told.
+fn check_fd_every_worker_watches(backend server.IOBackend) ! {
+	wp_reset()
+	mut s := unsafe { wp }
+	mut fds := [2]i32{}
+	assert C.pipe(&fds[0]) == 0
+	defer {
+		C.close(int(fds[0]))
+		C.close(int(fds[1]))
+	}
+	stdatomic.store_i64(&s.bg_r, i64(fds[0]))
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         wp_handler
+		on_worker_start: wp_on_start_shared
+		workers:         3
+	})!
+	defer {
+		h.stop()
+	}
+	wp_parked(backend, 3)! // here: the workers that watch
+	b := u8(`b`)
+	assert C.vanilla_write(int(fds[1]), &b, 1) == 1
+	assert wp_until(&s.bg_runs, 3), '${backend}: ${stdatomic.load_i64(&s.bg_runs)} of the 3 workers that watch the fd were told'
+	time.sleep(50 * time.millisecond)
+	assert stdatomic.load_i64(&s.bg_runs) == 3, '${backend}: a worker was told again, with no watch'
 }
 
 // --- kqueue (macOS) ----------------------------------------------------------
@@ -1176,9 +1294,21 @@ fn test_kqueue_stream_as_you_go() ! {
 	}
 }
 
+fn test_kqueue_dial_from_handler() ! {
+	$if macos {
+		check_dial_from_handler(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_worker_start_watch() ! {
 	$if macos {
 		check_worker_start_watch(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_fd_every_worker_watches() ! {
+	$if macos {
+		check_fd_every_worker_watches(unsafe { server.IOBackend(0) })!
 	}
 }
 
@@ -1263,8 +1393,119 @@ fn test_epoll_stream_as_you_go() ! {
 	}
 }
 
+fn test_epoll_dial_from_handler() ! {
+	$if linux {
+		check_dial_from_handler(.epoll)!
+	}
+}
+
 fn test_epoll_worker_start_watch() ! {
 	$if linux {
 		check_worker_start_watch(.epoll)!
+	}
+}
+
+fn test_epoll_fd_every_worker_watches() ! {
+	$if linux {
+		check_fd_every_worker_watches(.epoll)!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_pipelined_behind_parked() ! {
+	$if windows {
+		check_pipelined_behind_parked(.iocp)!
+	}
+}
+
+fn test_iocp_parked_client_gone() ! {
+	$if windows {
+		check_parked_client_gone(.iocp)!
+	}
+}
+
+fn test_iocp_parked_then_pipelined_then_fin() ! {
+	$if windows {
+		check_parked_then_pipelined_then_fin(.iocp)!
+	}
+}
+
+fn test_iocp_persistent_watch_outlives_client() ! {
+	$if windows {
+		check_persistent_watch_outlives_client(.iocp)!
+	}
+}
+
+fn test_iocp_idle_persistent_fd_hangup() ! {
+	$if windows {
+		check_idle_persistent_fd_hangup(.iocp)!
+	}
+}
+
+fn test_iocp_park_on_own_writability() ! {
+	$if windows {
+		check_park_on_own_writability(.iocp)!
+	}
+}
+
+fn test_iocp_suspend_without_watch() ! {
+	$if windows {
+		check_suspend_without_watch(.iocp)!
+	}
+}
+
+fn test_iocp_queued_head_suspends_without_watch() ! {
+	$if windows {
+		check_queued_head_suspends_without_watch(.iocp)!
+	}
+}
+
+fn test_iocp_queued_head_whose_step_was_refused() ! {
+	$if windows {
+		check_queued_head_whose_step_was_refused(.iocp)!
+	}
+}
+
+fn test_iocp_stream_as_you_go() ! {
+	$if windows {
+		check_stream_as_you_go(.iocp)!
+	}
+}
+
+fn test_iocp_dial_from_handler() ! {
+	$if windows {
+		check_dial_from_handler(.iocp)!
+	}
+}
+
+fn test_iocp_worker_start_watch() ! {
+	$if windows {
+		check_worker_start_watch(.iocp)!
+	}
+}
+
+fn test_iocp_fd_every_worker_watches() ! {
+	$if windows {
+		check_fd_every_worker_watches(.iocp)!
+	}
+}
+
+fn test_iocp_queued_head_moves_on_with_a_reply_due() ! {
+	$if windows {
+		check_queued_head_moves_on_with_a_reply_due(.iocp, false)!
+		check_queued_head_moves_on_with_a_reply_due(.iocp, true)!
+	}
+}
+
+fn test_iocp_second_watch_ends_the_first() ! {
+	$if windows {
+		check_second_watch_ends_the_first(.iocp)!
+	}
+}
+
+fn test_iocp_no_fd_keeps_the_first_watch() ! {
+	$if windows {
+		check_no_fd_keeps_the_first_watch(.iocp)!
 	}
 }

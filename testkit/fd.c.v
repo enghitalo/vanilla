@@ -9,10 +9,11 @@ module testkit
 // honest), and every loop is deadline-bounded so a stalled peer fails the
 // test fast instead of hanging it.
 //
-// `_nix` suffix: the consumers (UDS / transport e2e tests) are unix-only;
-// Windows test binaries compile testkit without this file.
+// On Windows the calls come from testkit/windows/sys/socket.h, over Winsock.
+import os
 import time
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <poll.h>
 #include <errno.h>
 #include "@VMODROOT/testkit/testkit_shim.h"
@@ -32,9 +33,58 @@ fn C.vanilla_read(fd int, buf voidptr, count u64) int
 
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 
-// poll bit values from <poll.h> (linux/darwin agree on these).
+// poll bit values from <poll.h> (linux/darwin agree on these, and Windows'
+// stand-in takes them).
 const fd_pollin = i16(0x001)
 const fd_pollout = i16(0x004)
+
+fn C.testkit_rename(from &char, to &char) int
+
+// replace_file renames the file at `from` over the one at `to`, the way a deploy
+// replaces a file, while a server may hold `to` open. Windows' os.rename
+// replaces nothing.
+pub fn replace_file(from string, to string) ! {
+	$if windows {
+		if C.testkit_rename(&char(from.str), &char(to.str)) != 0 {
+			return error('cannot rename ${from} over ${to}')
+		}
+	} $else {
+		os.rename(from, to)!
+	}
+}
+
+// remove_open removes the file at path, which the caller holds open: at once,
+// or where an open file cannot go (Windows) as the process ends. A file that the
+// caller never closes is closed then, if it is `fd` (else -1).
+pub fn remove_open(path string, fd int) ! {
+	$if windows {
+		mut files := unsafe { open_files }
+		if files.paths.len == 0 {
+			at_exit(remove_open_files)!
+		}
+		files.paths << path
+		files.fds << fd
+	} $else {
+		os.rm(path)!
+	}
+}
+
+struct OpenFiles {
+mut:
+	paths []string
+	fds   []int
+}
+
+const open_files = &OpenFiles{}
+
+fn remove_open_files() {
+	for i, path in open_files.paths {
+		if open_files.fds[i] >= 0 {
+			os.fd_close(open_files.fds[i])
+		}
+		os.rm(path) or {}
+	}
+}
 
 // fd_wait_writable polls fd for writability within deadline_ms. For a
 // non-blocking dial this is the connect-completion barrier: writable means

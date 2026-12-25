@@ -311,6 +311,9 @@ worker parks the connection, serves others, and runs the continuation when
 `ext_fd` is ready. The DB driver (`pg_async`), upstream calls, and timers are all
 consumers of this one primitive — see the
 [wiki](https://github.com/enghitalo/vanilla/wiki/Async-Postgres-and-Pipelining).
+On Windows `ext_fd` must be a socket: a pipe or a file is refused there, so a
+helper thread reports back through a connected pair of sockets
+([examples/auth](../examples/auth/) does, for a password hash).
 
 For Postgres specifically, `pg_async` is a native (no-libpq) wire client with a
 per-worker pool and **cross-request pipelining** (`max_inflight` queries per
@@ -393,8 +396,8 @@ if event_loop.timed_out() {
 `PgConn.cancel` sends PostgreSQL's CancelRequest on a second connection to the
 same server (over TLS when the session is), without blocking the worker: it
 runs as a background watch on the worker's loop. Park deadlines and
-background watches are the epoll and kqueue workers': on io_uring a deadline
-watch is a plain watch, and `cancel` fails there.
+background watches are the epoll, kqueue and IOCP workers': on io_uring a
+deadline watch is a plain watch, and `cancel` fails there.
 
 To give up on the connection instead, `shutdown(2)` its socket: the
 tombstone's run then sees the hangup, and releases the connection. A
@@ -622,7 +625,7 @@ is a first-class guarantee — keep it that way.
   the value: a slot whose id is not the current one is an earlier
   connection's, so overwrite it (a map keyed by the id would only grow). An
   id of 0 means unknown (no client, a tombstone's run, or a backend other
-  than the epoll and kqueue workers): don't cache then
+  than the epoll, kqueue and IOCP workers): don't cache then
   ([vanilla#350](https://github.com/enghitalo/vanilla/issues/350)).
 
 **Don't**

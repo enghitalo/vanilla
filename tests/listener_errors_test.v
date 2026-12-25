@@ -29,7 +29,7 @@ fn noop_handler(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut
 // lowest_free_fd is the number the kernel gives the next new fd. The same
 // value before and after a failed new_server means it closed what it opened.
 fn lowest_free_fd() !int {
-	mut f := os.open('/dev/null')!
+	mut f := os.open(os.path_devnull)!
 	fd := f.fd
 	f.close()
 	return fd
@@ -48,7 +48,7 @@ fn test_port_in_use_is_returned_not_exited() ! {
 		port:    port
 		handler: noop_handler
 	}) or {
-		assert err.code() == C.EADDRINUSE, err.msg()
+		assert err.code() == $if windows { 10048 } $else { int(C.EADDRINUSE) }, err.msg() // WSAEADDRINUSE
 		assert err.msg().starts_with('bind 0.0.0.0:${port}: '), err.msg()
 		assert lowest_free_fd()! == before, 'the listener whose bind failed was not closed'
 		return

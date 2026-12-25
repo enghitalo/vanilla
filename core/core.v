@@ -43,11 +43,10 @@ fn worker_count() int {
 //              (event_loop.watch_fd); the connection stays parked until that
 //              fd is ready or the park's deadline passes (park_timeout_ms,
 //              watch_fd_deadline; multi-step chains re-suspend). Supported on Linux
-//              epoll (plain HTTP and HTTPS) + io_uring and macOS kqueue
-//              (plain HTTP and HTTPS); the
-//              poll backend (-d vanilla_poll) and the Windows/IOCP worker
-//              have no watch reactor, so there a .suspend DROPS the
-//              connection (see reject_register).
+//              epoll (plain HTTP and HTTPS) + io_uring, macOS kqueue and
+//              Windows IOCP (both plain HTTP and HTTPS); the poll backend
+//              (-d vanilla_poll) has no watch reactor, so there a .suspend
+//              DROPS the connection (see reject_register).
 //   .close   — finish this connection: whatever is in `res` is flushed, then
 //              the connection is closed — from a handler or a continuation
 //              alike. Append an error response
@@ -173,7 +172,7 @@ pub type RegisterFn = fn (mut event_loop EventLoop, ext_fd int, interest WatchIn
 pub struct EventLoop {
 pub mut:
 	client_fd    int = -1 // plumbing: the client whose request parks on the next watch_fd (-1 = clientless background watch)
-	loop_fd      int     // plumbing: the worker's event-loop fd (epoll on Linux, kqueue on macOS)
+	loop_fd      int     // plumbing: the worker's event-loop fd (epoll on Linux, kqueue on macOS, its completion port on Windows)
 	reactor      voidptr // plumbing: the worker's watch registry
 	last_watched int = -1 // plumbing: the fd the worker holds as this call's watch (what a request that suspends parks on), -1 when there is none
 	// persistent: set by watch_fd_persistent for the duration of the register
@@ -229,8 +228,8 @@ pub mut:
 // clientless or background watch), the call is a tombstone's run (it drains
 // a reply no request waits for any more, after its client left or its park
 // timed out; its client_fd may be another connection's by now), or the
-// backend does not track connections. The epoll and kqueue workers do, plain
-// HTTP and HTTPS alike; io_uring, poll and IOCP always give 0.
+// backend does not track connections. The epoll, kqueue and IOCP workers do,
+// plain HTTP and HTTPS alike; io_uring and poll always give 0.
 @[inline]
 pub fn (event_loop &EventLoop) conn_id() u64 {
 	return event_loop.conn_id
@@ -242,15 +241,18 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // calling watch_fd, return .suspend. The park is bounded by
 // Limits.park_timeout_ms when that is set (see watch_fd_deadline).
 // Watch one fd per call of the handler or continuation: the request parks on
-// one. On the epoll and kqueue workers a second watch, on another fd, ends the
-// first, as if the request had left it: a request-owned fd is closed, a
-// caller-owned one is drained by an orphaned run. So does one the kernel
-// refuses (a fd that is not open, or that epoll does not take): the request
+// one. On the epoll, kqueue and IOCP workers a second watch, on another fd,
+// ends the first, as if the request had left it: a request-owned fd is closed,
+// a caller-owned one is drained by an orphaned run. So does one the kernel
+// refuses (a fd that is not open, or of a kind it does not watch): the request
 // then has no watch, and suspending closes its connection.
 // A fd below 0 (a timer or a pipe that failed to open) is no watch: nothing is
-// armed, and on those two workers nothing ends (the call keeps the watch it
+// armed, and on those three workers nothing ends (the call keeps the watch it
 // made before, if any). Check the fd before the call and answer without
 // suspending when there is none.
+// On Windows only a socket can be watched: anything else (a pipe, a file, a C
+// runtime descriptor) arms nothing. A thread or a process is waited for
+// through a connected pair of sockets (examples/auth).
 pub fn (mut event_loop EventLoop) watch_fd(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.set_deadline(fd, 0)
 	event_loop.register(mut event_loop, fd, interest, continuation, watch_payload)
@@ -269,7 +271,7 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // requests (a pooled connection): if the parked client disconnects before the
 // fd is ready, the runtime drops the request but leaves the fd OPEN for reuse,
 // instead of closing it (which on a pooled DB connection would force a reconnect
-// and a fresh auth handshake), and on the epoll and kqueue workers the
+// and a fresh auth handshake), and on the epoll, kqueue and IOCP workers the
 // continuation still runs when the fd is ready, with event_loop.orphaned()
 // true, to consume the reply (see EventLoop.orphaned). Use it only for fds
 // whose lifetime you manage; per-request fds (timerfd, pipe) must use
@@ -292,7 +294,7 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInte
 // chain, a reply that arrives in pieces) gets a fresh one, so pass the time
 // left to bound a whole request.
 //
-// Enforced by the epoll and kqueue workers. On io_uring it is a plain
+// Enforced by the epoll, kqueue and IOCP workers. On io_uring it is a plain
 // watch_fd: the deadline is not enforced and timed_out() stays false.
 // A clientless background watch (on_worker_start, watch_fd_background) has no
 // deadline.
@@ -340,7 +342,7 @@ pub fn (mut event_loop EventLoop) watch_fd_persistent_deadline(fd int, interest 
 //     abandon the work (pg_async: PgConn.cancel); to give up on the
 //     connection, shutdown(2) its socket (the tombstone then drains on the
 //     hangup). A close(2) there leaves no draining run: a closed fd
-//     reports nothing, and the epoll and kqueue workers drop the tombstone
+//     reports nothing, and the epoll, kqueue and IOCP workers drop the tombstone
 //     once the number names another file (vanilla#342). Hand the connection
 //     back in this run then.
 // Always false outside a continuation, and on backends that do not enforce
@@ -378,11 +380,11 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 // The epoll worker runs every tombstone so. On io_uring, a client that
 // disconnects while parked is noticed only when its request resumes, so that
 // run is a live one (.ready) whose answer fails to send, and no park times
-// out (deadlines are the epoll and kqueue workers'); a park rejected there,
-// or a pipelined one that suspends without a watch, runs orphaned. The kqueue
-// worker runs its tombstones so too: a client that left while parked on a
-// caller-owned fd or on a fd others wait on, a park its handler rejected, and
-// a park that timed out.
+// out (deadlines are the epoll, kqueue and IOCP workers'); a park rejected
+// there, or a pipelined one that suspends without a watch, runs orphaned. The
+// kqueue and IOCP workers run their tombstones so too: a client that left while
+// parked on a caller-owned fd or on a fd others wait on, a park its handler
+// rejected, and a park that timed out.
 // Always false outside a continuation.
 @[inline]
 pub fn (event_loop &EventLoop) orphaned() bool {
@@ -397,8 +399,8 @@ pub fn (event_loop &EventLoop) orphaned() bool {
 // .suspend to keep watching; .done/.close and the runtime detaches AND closes
 // the fd. Fire-and-forget I/O tied to the worker, e.g. pg_async's
 // CancelRequest. Returns false, arming nothing, where the worker cannot run
-// clientless watches (every backend but the epoll and kqueue workers): the
-// fd is then still the caller's to close. False too for a fd below 0, which
+// clientless watches (every backend but the epoll, kqueue and IOCP workers):
+// the fd is then still the caller's to close. False too for a fd below 0, which
 // is no watch on any backend (see watch_fd).
 pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) bool {
 	if fd < 0 {
@@ -421,9 +423,9 @@ pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInte
 }
 
 // reject_register is the EventLoop.register stub where nothing can be watched
-// (the Windows/IOCP worker, poll, a .closed notification): it arms nothing
-// and leaves last_watched at -1, so a handler that suspends anyway is simply
-// dropped by the caller — parking cannot be resumed where nothing watches.
+// (poll, a .closed notification): it arms nothing and leaves last_watched at
+// -1, so a handler that suspends anyway is simply dropped by the caller —
+// parking cannot be resumed where nothing watches.
 // Shared here so the reactorless backends cannot drift apart.
 pub fn reject_register(mut event_loop EventLoop, ext_fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.last_watched = -1
@@ -456,14 +458,15 @@ pub fn reject_register(mut event_loop EventLoop, ext_fd int, interest WatchInter
 //     fd busy-spins. (A timerfd never hangs up, so a refresh watch can ignore it.)
 //
 // The background watch shares the worker's event loop with normal request
-// handling. The epoll and kqueue workers only.
+// handling. The epoll, kqueue and IOCP workers only.
 pub type WorkerStartFn = fn (worker_state voidptr, mut event_loop EventLoop)
 
 // AfterStartFn runs ONCE, on the main thread, the moment the server is accepting
 // connections — every listener is bound + listening and the worker threads are
 // spawned — right before run() blocks in its accept/idle loop. Unlike
-// WorkerStartFn (which is per-worker, on the worker thread, epoll and kqueue only), this is a
-// single process-level lifecycle hook and works on EVERY backend.
+// WorkerStartFn (which is per-worker, on the worker thread, epoll, kqueue and
+// IOCP only), this is a single process-level lifecycle hook and works on EVERY
+// backend.
 //
 // It takes no arguments: it is the "server is up" signal. Use it to log
 // "listening on :3000", register in service discovery, write a PID/health/ready
@@ -509,10 +512,11 @@ pub:
 	// and cleans up. Per park: each watch_fd* call arms a fresh one, and
 	// watch_fd_deadline overrides it per watch (a negative value exempts one).
 	// Not swept: each worker keeps its park deadlines in a heap and wakes for
-	// the earliest, so it fires within ~1 ms of its time and needs no other
-	// timeout set. Read, write and idle deadlines never apply to a parked
-	// request, so without it a park waits as long as its fd does. 0 ⇒ none.
-	// Enforced by the epoll and kqueue workers (io_uring does not).
+	// the earliest, so it fires within ~1 ms of its time (IOCP: within a tick
+	// of the system clock, ~16 ms) and needs no other timeout set. Read, write
+	// and idle deadlines never apply to a parked request, so without it a park
+	// waits as long as its fd does. 0 ⇒ none.
+	// Enforced by the epoll, kqueue and IOCP workers (io_uring does not).
 	park_timeout_ms int
 }
 

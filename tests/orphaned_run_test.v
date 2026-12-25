@@ -1,10 +1,9 @@
-// vtest build: !windows
 // A continuation can tell that it runs as a tombstone (vanilla#349). When a
 // client leaves while its request is parked on a caller-owned fd
-// (watch_fd_persistent*), or the park times out first, the epoll and kqueue
-// runtimes keep the watch as a tombstone: when the reply arrives, the continuation
-// runs once more, against a discarded response buffer, to consume it in
-// order. That run used to get the default wake reason, .ready: it looked
+// (watch_fd_persistent*), or the park times out first, the epoll, kqueue and
+// IOCP runtimes keep the watch as a tombstone: when the reply arrives, the
+// continuation runs once more, against a discarded response buffer, to consume
+// it in order. That run used to get the default wake reason, .ready: it looked
 // exactly like a live run, so a multi-step continuation (a transaction's
 // next statement, its COMMIT) could not stop early. It now runs with
 // event_loop.orphaned() true (reason .orphaned).
@@ -38,6 +37,7 @@ import transport
 import testkit
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -596,5 +596,43 @@ fn test_iouring_run_of_a_rejected_park_is_orphaned() ! {
 			return
 		}
 		check_rejected_park(.io_uring)!
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_run_of_a_client_that_left_is_orphaned() ! {
+	$if windows {
+		check_run_of_a_client_that_left_is_orphaned(.iocp)!
+	}
+}
+
+fn test_iocp_drain_after_a_timed_out_park_is_orphaned() ! {
+	$if windows {
+		check_drain_after_a_timed_out_park_is_orphaned(.iocp)!
+	}
+}
+
+fn test_iocp_drain_after_a_timeout_run_moved_on_is_orphaned() ! {
+	$if windows {
+		check_drain_after_a_timeout_run_moved_on_is_orphaned(.iocp)!
+	}
+}
+
+fn test_iocp_orphaned_run_that_steps_stays_orphaned() ! {
+	$if windows {
+		check_orphaned_run_that_steps_stays_orphaned(.iocp)!
+	}
+}
+
+fn test_iocp_live_run_behind_an_orphaned_one_is_ready() ! {
+	$if windows {
+		check_live_run_behind_an_orphaned_one_is_ready(.iocp)!
+	}
+}
+
+fn test_iocp_run_of_a_rejected_park_is_orphaned() ! {
+	$if windows {
+		check_rejected_park(.iocp)!
 	}
 }

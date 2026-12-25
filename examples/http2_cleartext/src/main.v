@@ -46,6 +46,7 @@ import http1_1.response
 import http2
 import server
 import strconv
+import transport
 
 const home_response = 'HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 23\r\nConnection: keep-alive\r\n\r\nhello over one handler\n'
 const not_found_response = 'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n'
@@ -347,12 +348,8 @@ fn bridge_park(mut bridge BridgeState, stream_id u32, capture WatchCapture, mut 
 		return false
 	}
 	if bridge.parked {
-		// Release the app's request-owned fd (e.g. a timer fd). This branch is
-		// unreachable where async routes degrade to sync answers, but it must
-		// still compile everywhere.
-		$if !windows {
-			C.close(capture.fd)
-		}
+		// Release the app's request-owned fd (e.g. a timer fd).
+		transport.close_fd(capture.fd)
 		mut conn := bridge.conn
 		conn.abort_stream(mut out, stream_id, .refused_stream)
 		return true
@@ -528,9 +525,9 @@ fn is_connection_specific(name string) bool {
 }
 
 fn main() {
-	// The epoll (Linux) and kqueue (macOS) workers take connections over
-	// (issue #136): elsewhere queue_takeover reports false and the preface
-	// answers 501 instead of a dead SETTINGS.
+	// The epoll (Linux), kqueue (macOS) and IOCP (Windows) workers take
+	// connections over (issue #136): elsewhere queue_takeover reports false and
+	// the preface answers 501 instead of a dead SETTINGS.
 	mut backend := unsafe { server.IOBackend(0) }
 	$if linux {
 		backend = server.IOBackend.epoll

@@ -1,4 +1,3 @@
-// vtest build: !windows
 // Connection takeover (core.queue_takeover, issue #136), end to end, on the
 // two workers that hand a connection over to a core.ConnHandler: epoll on
 // Linux and kqueue on macOS. The same checks run on both.
@@ -58,6 +57,7 @@ import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include <poll.h>
 #include <fcntl.h>
@@ -695,8 +695,10 @@ fn check_takeover_from_continuation_and_streamed_head(backend server.IOBackend) 
 		u.close()
 	}
 	u.send('POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: ' + tk_big_len.str() + '\r\n\r\n')!
-	// Enough of the body to fill the read buffer, so the head is streamed.
-	u.send('b'.repeat(64 * 1024)) or {} // the server may close under it
+	// Enough of the body to fill the read buffer, so the head is streamed, and
+	// no more: what arrives after the close is answered with a reset, and a
+	// Windows client then loses even the 400 it has already received.
+	u.send('b'.repeat(16 * 1024)) or {} // the server may close under it
 	assert u.eof(5000), '${backend}: a takeover from a streamed head left the connection open'
 	got := u.acc.bytestr()
 	assert got.contains(' 400 '), '${backend}: ${got#[..200]}'
@@ -1663,6 +1665,184 @@ fn test_epoll_takeover_happens_once() ! {
 	$if linux {
 		if !tk_skip() {
 			check_takeover_happens_once(.epoll)!
+		}
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_takeover_serves_frames() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_serves_frames(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_bytes_are_not_http() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_bytes_are_not_http(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_close_backpressure() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_close_backpressure(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_park_buffers_frames() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_park_buffers_frames(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_fin_while_parked() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_fin_while_parked(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_suspend_without_watch() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_suspend_without_watch(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_peer_eof() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_peer_eof(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_from_continuation_and_streamed_head() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_from_continuation_and_streamed_head(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_deadlines() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_deadlines(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_frame_over_ceiling() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_frame_over_ceiling(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_follows_its_file_region() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_follows_its_file_region(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_queued_by_conn_handler_is_dropped() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_queued_by_conn_handler_is_dropped(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_queued_with_no_client_is_dropped() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_queued_with_no_client_is_dropped(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_request_with_fin() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_request_with_fin(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_deadline_is_per_frame() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_deadline_is_per_frame(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_flood() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_flood(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_file_region_and_the_limits() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_file_region_and_the_limits(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_file_with_fin() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_file_with_fin(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_happens_once() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_happens_once(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_watch_then_no_fd() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_watch_then_no_fd(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_short_file_takes_its_watch_back() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_short_file_takes_its_watch_back(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_file_behind_a_response() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_file_behind_a_response(.iocp)!
 		}
 	}
 }

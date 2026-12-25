@@ -1,4 +1,4 @@
-// vtest build: !windows && vanilla_tls?
+// vtest build: vanilla_tls?
 // Several TLS workers in one process (issue #157). PSA Crypto's state — the
 // key store every session's keys live in, the RNG — is process-wide, and an
 // Mbed TLS built without MBEDTLS_THREADING_C (the upstream default config,
@@ -6,8 +6,8 @@
 // on different workers raced on it, failing connections and corrupting the
 // heap (an abort in malloc ends this test binary). Many clients handshake and
 // exchange keep-alive requests at once, over four workers: every connection
-// must complete. The check is the same on the two backends that serve TLS:
-// epoll on Linux, kqueue on macOS.
+// must complete. The check is the same on the three backends that serve TLS:
+// epoll on Linux, kqueue on macOS, IOCP on Windows.
 //
 // Only runs with `-d vanilla_tls` (see tls_timeouts_test.v, whose client this
 // follows):
@@ -121,6 +121,14 @@ fn test_epoll_tls_many_workers_concurrent_handshakes() ! {
 	$if linux {
 		$if vanilla_tls ? {
 			check_tls_many_workers_concurrent_handshakes(.epoll)!
+		}
+	}
+}
+
+fn test_iocp_tls_many_workers_concurrent_handshakes() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_many_workers_concurrent_handshakes(.iocp)!
 		}
 	}
 }

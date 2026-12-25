@@ -200,8 +200,7 @@ pipelining are family-agnostic. What changed:
    paths only — no abstract namespace (§6). Siblings: `connect_to_unix_server`
    (blocking, for tests) and `unlink_socket_path`.
 2. **`new_server` ([`server/server.c.v`](../server/server.c.v))** rejects
-   `unix_socket_path` on Windows/IOCP (afunix.h support is a separate, tested
-   effort, §8) and together with TLS (see below); branches listener creation;
+   `unix_socket_path` together with TLS (see below); branches listener creation;
    skips the ephemeral-port resolution (a UDS has no port); and skips the
    io_uring per-worker `SO_REUSEPORT` listeners — `listener_fds` stays
    `[socket_fd]`.
@@ -281,11 +280,12 @@ pipelining are family-agnostic. What changed:
    ([`transport/transport_nix.c.v`](../transport/transport_nix.c.v)) is the
    non-blocking dial for handlers; it reports a full backlog's `EAGAIN`
    distinctly from an absent server (§8).
-   [`tests/uds_test.v`](../tests/uds_test.v) serves HTTP/1.1 over UDS on epoll
-   and io_uring, asserts prompt shutdown, unlink and rebind, checks
+   [`tests/uds_test.v`](../tests/uds_test.v) serves HTTP/1.1 over UDS on epoll,
+   io_uring and IOCP, asserts prompt shutdown, unlink and rebind, checks
    `peer_cred`, and runs the `vtest` scripts over UDS (a UDS e2e is a TCP e2e
    plus one config line). The io_uring backend prints
-   `listening on unix:<path>`; epoll and kqueue still print the TCP banner.
+   `listening on unix:<path>`; epoll, kqueue and IOCP still print the TCP
+   banner.
 
 Research findings that still hold: **static_assets** never sees an address,
 and Linux `sendfile(2)` writes to an AF_UNIX socket; `accept4`,
@@ -440,11 +440,12 @@ would be a natural `ServerConfig.listener_fd` follow-up.
   5, §6).
 - **Portability**: macOS/BSD — first-class (kqueue identical; `sun_path` 104;
   no abstract namespace; creds via `getpeereid`/`LOCAL_PEERCRED`, which
-  `socket.peer_cred` wraps). Windows ≥ 10 1803 —
-  `SOCK_STREAM` only, file-ACL access control, **no fd-passing/credentials**,
-  abstract namespace effectively unavailable; treat Windows UDS support as a
-  separate, tested effort before promising it (`new_server` rejects
-  `unix_socket_path` on IOCP today).
+  `socket.peer_cred` wraps). Windows ≥ 10 1803 — the IOCP worker serves one
+  ([`socket/socket_unix_windows.c.v`](../socket/socket_unix_windows.c.v)):
+  `SOCK_STREAM` only, file-ACL access control (the folder's rules decide who
+  connects), **no fd-passing/credentials** (`socket.peer_cred` is not there),
+  abstract namespace effectively unavailable. Each bind and connect goes
+  through the file system there and takes milliseconds: keep connections open.
 - **Containers**: bind-mounting a socket across a VM boundary (Docker Desktop
   on macOS/Windows) is unreliable; on Linux it works and is the standard
   sidecar wiring — but remember mounting a privileged socket (docker.sock)

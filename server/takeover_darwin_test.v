@@ -75,6 +75,10 @@ fn tw_closed_mid_response(reqs string) !&KqConn {
 	}
 	mut accepted := l.accept()!
 	accepted.set_blocking(false)!
+	// Fixed, and small: the sizes macOS picks by itself grow with the traffic,
+	// and can take in a whole response whose client reads nothing.
+	client.sock.set_option_int(.receive_buf_size, 65536)!
+	accepted.sock.set_option_int(.send_buf_size, 65536)!
 	fd := accepted.sock.handle
 	client.write_string(reqs)!
 	mut cs := w.conn_for(fd)

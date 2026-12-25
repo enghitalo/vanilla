@@ -89,9 +89,7 @@ fn test_new_server_ignores_sigpipe_only_when_default() ! {
 }
 
 // lowest_free_fd is the number the kernel gives the next new fd: the same
-// value before and after a refused new_server means it opened nothing. POSIX
-// only in effect: a Windows socket is not a C file descriptor, so there the
-// check sees nothing.
+// value before and after a refused new_server means it opened nothing.
 fn lowest_free_fd() !int {
 	mut f := os.open(os.executable())!
 	fd := f.fd
@@ -99,9 +97,9 @@ fn lowest_free_fd() !int {
 	return fd
 }
 
-// tls_config is served by the Linux epoll backend and the macOS kqueue one.
-// new_server must refuse it everywhere else, before it binds anything:
-// io_uring, and kqueue before it had TLS, used to accept it and serve
+// tls_config is served by the Linux epoll backend, the macOS kqueue one and
+// the Windows IOCP one. new_server must refuse it everywhere else, before it
+// binds anything: io_uring, and kqueue before it had TLS, used to accept it and serve
 // PLAINTEXT to a server configured for HTTPS (#156). An empty Config stands
 // in for a certificate (new_server never reads it), so the test needs no
 // `-d vanilla_tls`.
@@ -110,8 +108,6 @@ fn test_new_server_refuses_tls_where_it_is_not_served() ! {
 	mut refused := []IOBackend{}
 	$if linux {
 		refused << .io_uring
-	} $else $if windows {
-		refused << .iocp
 	}
 	for backend in refused {
 		before := lowest_free_fd()!
@@ -142,15 +138,16 @@ fn test_new_server_refuses_tls_where_it_is_not_served() ! {
 		for fd in srv.listener_fds {
 			socket.close_socket(fd)
 		}
-	} $else $if darwin {
-		// So does kqueue, the only backend there (server/tls_darwin.c.v).
+	} $else $if darwin || windows {
+		// So does the only backend there: kqueue (server/tls_darwin.c.v), IOCP
+		// (server/tls_windows.c.v).
 		srv := new_server(ServerConfig{
 			port:       0
 			workers:    1
 			handler:    dummy_handler
 			tls_config: cfg
 		})!
-		assert srv.io_multiplexing == .kqueue
+		assert srv.io_multiplexing == unsafe { IOBackend(0) }
 		for fd in srv.listener_fds {
 			socket.close_socket(fd)
 		}
