@@ -804,10 +804,11 @@ fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev
 //
 // A request parked on the client's own socket is not dropped: it waits for
 // room to go on answering, and the client may still be reading. If it is not,
-// the socket fails, and the watch reports it.
+// the socket fails, and the watch reports it. Without that watch (vanilla#440)
+// nothing else would end the connection: the FIN does.
 @[noinline]
 fn fin_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
-	if cs.awaiting_fd == fd {
+	if cs.awaiting_fd == fd && reactor.watches[fd].active {
 		return
 	}
 	if cs.tls != tls_plain {

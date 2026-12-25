@@ -813,6 +813,41 @@ fn check_half_close_while_parked(backend server.IOBackend) ! {
 	assert wp_none_in_flight(mut h)!
 }
 
+// The FIN of a client whose request parks on its own socket, in the batch of
+// events that ends the park before it. There the request can lose its watch
+// (#440): nothing would resume it, so the FIN has to end the connection, whether
+// or not the answer went out.
+fn check_fin_with_a_self_park_behind_another(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut srv := h.server_ref()
+	fd := wp_dial(h.port())!
+	tv := C.timeval{
+		tv_sec: 2
+	}
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVTIMEO, &tv, sizeof(tv))
+	mut two := wp_wait_req.clone()
+	two << wp_self_req
+	wp_send(backend, fd, two)!
+	wp_parked(backend, 1)!
+	busy := wp_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+		transport.close_fd(busy)
+	}
+	wp_send(backend, busy, wp_nap_req)!
+	time.sleep(wp_nap / 3) // the worker is in the nap
+	wp_trigger(`x`) // first: the park's fd is ready
+	time.sleep(5 * time.millisecond)
+	socket.shutdown_write(fd) // then the FIN
+	got := wp_read_to_eof(fd)
+	assert got.len >= wp_waited.len && got[..wp_waited.len] == wp_waited, '${backend}: got ${got.bytestr()}'
+	assert wp_until(&srv.active_conns.n, 1), '${backend}: the connection of a client that half-closed never ends'
+	assert wp_none_in_flight(mut h)!
+}
+
 // A caller-owned fd (watch_fd_persistent: a pooled connection) outlives the
 // client parked on it. The reply still due there is consumed by a run that is
 // told it answers no one (event_loop.orphaned()), and the next request parked
@@ -1515,6 +1550,12 @@ fn test_epoll_parked_client_gone() ! {
 fn test_epoll_parked_then_pipelined_then_fin() ! {
 	$if linux {
 		check_parked_then_pipelined_then_fin(.epoll)!
+	}
+}
+
+fn test_epoll_fin_with_a_self_park_behind_another() ! {
+	$if linux {
+		check_fin_with_a_self_park_behind_another(.epoll)!
 	}
 }
 
