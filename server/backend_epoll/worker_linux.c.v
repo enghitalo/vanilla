@@ -19,7 +19,6 @@ fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.perror(s &char)
 fn C.eventfd(initval u32, flags int) int
 fn C.sleep(seconds u32) u32
-fn C.pause() int
 fn C.close(fd int) int
 // mask is a cpu_set_t* in <sched.h>; we hand it a raw u64 word array, so keep
 // the binding untyped rather than model cpu_set_t (whose header typedef would
@@ -57,8 +56,8 @@ fn release_conn(epoll_fd int, fd int, active_conns &core.Counter) {
 
 // Accept loop for the main epoll thread. Distributes new client connections to worker threads (round-robin).
 // `conn_events` is the mask each new fd is registered with (see
-// accept_events).
-fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits core.Limits, active_conns &core.Counter, conn_events u32, queues []&BirthQueue, listener &core.Counter) {
+// accept_events). Returns once the listener is gone.
+fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits core.Limits, active_conns &core.Counter, conn_events u32, queues []&BirthQueue) {
 	mut next_worker := 0
 	mut event := C.epoll_event{}
 	// With accept-time births (EPOLLOUT in conn_events) the registration is
@@ -77,8 +76,7 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 				continue
 			}
 			C.perror(c'epoll_wait')
-			socket.release_listener(socket_fd, &listener.n)
-			break
+			return
 		}
 
 		if num_events > 1 {
@@ -92,7 +90,7 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 		// while accept() fails with EAGAIN. Waiting again would spin (#163):
 		// stop.
 		if event.events & (u32(C.EPOLLHUP) | u32(C.EPOLLERR)) != 0 {
-			stop_accepting(socket_fd, main_epoll_fd, listener)
+			return
 		}
 
 		if event.events & u32(C.EPOLLIN) != 0 {
@@ -129,7 +127,7 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 						// listener, by Server.shutdown), or closed behind the
 						// server's back: the number is free, or already names
 						// another file. Stop.
-						stop_accepting(socket_fd, main_epoll_fd, listener)
+						return
 					}
 					eprintln(@LOCATION)
 					C.perror(c'Accept failed')
@@ -193,21 +191,6 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 	}
 }
 
-// stop_accepting ends the accept loop once the listener is gone. run() still
-// blocks, as it always has: the documented way out is Server.shutdown() and
-// then exit() from another thread, and run() returning on the main thread
-// would end the process before that drain. So it closes the acceptor's epoll
-// fd, releases the listener (socket.release_listener) and parks the thread,
-// with no wake-ups.
-@[noreturn]
-fn stop_accepting(socket_fd int, main_epoll_fd int, listener &core.Counter) {
-	socket.close_socket(main_epoll_fd)
-	socket.release_listener(socket_fd, &listener.n)
-	for {
-		C.pause()
-	}
-}
-
 // The epoll worker, for plain HTTP and HTTPS alike (tls_cfg nil or set):
 // owns the per-fd connection state table (persistent buffers, cross-edge
 // reads, EPOLLOUT writes), plus the watch registry that resumes parked
@@ -217,7 +200,7 @@ fn stop_accepting(socket_fd int, main_epoll_fd int, listener &core.Counter) {
 // `watches[fd].active` load. TLS adds its handshake and record I/O per
 // connection (tls_conn_linux.c.v); every other part of the worker serves both.
 @[direct_array_access; manualfree]
-fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits core.Limits, counter &core.Counter, active_conns &core.Counter, listen_port int, listen_uds bool, births_q &BirthQueue, mbox &Mailbox, push_watermark int, tls_cfg &tls.Config) {
+fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, limits core.Limits, counter &core.Counter, active_conns &core.Counter, listen_port int, listen_uds bool, births_q &BirthQueue, mbox &Mailbox, push_watermark int, tls_cfg &tls.Config, stop_fd int, stop &core.Counter, on_worker_stop core.WorkerStopFn) {
 	maybe_pin_worker(worker_id)
 	// Build THIS worker's per-thread state once (e.g. its own DB connection);
 	// every handler call on this worker receives it as the worker_state parameter.
@@ -321,6 +304,9 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 	// -1 = sleep until the next event), so an idle worker burns zero CPU — it
 	// only ever spins while there is work to do.
 	mut hot := false
+	if epoll.add_fd_to_epoll(epoll_fd, stop_fd, u32(C.EPOLLIN)) < 0 {
+		exit(1) // without it Server.shutdown() could never end this worker
+	}
 	// rested: the last grace wait ran out with no event, no birth and no
 	// signal, so the next wait may be announced and have no timeout.
 	mut rested := false
@@ -426,6 +412,12 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 		}
 		hot = num_events > 0
 		for i in 0 .. num_events {
+			// Server.shutdown() ended the server (signal_stop). Looked at before
+			// every event, not every batch: a batch of slow handlers would run
+			// long past the grace.
+			if stdatomic.load_i64(&stop.n) < 0 {
+				break
+			}
 			fd := epoll.event_fd(events[i])
 			mut ev := events[i].events
 			// A watched external fd became ready → run its continuation (a parked
@@ -446,6 +438,14 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 				if !epoll.event_tagged(events[i]) {
 					on_watch_ready(handler, mut reactor, epoll_fd, fd, ev, limits, counter,
 						active_conns, mut st, state)
+					continue
+				}
+				if reactor.watches[fd].client_fd == fd && reactor.watches[fd].queue.len == 0 {
+					// The connection's own event, collected before a request of it
+					// parked on its own socket, earlier in this batch (#440). The
+					// watch's MOD looked at the socket again: what is ready for it
+					// comes with the next wait, and what is not is served when the
+					// watch ends.
 					continue
 				}
 				// A registration of the accept thread's: a watch's never carries
@@ -495,6 +495,9 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 				// reset or half-closed it). With births off its first event gives
 				// it its state below (handle_readable).
 				if !epoll.event_tagged(events[i]) {
+					if fd == stop_fd {
+						continue // signal_stop: seen below
+					}
 					// Not an accept registration: an app's fd that a finished watch
 					// left registered, level-triggered (a pooled connection kept
 					// open after .done, or one a continuation stepped away from).
@@ -549,6 +552,9 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 					st, state)
 			}
 		}
+		if stdatomic.load_i64(&stop.n) < 0 {
+			break
+		}
 		// Timers due (as of the batch clock): parks whose deadline passed get
 		// their continuation, wake_after timers their wake fn, with the
 		// timeout reason.
@@ -570,6 +576,7 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 			notify_closed(mut reactor, epoll_fd, mut st, state)
 		}
 	}
+	end_worker(mut reactor, epoll_fd, limits, counter, active_conns, mut st, state, on_worker_stop)
 }
 
 // on_writable handles a client event that carries EPOLLOUT: the writable half
@@ -604,21 +611,13 @@ fn on_writable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev u32
 // instead): the calling thread accepts and hands each connection round-robin
 // to one epoll loop per worker thread (threads.len), serving plain HTTP or,
 // with tls_config, HTTPS. It prints the listening line and calls
-// after_server_start, then blocks for good: after Server.shutdown the
-// acceptor closes the listener and parks. It returns only if epoll_wait
-// fails, or at once for a negative socket_fd or a listener that is not idle
-// (`listener`: shut down already, or another run() holds it); exit(1) when
-// the epoll or eventfd setup fails.
-pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, listener &core.Counter, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, mut threads []thread) {
-	if socket_fd < 0 {
-		return
-	}
-	// From here on only this thread closes the listener. A shutdown() that
-	// came first closed it already: there is nothing to serve.
-	if !socket.hold_listener(&listener.n) {
-		return
-	}
-
+// after_server_start, then blocks: once the listener is gone it closes it, or
+// leaves it to Server.shutdown() (`listener`, which the caller holds:
+// socket.hold_listener), and after signal_stop(stop) it joins the workers
+// (each runs on_worker_stop) and returns. exit(1) when the epoll or eventfd
+// setup fails.
+pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, listener &core.Counter, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, stop &core.Counter, on_worker_stop core.WorkerStopFn, mut threads []thread) {
+	stop_fd := int(stdatomic.load_i64(&stop.n))
 	// Create main epoll instance
 	// the function of the main_epoll_fd is to monitor the listening socket for incoming connections
 	// then distribute them to worker threads
@@ -660,6 +659,10 @@ pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () v
 	listen_uds := listen_family == C.AF_UNIX
 
 	unsafe { epoll_fds.flags.set(.noslices | .noshrink | .nogrow) }
+	// This thread's own copy of the handles, to join: `threads` is in the
+	// caller's Server, which may be gone by then (a server run by a spawned
+	// thread, after a shutdown() that gave up).
+	mut workers := []thread{len: threads.len, cap: threads.len}
 	for i in 0 .. threads.len {
 		epoll_fds[i] = epoll.create_epoll_fd()
 		if epoll_fds[i] < 0 {
@@ -681,7 +684,8 @@ pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () v
 		}
 		threads[i] = spawn process_events_plain(i, epoll_fds[i], handler, make_state,
 			on_worker_start, limits, counter, active_conns, listen_port, listen_uds, queues[i],
-			mbox, push_watermark, tls_config)
+			mbox, push_watermark, tls_config, stop_fd, stop, on_worker_stop)
+		workers[i] = threads[i]
 	}
 
 	if tls_config != unsafe { nil } && threads.len > 1 && !tls.parallel_crypto() {
@@ -697,7 +701,15 @@ pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () v
 		after_server_start()
 	}
 	handle_accept_loop(socket_fd, main_epoll_fd, epoll_fds, limits, active_conns, accept_events(limits),
-		queues, listener)
+		queues)
+	socket.close_socket(main_epoll_fd)
+	socket.release_listener(socket_fd, &listener.n)
+	end_workers(stop_fd, workers, epoll_fds, queues, active_conns)
+	unsafe {
+		workers.free()
+		epoll_fds.free()
+		queues.free()
+	}
 }
 
 // accept_events is the epoll mask a freshly accepted fd is registered with.

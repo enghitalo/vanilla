@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // A continuation that watches a fd again after that fd has failed must not
 // keep its worker busy (vanilla#153, part 4).
 //

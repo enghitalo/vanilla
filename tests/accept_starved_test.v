@@ -1,4 +1,5 @@
 // vtest build: !windows
+// suite: one-at-a-time io_uring
 // Out of fds, accept() fails with EMFILE until one is freed. Every Linux
 // backend must then pause accepting rather than retry at once (issue #256).
 // Before, the epoll acceptor spun at 100% CPU and wrote two stderr lines per

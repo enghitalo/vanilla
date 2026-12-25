@@ -35,7 +35,8 @@ module backend_epoll
 // its first subscription. Server.shutdown() moves an armed mailbox to
 // signalled and holds one in-flight count, which the worker gives back once
 // it has delivered .shutdown; an idle one (nothing subscribed there yet, or
-// the worker never ran) goes to early, and shutdown waits for nothing. A
+// the worker never ran, or has ended: retire) goes to early, and shutdown
+// waits for nothing. A
 // worker that arms after that finds early and wakes itself: what subscribed
 // on it during the drain gets .shutdown too. So does a connection that
 // subscribes after its worker delivered .shutdown (subscribe_conn queues it
@@ -90,6 +91,7 @@ mut:
 	pad2     [56]u8
 	state    u64 // the shutdown handshake: sig_idle, sig_armed, sig_early or sig_signalled
 	pad3     [56]u8
+	writers  u64 // threads that may be about to write the eventfd (retire waits for them)
 	// Counters (push_stats): posted and full by producers, delivered and stale
 	// by the worker; all atomic.
 	posted    u64
@@ -175,11 +177,13 @@ fn mailbox_post(mbox voidptr, fd int, epoch u64, tag u64, data []u8) core.PostRe
 				stdatomic.store_u64(&slot.seq, pos + 1) // publish
 				stdatomic.add_u64(&m.posted, 1)
 				if stdatomic.load_u64(&m.sleeping) != 0 {
+					stdatomic.add_u64(&m.writers, 1)
 					mut was := u64(1)
 					if C.atomic_compare_exchange_strong_u64(voidptr(&m.sleeping), &was, 0) {
 						one := u64(1)
 						C.vanilla_write(m.wake_fd, &one, 8)
 					}
+					stdatomic.sub_u64(&m.writers, 1)
 				}
 				return .ok
 			}
@@ -223,6 +227,10 @@ fn (mut m Mailbox) announce() bool {
 pub fn mailbox_signal_shutdown(mbox voidptr, inflight &core.Counter) {
 	mut m := unsafe { &Mailbox(mbox) }
 	stdatomic.add_i64(&inflight.n, 1) // before the signal: the worker may act on it at once
+	stdatomic.add_u64(&m.writers, 1)
+	defer {
+		stdatomic.sub_u64(&m.writers, 1)
+	}
 	for {
 		mut was := stdatomic.load_u64(&m.state)
 		if was == sig_armed {

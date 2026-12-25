@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // A connection identity for plain HTTP/1.1 handlers (vanilla#350):
 // event_loop.conn_id() names the connection a handler or continuation
 // serves, so what belongs to the connection (peer credentials read once, the

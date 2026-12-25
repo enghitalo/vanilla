@@ -97,3 +97,13 @@ pub fn (mut p Pool) close() {
 	}
 	p.feed.unfollow() // the resolver thread closes its write end
 }
+
+// abort is close() for a pool whose worker has ended (call it in
+// ServerConfig.on_worker_stop): no continuation is left to finish an exchange,
+// so the connections of those in flight are closed too.
+pub fn (mut p Pool) abort() {
+	p.close()
+	for mut x in p.slots {
+		x.drop_conn()
+	}
+}

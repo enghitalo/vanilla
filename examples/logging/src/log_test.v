@@ -299,7 +299,7 @@ fn fake_register(mut el core.EventLoop, fd int, _ core.WatchInterest, _ core.Wak
 	el.last_watched = fd
 }
 
-fn test_tick_flushes_rearms_and_acks_shutdown() {
+fn test_tick_flushes_and_rearms_and_the_worker_ends_with_a_flush() {
 	dir := scratch_dir('tick')
 	defer {
 		os.rmdir_all(dir) or {}
@@ -310,7 +310,6 @@ fn test_tick_flushes_rearms_and_acks_shutdown() {
 	mut w1 := worker_of(sh)
 	serve(mut w0, get('/0', 'ua'))
 	serve(mut w1, get('/1', 'ua'))
-	assert !sh.final_flush(1) // nobody ticked: no ack
 	mut el := core.EventLoop{
 		register: fake_register
 	}
@@ -319,10 +318,15 @@ fn test_tick_flushes_rearms_and_acks_shutdown() {
 		assert tick(mut scratch, 1234, false, unsafe { nil }, voidptr(w), mut el) == .suspend
 		assert el.last_watched == 1234 // the timer keeps its watch
 	}
-	assert stdatomic.load_i64(&sh.flushed) == 2
-	assert sh.final_flush(1)
 	assert file_lines(path).len == 2
 	assert stdatomic.load_i64(&sh.total.lines) == 2
+	// A line recorded since the tick is written as the worker ends.
+	serve(mut w0, get('/2', 'ua'))
+	on_worker_stop(voidptr(w0))
+	on_worker_stop(voidptr(w1))
+	assert file_lines(path).len == 3
+	assert stdatomic.load_i64(&sh.total.lines) == 3
+	assert w0.fd == -1
 }
 
 fn test_kick_fires_the_timer_once() {

@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // Park deadlines (vanilla#200) on the workers that enforce them: epoll on
 // Linux, kqueue on macOS, IOCP on Windows. A request parked on
 // a watch whose fd never becomes ready (a hung database or upstream: here the

@@ -421,7 +421,7 @@ fn test_park_and_resume_allocate_nothing() {
 	}
 }
 
-// Server.shutdown() while a stream is parked: GOAWAY names the last stream the
+// Server.drain() while a stream is parked: GOAWAY names the last stream the
 // client opened, a later one is refused, and the parked stream is answered
 // before the connection closes (RFC 9113 §6.8).
 fn test_shutdown_finishes_the_parked_stream() ! {
@@ -667,8 +667,12 @@ fn echo_burst(streams int, size int, before int) (int, int, int) {
 		id := u32(1 + 2 * i)
 		http2.write_frame_header(mut input, .headers, http2.flag_end_headers, id, block.len)
 		input << block
-		for _ in 0 .. size / chunk.len {
-			http2.write_frame_header(mut input, .data, 0, id, chunk.len)
+	}
+	// In turns: above 8 MiB together, each stream can send only the 64 KiB
+	// window it has left.
+	for _ in 0 .. size / chunk.len {
+		for i in 0 .. streams {
+			http2.write_frame_header(mut input, .data, 0, u32(1 + 2 * i), chunk.len)
 			input << chunk
 		}
 	}
@@ -705,8 +709,8 @@ fn echo_burst(streams int, size int, before int) (int, int, int) {
 // fit in the worker's bound is refused instead of served, so the worker does
 // not close the connection for it; what fits is served.
 fn test_a_burst_of_large_responses_is_bounded() {
-	mut served, mut refused, mut grown := echo_burst(128, 128 * 1024, 0)
-	assert served == 63 && refused == 65
+	mut served, mut refused, mut grown := echo_burst(128, 112 * 1024, 0)
+	assert served == 73 && refused == 55
 	assert grown <= core.max_pending_write_bytes
 	served, refused, grown = echo_burst(7, 1024 * 1024, 0)
 	assert served == 7 && refused == 0

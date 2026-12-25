@@ -1,8 +1,9 @@
+// suite: one-at-a-time io_uring
 // Server push (vanilla#230) on the epoll worker (Linux) and the kqueue worker
 // (macOS), the same checks on both: a taken-over
 // connection subscribes (event_loop.subscribe) and is woken by posts from any
 // thread (ConnHandle.post_wake / post_bytes through the worker's mailbox), by
-// its wake_after timer, by Server.shutdown(), and, last, by its close.
+// its wake_after timer, by Server.drain(), and, last, by its close.
 //
 // The protocol is a line protocol over takeover (cp_line_conn): `ping` ->
 // `pong`, `wait <ms>` arms wake_after, `close` closes, anything else is
@@ -125,6 +126,7 @@ mut:
 	closed      i64
 	timeouts    i64
 	next_worker i64
+	echoes      i64 // lines the ConnHandler answered with `echo:`
 	park_runs   i64 // runs of the `park` continuation
 	park_w      i64 = -1 // the write end of the last `park`'s pipe: the test's to write and close
 	park_r      i64 = -1 // its read end, the fd the connection is parked on
@@ -189,6 +191,7 @@ fn cp_reset() {
 	stdatomic.store_i64(&c.closed, 0)
 	stdatomic.store_i64(&c.timeouts, 0)
 	stdatomic.store_i64(&c.next_worker, 0)
+	stdatomic.store_i64(&c.echoes, 0)
 	stdatomic.store_i64(&c.park_runs, 0)
 	stdatomic.store_i64(&c.park_w, -1)
 	stdatomic.store_i64(&c.park_r, -1)
@@ -299,16 +302,6 @@ fn cp_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		core.append_str(mut out, '4\r\n\r\nbusy')
 		return .done
 	}
-	if cp_prefix(req, 'GET /hold ') {
-		// Parked until the check writes to park_w. A parked request is in
-		// flight, so a shutdown's drain waits for it.
-		mut fds := [2]i32{}
-		C.pipe(&fds[0])
-		mut c := unsafe { cp }
-		event_loop.watch_fd(int(fds[0]), .readable, cp_hold_cont, unsafe { nil })
-		stdatomic.store_i64(&c.park_w, i64(fds[1]))
-		return .suspend
-	}
 	if cp_prefix(req, 'GET /h1sub ') {
 		// No takeover: an HTTP/1.1 connection cannot subscribe.
 		h := event_loop.subscribe(cp_wake, unsafe { nil })
@@ -370,17 +363,11 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 			core.append_str(mut out, 'echo:')
 			unsafe { out.push_many(line.data, line.len) }
 			out << `\n`
+			mut c := unsafe { cp }
+			stdatomic.add_i64(&c.echoes, 1)
 		}
 	}
 	return consumed, core.Step.done
-}
-
-// cp_hold_cont ends a GET /hold.
-fn cp_hold_cont(mut out []u8, ready_fd int, _ready_fd_error bool, _watch_payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
-	C.close(ready_fd) // the request owns the read end
-	core.append_str(mut out, cp_ok_head)
-	core.append_str(mut out, '4\r\n\r\nheld')
-	return .done
 }
 
 // cp_file sends file_len bytes of the check's file after what was appended:
@@ -1112,7 +1099,7 @@ fn check_push_wake_after_liveness(backend server.IOBackend) ! {
 	assert cp_until(&c.closed, 1, 2000) == 1
 }
 
-// Server.shutdown(grace) with the mailbox on: subscribed connections get
+// Server.drain(grace) with the mailbox on: subscribed connections get
 // .shutdown (here: say it and close), and they do not hold the drain.
 fn check_push_shutdown_says_goodbye(backend server.IOBackend) ! {
 	$if tinyc {
@@ -1132,9 +1119,9 @@ fn check_push_shutdown_says_goodbye(backend server.IOBackend) ! {
 		b.close()
 	}
 	sw := time.new_stopwatch()
-	h.server_ref().shutdown(5000)
+	h.server_ref().drain(5000)
 	waited := sw.elapsed().milliseconds()
-	assert waited < 2000, 'subscribed connections held shutdown(5000) for ${waited} ms'
+	assert waited < 2000, 'subscribed connections held drain(5000) for ${waited} ms'
 	assert a.until('shutdown\n', 2000) && a.eof(2000)
 	assert b.until('shutdown\n', 2000) && b.eof(2000)
 	c := unsafe { cp }
@@ -1143,7 +1130,7 @@ fn check_push_shutdown_says_goodbye(backend server.IOBackend) ! {
 
 // The same with the mailbox off: .shutdown does not need posts. The worker's
 // first subscription armed its signal. Before, nothing told the worker, and
-// both connections stayed open after shutdown() returned.
+// both connections stayed open after drain() returned.
 fn check_push_shutdown_says_goodbye_without_mailbox(backend server.IOBackend) ! {
 	$if tinyc {
 		return
@@ -1162,9 +1149,9 @@ fn check_push_shutdown_says_goodbye_without_mailbox(backend server.IOBackend) ! 
 		b.close()
 	}
 	sw := time.new_stopwatch()
-	h.server_ref().shutdown(5000)
+	h.server_ref().drain(5000)
 	waited := sw.elapsed().milliseconds()
-	assert waited < 2000, 'subscribed connections held shutdown(5000) for ${waited} ms'
+	assert waited < 2000, 'subscribed connections held drain(5000) for ${waited} ms'
 	assert a.until('shutdown\n', 2000) && a.eof(2000), 'no .shutdown with the mailbox off: ${a.acc.bytestr()}'
 	assert b.until('shutdown\n', 2000) && b.eof(2000), 'no .shutdown with the mailbox off: ${b.acc.bytestr()}'
 	c := unsafe { cp }
@@ -1172,7 +1159,7 @@ fn check_push_shutdown_says_goodbye_without_mailbox(backend server.IOBackend) ! 
 }
 
 // A subscriber that stopped reading, with pushes still waiting to go out
-// (under the watermark), does not hold shutdown() either: the drain waits for
+// (under the watermark), does not hold drain() either: the drain waits for
 // responses, and a stream has no end to wait for (#422). Its connection goes
 // on: once it reads again it gets every push, and the goodbye after them. Nor
 // does it once its client
@@ -1197,6 +1184,9 @@ fn check_push_shutdown_leaves_a_stalled_subscriber(backend server.IOBackend, cli
 	srv := h.server_ref()
 	if client == 'was answered' {
 		assert testkit.fd_write_all(a.fd, cp_line.repeat(500).bytes(), 5000)
+		// All of them, or a push goes out ahead of the last answers, which then
+		// wait behind it, and rightly count.
+		assert cp_until(&unsafe { cp }.echoes, 500, 5000) == 500
 		assert cp_until_is(&srv.inflight[0].n, 1, 2000) == 1
 	}
 	cp_fill(srv, cp_reg_get(idx), 1000)
@@ -1212,18 +1202,15 @@ fn check_push_shutdown_leaves_a_stalled_subscriber(backend server.IOBackend, cli
 	held := cp_until_is(&srv.inflight[0].n, 0, 2000)
 	assert held == 0, '${client}: a subscriber that stopped reading holds ${held} in-flight count(s)'
 	waited := cp_shutdown_ms(srv, 5000)
-	assert waited < 2000, '${client}: a subscriber that stopped reading held shutdown(5000) for ${waited} ms'
-	$if !windows {
-		// (On Windows the workers end with the drain, and its connection with them.)
-		assert a.eof(10_000), '${client}: the connection did not close'
-		got := a.acc.bytestr()
-		assert got.count('push:') == 1000, '${client}: pushes lost before the close: ${got.count('push:')}'
-		assert got.ends_with('shutdown\n') || client == 'half-closes', '${client}: the goodbye was cut: ...${got#[-40..]}'
-	}
+	assert waited < 2000, '${client}: a subscriber that stopped reading held drain(5000) for ${waited} ms'
+	assert a.eof(10_000), '${client}: the connection did not close'
+	got := a.acc.bytestr()
+	assert got.count('push:') == 1000, '${client}: pushes lost before the close: ${got.count('push:')}'
+	assert got.ends_with('shutdown\n') || client == 'half-closes', '${client}: the goodbye was cut: ...${got#[-40..]}'
 	left := cp_until_is(&srv.inflight[0].n, 0, 2000)
 	assert left == 0, '${client}: the stalled subscriber left ${left} in-flight count(s)'
 	c := unsafe { cp }
-	assert cp_until(&c.closed, 1, 5000) == 1 // (on Windows, as its worker ends)
+	assert cp_until(&c.closed, 1, 5000) == 1
 }
 
 // What a subscriber's ConnHandler answered it is a response like any other (an
@@ -1247,7 +1234,7 @@ fn check_push_shutdown_waits_for_a_subscribers_answers(backend server.IOBackend,
 	cp_fill(srv, cp_reg_get(idx), pushes)
 	assert testkit.fd_write_all(a.fd, cp_line.repeat(answers).bytes(), 5000)
 	counted := cp_until_is(&srv.inflight[0].n, 1, 2000)
-	time.sleep(100 * time.millisecond) // the worker has read them all
+	assert cp_until(&unsafe { cp }.echoes, answers, 5000) == answers
 	drain := spawn cp_shutdown_ms(srv, 5000)
 	time.sleep(500 * time.millisecond)
 	ended := a.eof(10_000)
@@ -1255,8 +1242,8 @@ fn check_push_shutdown_waits_for_a_subscribers_answers(backend server.IOBackend,
 	got := a.acc.bytestr()
 	assert got.count('push:') == pushes && got.count('echo:') == answers
 		&& got.ends_with('shutdown\n'), '${got.count('push:')} of ${pushes} pushes, ${got.count('echo:')} of ${answers} answers, then ...${got#[-40..]}'
-	assert waited >= 250, 'shutdown(5000) returned after ${waited} ms with answers still going out'
-	assert ended && waited < 4500, 'shutdown(5000) waited ${waited} ms: the answers kept their count after they were sent'
+	assert waited >= 250, 'drain(5000) returned after ${waited} ms with answers still going out'
+	assert ended && waited < 4500, 'drain(5000) waited ${waited} ms: the answers kept their count after they were sent'
 	assert counted == 1, 'answers still going out must count as in flight, the sum was ${counted}'
 	left := cp_until_is(&srv.inflight[0].n, 0, 2000)
 	assert left == 0, '${left} in-flight count(s) leaked'
@@ -1282,48 +1269,20 @@ fn cp_fill(srv &server.Server, handle core.ConnHandle, n int) {
 	}
 }
 
-// cp_shutdown_ms calls shutdown(grace_ms) and returns how long it blocked.
+// cp_shutdown_ms calls drain(grace_ms) and returns how long it blocked.
 fn cp_shutdown_ms(srv &server.Server, grace_ms int) i64 {
 	sw := time.new_stopwatch()
-	srv.shutdown(grace_ms)
+	srv.drain(grace_ms)
 	return sw.elapsed().milliseconds()
 }
 
-// cp_shutdown_then_sub calls shutdown(grace_ms), then has x ask to subscribe.
-// On Windows the workers end with the drain, so there it all happens during
-// one: a parked request holds it open until x has its answers.
+// cp_shutdown_then_sub calls drain(grace_ms), then has x ask to subscribe.
 fn cp_shutdown_then_sub(mut h vtest.Harness, mut x CpClient, grace_ms int) ! {
-	sub := 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n'
-	$if windows {
-		mut hold := cp_dial(h.port(), 'GET /hold HTTP/1.1\r\nHost: x\r\n\r\n')!
-		defer {
-			hold.close()
-		}
-		c := unsafe { cp }
-		for _ in 0 .. 2000 {
-			if stdatomic.load_i64(&c.park_w) >= 0 {
-				break
-			}
-			time.sleep(time.millisecond)
-		}
-		srv := h.server_ref()
-		drain := spawn srv.shutdown(5000)
-		time.sleep(100 * time.millisecond) // the worker has delivered .shutdown
-		x.send(sub)!
-		answered := x.until('shutdown\n', 2000)
-		one := u8(1)
-		C.vanilla_write(int(stdatomic.load_i64(&c.park_w)), &one, 1)
-		assert hold.until('held', 2000), 'the request that held the drain got no answer'
-		drain.wait()
-		cp_close_park()
-		assert answered, x.acc.bytestr()
-		return
-	}
-	h.server_ref().shutdown(grace_ms)
-	x.send(sub)!
+	h.server_ref().drain(grace_ms)
+	x.send('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
 }
 
-// A connection that subscribes after shutdown() was called, on a worker where
+// A connection that subscribes after drain() was called, on a worker where
 // nothing had subscribed (so shutdown found nothing to signal there), still
 // gets .shutdown: the worker's late arm wakes itself.
 fn check_push_subscribe_after_shutdown_gets_shutdown(backend server.IOBackend) ! {
@@ -1374,7 +1333,7 @@ fn check_push_subscribe_after_delivery_gets_shutdown(backend server.IOBackend) !
 		}
 		assert x.until('\r\n\r\nok', 2000)
 		x.acc.clear()
-		// shutdown(2000) returns once the worker delivered .shutdown to A.
+		// drain(2000) returns once the worker delivered .shutdown to A.
 		cp_shutdown_then_sub(mut h, mut x, 2000)!
 		assert a.until('shutdown\n', 2000) && a.eof(2000)
 		assert x.until('\r\n\r\nsub ', 2000), x.acc.bytestr()
@@ -1384,7 +1343,7 @@ fn check_push_subscribe_after_delivery_gets_shutdown(backend server.IOBackend) !
 	}
 }
 
-// shutdown(grace) on a server that never ran (or a worker with nothing
+// drain(grace) on a server that never ran (or a worker with nothing
 // subscribed) has no goodbyes to wait for: it returns at once, mailbox on or
 // off. Before, a mailbox held one in-flight count per worker that no worker
 // would ever give back, so it waited out the whole grace.
@@ -1395,9 +1354,9 @@ fn check_shutdown_of_a_server_that_never_ran(backend server.IOBackend) ! {
 			port: 0
 		})!
 		sw := time.new_stopwatch()
-		srv.shutdown(3000)
+		srv.drain(3000)
 		waited := sw.elapsed().milliseconds()
-		assert waited < 1000, 'shutdown(3000) of a server that never ran took ${waited} ms (slots ${slots})'
+		assert waited < 1000, 'drain(3000) of a server that never ran took ${waited} ms (slots ${slots})'
 	}
 }
 
@@ -1706,7 +1665,7 @@ fn check_push_close_while_parked(backend server.IOBackend) ! {
 	assert wrote < 0 && C.errno == C.EPIPE, 'the parked watch fd is still open'
 	// The in-flight count the park held is given back: shutdown has nothing to wait for.
 	sw := time.new_stopwatch()
-	h.server_ref().shutdown(3000)
+	h.server_ref().drain(3000)
 	assert sw.elapsed().milliseconds() < 1000, 'a closed park still holds the drain'
 }
 

@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // core.Step.close: "whatever is in `res` is flushed, then the connection is
 // closed" (vanilla#171), and so is every other "append, then close" the worker
 // does itself. All the bytes must arrive, also when the socket cannot take
