@@ -1,4 +1,5 @@
 // vtest build: linux
+// suite: one-at-a-time io_uring
 // Coverage for the io_uring queue_buf borrowed-send path: a handler hands a
 // preloaded, immutable buffer to the worker (via core.queue_buf) to be sent
 // DIRECTLY instead of being copied through the per-connection write buffer.

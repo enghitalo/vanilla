@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // End-to-end regression for issue #184: request framings that two hops can
 // resolve differently are REJECTED by the core framer — one 400, then the
 // server closes — on every backend, before the handler ever runs. Before the

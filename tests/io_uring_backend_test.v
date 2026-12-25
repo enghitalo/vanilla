@@ -1,4 +1,5 @@
 // vtest build: linux
+// suite: one-at-a-time io_uring
 // End-to-end smoke tests for the io_uring backend, migrated from
 // server/io_uring_backend_test.v onto vtest (docs/VTEST.md). They guard
 // the rewrite that turned the backend from "single request per recv,

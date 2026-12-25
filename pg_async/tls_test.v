@@ -16,7 +16,7 @@ import testkit
 // TlsFixture is one fake server plus the certificates it was started with.
 struct TlsFixture {
 mut:
-	fake  testkit.FakePg
+	fake  testkit.Fake
 	certs string
 }
 

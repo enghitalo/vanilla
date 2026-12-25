@@ -14,67 +14,14 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Every example in one job, four at a time: a job per example spent more time
+  # on setting itself up than on the example, and 53 places in the queue.
   examples-building-and-testing:
     runs-on: ubuntu-latest
-    name: ${{ matrix.folder }}
+    name: examples/
     timeout-minutes: 20 # backstop for a hung vtest e2e test (no client timeouts)
-    strategy:
-      fail-fast: false # Continue other jobs if one fails
-      matrix:
-        folder:
-          - examples/async_date_timerfd
-          - examples/async_db_pg/src # its e2e test runs against a fake PostgreSQL
-          - examples/async_fan_out/src # N timers in parallel behind one epoll aggregator; Linux-only (timerfd, epoll)
-          - examples/async_incremental_read
-          - examples/async_multi_watch
-          - examples/async_pipe/src
-          - examples/async_sse # server push: wake_after, .shutdown with no mailbox (#230)
-          - examples/async_time_limit
-          - examples/async_timer
-          - examples/async_watch_hangup
-          - examples/auth/src
-          - examples/chunked_streaming/src
-          - examples/compression/src
-          - examples/conformance/src
-          - examples/cookies_sessions/src
-          - examples/cors/src
-          - examples/csrf/src
-          - examples/database/src
-          - examples/date_header/src
-          - examples/efficient_date
-          - examples/etag/src
-          - examples/graceful_shutdown/src
-          - examples/hexagonal/src
-          - examples/http2_cleartext/src
-          - examples/https/src # the handler only here (no Mbed TLS); served over TLS in tls_backend.yml
-          - examples/https_upstream/src # the pooled upstream client (plain HTTP here; HTTPS in tls_backend.yml), against its fake upstream (V)
-          - examples/io_uring_demo/src
-          - examples/ip_block/src
-          - examples/json_api/src
-          - examples/logging/src # per-worker JSON access log: rotation, SIGHUP, shipping to a fake collector (a thread of the test)
-          - examples/mesh/src
-          - examples/middleware/src
-          - examples/observability/src
-          - examples/per_server_workers/src
-          - examples/pg_transactions/src # its e2e test runs against fake_pg.py (python3)
-          - examples/proxy_aware/src
-          - examples/rate_limit/src
-          - examples/redirects/src
-          - examples/request_limits/src
-          - examples/router/src
-          - examples/security_headers/src
-          - examples/simple/src
-          - examples/simple2/src
-          - examples/simple3/src
-          - examples/spa_static_assets/src
-          - examples/sse/src # server push: posts from any worker, wake_after heartbeats (#230)
-          - examples/static_files/src
-          - examples/tiny/src
-          - examples/url_form/src
-          - examples/veb_like/src
-          - examples/video_stream/src # routing, Range and MJPEG framing only: the tests never open /dev/video0, so no V4L2 device is needed
-          - examples/websocket_chat/src # server push: subscriptions, the mailbox, wake_after (#230)
-          - examples/websocket_echo/src
+    env:
+      VJOBS: '4'
     steps:
       - uses: actions/checkout@v4
       - name: Set up V
@@ -112,14 +59,18 @@ jobs:
       #      an undefined-reference link error — surfaces in backend_epoll's
       #      close_tls, compiled into every example). Reproduced 4 of 20 default
       #      builds failing; 0 of 40 with -no-parallel. -prod codegen is immune.
-      - name: Build ${{ matrix.folder }}
+      # Each folder with a main. xargs goes on after one that does not build,
+      # and fails the step.
+      - name: Build examples/
         shell: bash
         run: |
-          v -cc gcc -no-parallel $(pwd)/${{ matrix.folder }}
-      - name: Test ${{ matrix.folder }}
+          grep -rl --include='*.v' '^fn main(' examples | xargs -n 1 dirname | sort -u |
+            xargs -P 4 -I{} sh -c 'v -cc gcc -no-parallel {} || { echo "FAIL {} does not build"; exit 1; }'
+      - name: Test examples/
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
-          v -cc gcc -no-parallel test $(pwd)/${{ matrix.folder }}
+          v -cc gcc -no-parallel test examples/
 
   # The repo-root e2e suites (tests/): backend behaviours, UDS listeners +
   # transport dials + peer_cred, vtest smoke. io_uring self-skips where
@@ -150,7 +101,10 @@ jobs:
         env:
           VANILLA_NO_IOURING: '1'
         run: |
-          v -cc gcc -no-parallel test tests/
+          v -cc gcc -no-parallel test suite/
+          # One program for all of tests/, a process per file (docs/VTEST.md).
+          # No ring is made here, so nothing needs a turn with io_uring.
+          v -cc gcc -no-parallel run suite -free io_uring tests/ -- -cc gcc -no-parallel
       # On its own: its connection churn (32 clients, a new connection per
       # request) would compete with the timing-sensitive suites above.
       - name: 'late_detach_stress_test.v (epoll: close a watch fd, then step away, under churn, #337)'

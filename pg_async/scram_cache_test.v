@@ -214,7 +214,7 @@ fn secret_pool(port int, mut secret Secret) !&PgPool {
 // redial_drive runs the pool's maintenance, which re-dials its lost
 // connection 0, until that connection is ready (want_ready), or else until
 // the fake server refused `refused` logins in all, for at most `ms`.
-fn redial_drive(mut pool PgPool, fake &testkit.FakePg, want_ready bool, refused int, ms int) {
+fn redial_drive(mut pool PgPool, fake &testkit.Fake, want_ready bool, refused int, ms int) {
 	sw := time.new_stopwatch()
 	for sw.elapsed().milliseconds() < ms {
 		if want_ready && pool.conns[0].state == .ready {
