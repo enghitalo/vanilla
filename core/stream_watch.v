@@ -36,10 +36,10 @@ module core
 // the continuation closes it when it is done with it, and the runtime closes
 // it if the wait is cancelled or the connection closes first. With
 // `persistent` it is the application's, and the runtime never closes it: only
-// such a fd can have more than one wait, or a parked request besides. Never close a fd that waits are still
-// on, but from the continuation of its only one: nothing comes for them any
-// more. When this worker sees the fd's number again they get .cancelled, and
-// their connections close. So before a pooled connection is made anew, every
+// such a fd can have more than one wait, or a parked request besides. Never
+// close a fd that waits are still on, but from the continuation of its only
+// one: nothing comes for them any more. When this worker sees the fd's number
+// again they get .cancelled, and their connections close. So before a pooled connection is made anew, every
 // wait on the old one is to be answered and cancelled. On kqueue make the new
 // one before the old is closed, so that its fd has another number: in a
 // continuation that runs for the old fd the worker cannot tell the two apart,

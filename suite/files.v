@@ -10,6 +10,12 @@ enum State {
 	skipped
 }
 
+// Call is one test function of a file.
+struct Call {
+	name string
+	line int
+}
+
 // TestFile is one _test.v file and what became of it.
 @[heap]
 struct TestFile {
@@ -18,7 +24,7 @@ struct TestFile {
 	id   string // name as a V module, with a number that makes it unique: s_tests_foo_3
 mut:
 	source    string
-	calls     []string // its test functions with their result mark: `test_a`, `test_b!`
+	calls     []Call   // its test functions, in the order they run
 	exclusive bool     // // suite: exclusive
 	separate  bool     // // suite: separate, or needs_own_program
 	vflags    []string // // vtest vflags:
@@ -146,6 +152,11 @@ fn needs_own_program(source string) bool {
 	return false
 }
 
+// fn_name is the name of the function that a line starting with `fn ` declares.
+fn fn_name(line string) string {
+	return line['fn '.len..].all_before('(')
+}
+
 // has_fn reports whether the line declares a function whose name starts so.
 fn has_fn(line string, name string) bool {
 	return !line.starts_with('//') && line.fields().join(' ').contains('fn ' + name)
@@ -219,24 +230,62 @@ fn (mut f TestFile) read_directives(env &build_constraint.Environment, os_name s
 		}
 	}
 	f.resources.sort()
-	mut end := []string{}
-	for line in f.source.split_into_lines() {
+	mut end := []Call{}
+	for i, line in f.source.split_into_lines() {
 		if has_fn(line, 'test_') {
 			f.functions++
 		}
 		if !line.starts_with('fn test') {
 			continue
 		}
-		fn_name := line['fn '.len..].all_before('(')
-		result := line.all_after(')').trim_space()
-		mark := if result.starts_with('!') || result.starts_with('?') { '!' } else { '' }
-		if fn_name.starts_with('test_') {
-			f.calls << fn_name + mark
-		} else if fn_name == 'testsuite_begin' {
-			f.calls.prepend(fn_name + mark)
-		} else if fn_name == 'testsuite_end' {
-			end << fn_name + mark
+		call := Call{
+			name: fn_name(line)
+			line: i + 1
+		}
+		if call.name.starts_with('test_') {
+			f.calls << call
+		} else if call.name == 'testsuite_begin' {
+			f.calls.prepend(call)
+		} else if call.name == 'testsuite_end' {
+			end << call
 		}
 	}
 	f.calls << end
+	if f.calls.any(!f.can_share(it)) {
+		f.separate = true
+	}
+}
+
+// can_share reports whether a copy of the file can have this test function,
+// declaring a result if it does not (with_result). Not when the `{` is
+// elsewhere, or the result is a `?`. Nor when the file names the function again:
+// V lets a call ignore the result that the copy adds, and a failure with it.
+fn (f &TestFile) can_share(call Call) bool {
+	lines := f.source.split_into_lines()
+	after := lines[call.line - 1].all_after(')').trim_space()
+	if after.starts_with('!') {
+		return true
+	}
+	return after.starts_with('{')
+		&& lines.filter(!it.trim_space().starts_with('//') && has_word(it, call.name)).len == 1
+		&& !has_word(after, call.name)
+}
+
+// has_word reports whether the name `word` is in the line, and not only as a
+// part of longer ones.
+fn has_word(line string, word string) bool {
+	mut rest := line
+	for {
+		at := rest.index(word) or { return false }
+		end := at + word.len
+		if (at == 0 || !is_name_char(rest[at - 1])) && (end == rest.len || !is_name_char(rest[end])) {
+			return true
+		}
+		rest = rest[end..]
+	}
+	return false
+}
+
+fn is_name_char(c u8) bool {
+	return c.is_letter() || c.is_digit() || c == `_`
 }

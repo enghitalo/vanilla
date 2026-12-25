@@ -221,6 +221,28 @@ fn test_settings_allocate_nothing() ! {
 	assert grown < 128 * 1024, '300 connections with 5,000 settings grew the heap by ${grown} bytes'
 }
 
+// Twenty /slow streams on each connection: its client leaves while they wait,
+// or once the first is answered.
+fn test_streams_that_wait_allocate_nothing() ! {
+	if !churn_measures() {
+		return
+	}
+	mut req := churn_request()
+	mut block := []u8{}
+	http2.encode_literal(mut block, ':method', 'GET')
+	http2.encode_literal(mut block, ':scheme', 'http')
+	http2.encode_literal(mut block, ':path', '/slow')
+	for i in 1 .. 21 {
+		http2.write_frame_header(mut req, .headers, http2.flag_end_headers | http2.flag_end_stream,
+			u32(2 * i + 1), block.len)
+		req << block
+	}
+	left := churn_grown(req, churn_body, 300)!
+	assert left < 128 * 1024, '300 connections that left grew the heap by ${left} bytes'
+	answered := churn_grown(req, 'slow done', 20)!
+	assert answered < 128 * 1024, '20 connections grew the heap by ${answered} bytes'
+}
+
 // The preface as an HTTP/2 request, 20 streams of it on each connection: each
 // is refused without a state of its own.
 fn test_prefaces_over_http2_allocate_nothing() ! {
