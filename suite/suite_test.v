@@ -17,6 +17,13 @@ const project = {
 	'tests/alone_test.v':        "// suite: exclusive\nimport os\n\nfn test_alone() ! {\n\tassert os.ls(os.getenv('SHARED'))!.filter(it.starts_with('running')).len == 1\n}\n"
 	'red/wrong_test.v':          'fn test_wrong() {\n\tone := 1\n\tassert one == 2\n}\n'
 	'red/error_test.v':          "fn test_error() ! {\n\treturn error('no luck')\n}\n"
+	'red/no_result_test.v':      "import os\n\nfn test_passes() {\n}\n\nfn test_no_result() {\n\tos.ls('nowhere')!\n}\n"
+	'many/a_test.v':             []string{len: 25, init: 'fn test_${index}() {\n\tassert no_such_${index}\n}\n'}.join('')
+	'many/b_test.v':             'fn test_one() {\n\tassert not_here\n}\n'
+	'many/c_test.v':             '/*\nfn test_old() {\n}\n*/\nfn test_now() {\n}\n'
+	'tests/own_way_test.v':      'fn test_comment() /* why */ {\n}\n\nfn test_option() ? {\n}\n'
+	'tests/tls_d_test.v':        'fn test_name() {\n}\n'
+	'red/called_test.v':         "import os\n\nfn test_makes() {\n\tos.mkdir(os.join_path(os.getenv('TMPDIR'), 'd'))!\n}\n\nfn test_calls() {\n\ttest_makes()\n}\n\nfn testsuite_end() {\n\tos.rmdir(os.join_path(os.getenv('TMPDIR'), 'd'))!\n}\n"
 	'red/in_company_test.v':     "import os\n\nfn test_in_company() ! {\n\tmark := os.getenv('SHARED') + '/seen'\n\tseen := os.exists(mark)\n\tos.write_file(mark, '')!\n\tassert seen\n}\n"
 	'red/hangs_test.v':          '// suite: timeout 1\nimport time\n\nfn test_hangs() {\n\ttime.sleep(time.hour)\n}\n'
 	'red/leaves_process_test.v': "import os\n\nfn test_leaves_process() {\n\tassert os.system('sleep 300 >/dev/null 2>&1 &') == 0\n}\n"
@@ -32,7 +39,7 @@ const project = {
 	'red/continues_test.v':      'import chk\n\nfn test_continues() {\n\tchk.eq(1, 2)\n}\n'
 	'flag/flag_test.v':          '// vtest build: some_flag?\nfn test_flag() {\n\tassert false\n}\n'
 	'tests/arch_test.none.v':    'fn test_arch() {\n\tassert false\n}\n'
-	'tests/only_alone_test.v':   'import os\n\nfn test_only_alone() {\n\tos.read_file(@FILE)!\n}\n'
+	'tests/no_result_test.v':    'import os\n\nfn testsuite_begin() {\n\tos.ls(@DIR)!\n}\n\nfn test_no_result() {\n\tos.read_file(@FILE)!\n}\n\nfn test_one_line() { os.ls(@DIR)! }\n\nfn testsuite_end() {\n\tos.ls(@DIR)!\n}\n'
 	'red/empty_test.v':          'fn tested() {\n}\n'
 	'red/exits_test.v':          'fn test_exits() {\n\texit(0)\n}\n\nfn test_never_ran() {\n\tassert false\n}\n'
 	'clash/one_test.v':          clash_source.replace('NAME', 'one')
@@ -94,7 +101,8 @@ fn test_a_round() ! {
 	}
 	green := b.run('-seed 7 tests -- -enable-globals')
 	assert green.exit_code == 0, green.output
-	has(green.output, '11 passed, 0 failed, 2 skipped; 12 test functions; seed 7;')
+	has(green.output, '13 passed, 0 failed, 2 skipped; 16 test functions; seed 7;')
+	assert !green.output.contains('do not compile with the others'), green.output
 	has(green.output, 'SKIP            tests/windows_only')
 	has(green.output, '[test] no such thing; skipping')
 	// The seed gives the order again.
@@ -103,11 +111,13 @@ fn test_a_round() ! {
 
 	red := b.run('red')
 	assert red.exit_code == 1, red.output
-	has(red.output, '1 passed, 15 failed, 0 skipped')
+	has(red.output, '1 passed, 17 failed, 0 skipped')
 	has(red.output, 'red/wrong_test.v:3: fn test_wrong')
 	has(red.output, 'red/wrong: fails alone too: exit code 1')
-	has(red.output, 'no luck')
+	has(red.output, 'red/error_test.v:1: fn test_error failed propagation with error: no luck')
+	has(red.output, 'red/no_result_test.v:6: fn test_no_result failed propagation with error: ')
 	has(red.output, 'red/spaces: exit code 1')
+	has(red.output, 'red/called: exit code 1')
 	has(red.output, 'red/begin: exit code 1')
 	has(red.output, 'red/continues: exit code 1')
 	has(red.output, 'red/in_company: passes alone')
@@ -122,6 +132,13 @@ fn test_a_round() ! {
 	has(red.output, 'red/does_not_build_test.v:2:')
 	has(red.output, 'red/separate_wrong: does not compile')
 	assert os.ls(os.join_path(b.root, 'shared'))! == ['seen']
+
+	// V shows 20 errors by default, and one per function: a's would hide b's.
+	many := b.run('many')
+	assert many.exit_code == 1, many.output
+	assert many.output.count('do not compile with the others') == 1, many.output
+	has(many.output, '        many/a_test.v:2:9: error: undefined ident: `no_such_0`\n        many/b_test.v:2:9: error: undefined ident: `not_here`\n        many/c: unknown function: ')
+	has(many.output, '1 passed, 2 failed')
 
 	clash := b.run('clash')
 	assert clash.exit_code == 0, clash.output

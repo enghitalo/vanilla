@@ -67,8 +67,10 @@ mut:
 // still call accept() on it.
 @[heap]
 struct SharedListener {
-	fd    int
-	state &core.Counter // Server.listener_state
+	fd     int
+	owner  &socket.Listeners // Server.listeners
+	lost   fn (voidptr) = unsafe { nil } // called with server by a worker that can accept no more
+	server voidptr
 mut:
 	accepting core.Counter // the workers that may still accept
 }
@@ -110,8 +112,9 @@ fn (mut w WorkerState) stop_accepting(mut l SharedListener) {
 	}
 	w.accepting = false
 	if stdatomic.add_i64(&l.accepting.n, -1) == 0 {
-		socket.release_listener(l.fd, &l.state.n)
+		l.owner.release()
 	}
+	l.lost(l.server)
 }
 
 // accept_pause_wait runs before each poll while accepting is paused because
@@ -735,11 +738,13 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 		mut idx := 1
 		if w.accepting {
 			rl := w.pfds[1].revents
-			if rl & (poll.pollnval | poll.pollhup | poll.pollerr) != 0 {
+			if rl & (poll.pollnval | poll.pollhup | poll.pollerr) != 0
+				|| (rl != 0 && listener.owner.is_shut()) {
 				// Server.drain() shut the listener down, and Linux flags that on
 				// EVERY worker. Not every OS does (macOS: ENOTCONN, and it goes on
-				// accepting): a port to one needs its own wake here. Stop
-				// accepting; drain what's live.
+				// accepting): a port to one needs its own wake here. Shut with no
+				// flag: another server's listener has the number. Stop accepting;
+				// drain what's live.
 				w.stop_accepting(mut listener)
 			} else if rl & poll.pollin != 0 {
 				// EAGAIN-tolerant accept burst: every worker may wake for the
@@ -856,16 +861,19 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 // run_poll_backend spawns the workers (all sharing the one listener) and
 // fires after_server_start, mirroring the other backends' facades. It returns
 // once the workers have ended (stop_fd and stop: see poll_worker). The caller
-// holds the listener (socket.hold_listener on listener_state); they release it.
+// holds the listener (socket.Listeners.hold); they release it.
+// listener_lost(server) ends the server if nobody else did.
 @[manualfree]
-pub fn run_poll_backend(socket_fd int, listener_state &core.Counter, handler core.Handler, make_state fn () voidptr, on_worker_stop core.WorkerStopFn, after_server_start core.AfterStartFn, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, stop_fd int, stop &core.Counter, mut threads []thread) {
+pub fn run_poll_backend(socket_fd int, listeners &socket.Listeners, handler core.Handler, make_state fn () voidptr, on_worker_stop core.WorkerStopFn, after_server_start core.AfterStartFn, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, stop_fd int, stop &core.Counter, listener_lost fn (voidptr), server voidptr, mut threads []thread) {
 	if socket_fd < 0 {
 		eprintln('[poll] invalid listener fd')
 		return
 	}
 	mut listener := &SharedListener{
 		fd:        socket_fd
-		state:     unsafe { listener_state }
+		owner:     unsafe { listeners }
+		lost:      listener_lost
+		server:    server
 		accepting: core.Counter{
 			n: threads.len
 		}

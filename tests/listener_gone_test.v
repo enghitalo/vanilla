@@ -15,7 +15,7 @@
 // process stays near idle:
 //   - the listener is shut down but not closed yet (TCP and AF_UNIX);
 //   - the listener's number is closed (EBADF), or names a file (ENOTSOCK) or
-//     a socket that is not listening (EINVAL), while the listening socket stays
+//     a socket that is not listening (EINVAL), connected or not, while the listening socket stays
 //     open under another number: epoll watches the socket, not the number, so a
 //     client still wakes the acceptor, whose accept() then fails. That is the
 //     close landing between the wake and the accept(), every time.
@@ -79,6 +79,7 @@ enum Lost {
 	closed // nothing: accept() fails with EBADF
 	file   // /dev/null, readable for good: ENOTSOCK
 	socket // a connected socket with a byte to read: EINVAL
+	fresh  // a TCP socket that is not connected yet: EINVAL
 }
 
 fn lg_start(backend server.IOBackend, path string) !&vtest.Harness {
@@ -86,7 +87,7 @@ fn lg_start(backend server.IOBackend, path string) !&vtest.Harness {
 		io_multiplexing:  backend
 		unix_socket_path: path
 		handler:          lg_handler
-		workers:          2
+		workers:          4
 	})!
 }
 
@@ -160,13 +161,30 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 			assert testkit.fd_write_all(other[1], [u8(`x`)], 2000)
 			assert C.dup2(other[0], lfd) == lfd
 		}
+		.fresh {
+			other[0] = i32(C.socket(C.AF_INET, C.SOCK_STREAM, 0))
+			assert other[0] >= 0
+			assert C.dup2(other[0], lfd) == lfd
+		}
 	}
 	addr := transport.ip_addr('127.0.0.1', h.port()) or { return error('no address') }
 	connected := C.connect(client, voidptr(&addr.data[0]), addr.len) == 0
 	cpu := cpu_us_while_idle(300)
-	// Put the listener back on its number for h.stop() (dup2 closes what took
-	// it), then drop the rest.
-	assert C.dup2(keep, lfd) == lfd
+	$if macos {
+		// Put the listener back on its number for h.stop() (dup2 closes what took
+		// it): kqueue noticed nothing.
+		assert C.dup2(keep, lfd) == lfd
+	} $else {
+		// The server ended by itself (#470), and left alone what took the number:
+		// closing it works, and a connection still carries a byte each way.
+		assert h.server_ref().shutdown(2000), '${backend}, ${lost}: the server did not end'
+		if lost == .socket {
+			for fd in [lfd, int(other[1])] {
+				assert testkit.fd_write_all(fd, [u8(`y`)], 2000), '${backend}: the server shut down what took the number'
+			}
+		}
+		assert (C.close(lfd) == 0) == (lost != .closed), '${backend}, ${lost}: the server closed what took the number'
+	}
 	C.close(keep)
 	C.close(client)
 	for fd in other {
@@ -232,6 +250,7 @@ fn test_epoll_acceptor_stops_when_listener_number_is_lost() ! {
 		check_listener_number_lost(.epoll, .closed)!
 		check_listener_number_lost(.epoll, .file)!
 		check_listener_number_lost(.epoll, .socket)!
+		check_listener_number_lost(.epoll, .fresh)!
 	}
 }
 
@@ -255,6 +274,7 @@ fn test_iocp_acceptor_stops_when_listener_number_is_lost() ! {
 	$if windows {
 		check_listener_number_lost(.iocp, .closed)!
 		check_listener_number_lost(.iocp, .socket)!
+		check_listener_number_lost(.iocp, .fresh)!
 	}
 }
 
@@ -290,6 +310,7 @@ fn test_poll_acceptor_stops_when_listener_number_is_lost() ! {
 			check_listener_number_lost(.poll, .closed)!
 			check_listener_number_lost(.poll, .file)!
 			check_listener_number_lost(.poll, .socket)!
+			check_listener_number_lost(.poll, .fresh)!
 		}
 	}
 }

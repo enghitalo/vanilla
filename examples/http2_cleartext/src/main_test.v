@@ -81,7 +81,7 @@ fn hf(name string, value string) http2.HeaderField {
 fn bridge_step(mut bridge BridgeState, input []u8) (int, core.Step, []u8) {
 	mut out := []u8{}
 	mut event_loop := core.EventLoop{}
-	consumed, step := http2_takeover_conn(input, mut out, -1, voidptr(&bridge), unsafe { nil }, mut
+	consumed, step := http2_takeover_conn(input, mut out, 99, voidptr(&bridge), unsafe { nil }, mut
 		event_loop)
 	return consumed, step, out
 }
@@ -200,43 +200,82 @@ fn get_block_path(path string) []u8 {
 	return block
 }
 
+// Engine is what the bridge needs of a worker: it keeps the last wait made
+// through watch_fd_stream, and the last payload cancelled.
+struct Engine {
+mut:
+	fd        int         = -1
+	cont      core.WakeFn = unsafe { nil }
+	payload   voidptr
+	opts      core.StreamWatch
+	cancelled voidptr
+	refuses   bool
+}
+
+const engine_hooks = core.ConnHooks{
+	watch: engine_watch
+}
+
+fn engine_watch(mut el core.EventLoop, fd int, _interest core.WatchInterest, cont core.WakeFn, payload voidptr, opts core.StreamWatch) bool {
+	mut engine := unsafe { &Engine(el.reactor) }
+	if cont == unsafe { nil } {
+		engine.cancelled = payload
+		return true
+	}
+	if engine.refuses {
+		return false
+	}
+	engine.fd = fd
+	engine.cont = cont
+	engine.payload = payload
+	engine.opts = opts
+	return true
+}
+
+fn (mut e Engine) loop(reason core.WakeReason) core.EventLoop {
+	return core.EventLoop{
+		client_fd:  99
+		reactor:    unsafe { voidptr(&e) }
+		conn_hooks: &engine_hooks
+		reason:     reason
+	}
+}
+
+// opened_bridge is a connection past its handshake.
+fn opened_bridge(worker_state voidptr) &BridgeState {
+	mut bridge := take_bridge(worker_state)
+	mut handshake := []u8{}
+	handshake << http2.preface_tail
+	http2.write_settings(mut handshake, [])
+	_, step, _ := bridge_step(mut bridge, handshake)
+	assert step == .done
+	return bridge
+}
+
+fn get_frame(stream_id u32, block []u8) []u8 {
+	mut b := []u8{}
+	http2.write_frame_header(mut b, .headers, http2.flag_end_headers | http2.flag_end_stream,
+		stream_id, block.len)
+	b << block
+	return b
+}
+
 fn test_bridge_parks_and_resumes_async_stream() ! {
 	$if linux || macos {
-		mut bridge := &BridgeState{
-			conn: http2.new_server_conn()
-		}
-		mut handshake := []u8{}
-		handshake << http2.preface_tail
-		http2.write_settings(mut handshake, [])
-		_, s0, _ := bridge_step(mut bridge, handshake)
-		assert s0 == .done
+		mut bridge := opened_bridge(unsafe { nil })
 		// One burst, two streams: /slow parks on a timer fd, / answers now.
-		slow_block := get_block_path('/slow')
-		home_block := get_block(4)
-		mut input := []u8{}
-		http2.write_frame_header(mut input, .headers,
-			http2.flag_end_headers | http2.flag_end_stream, 1, slow_block.len)
-		input << slow_block
-		http2.write_frame_header(mut input, .headers,
-			http2.flag_end_headers | http2.flag_end_stream, 3, home_block.len)
-		input << home_block
-		// Engine-loop stand-in: capture what the bridge arms for the park.
-		mut engine_capture := WatchCapture{}
-		mut el := core.EventLoop{
-			client_fd: -1
-			reactor:   unsafe { voidptr(&engine_capture) }
-			register:  capture_register
-		}
+		mut input := get_frame(1, get_block_path('/slow'))
+		input << get_frame(3, get_block(4))
+		mut engine := Engine{}
+		mut el := engine.loop(.ready)
 		mut out := []u8{}
 		consumed, step :=
-			http2_takeover_conn(input, mut out, -1, voidptr(bridge), unsafe { nil }, mut el)
+			http2_takeover_conn(input, mut out, 99, voidptr(bridge), unsafe { nil }, mut el)
 		assert consumed == input.len
-		assert step == .suspend
-		assert bridge.parked
-		assert bridge.park_stream_id == 1
-		assert engine_capture.fd >= 0 // the app's real timer fd, re-armed by the bridge
-		assert el.last_watched == engine_capture.fd
-		assert engine_capture.udata == voidptr(bridge) // the bridge is the watch payload
+		assert step == .done // the connection goes on
+		assert bridge.waits.len == 1
+		assert engine.fd >= 0 // the app's real timer fd
+		assert !engine.opts.persistent
 		// Stream 3 answered immediately; stream 1 has nothing yet.
 		frames := split_frames(out)
 		mut saw_home := false
@@ -249,18 +288,10 @@ fn test_bridge_parks_and_resumes_async_stream() ! {
 		}
 		assert saw_home
 		// The timer "fires": run the continuation the engine would run.
-		mut resume_capture := WatchCapture{}
-		mut el2 := core.EventLoop{
-			client_fd: -1
-			reactor:   unsafe { voidptr(&resume_capture) }
-			register:  capture_register
-		}
-		mut out2 := []u8{}
-		rstep := engine_capture.cont(mut out2, engine_capture.fd, false, engine_capture.udata,
-			unsafe { nil }, mut el2)
-		assert rstep == .done
-		assert !bridge.parked
-		frames2 := split_frames(out2)
+		out.clear()
+		assert engine.cont(mut out, engine.fd, false, engine.payload, unsafe { nil }, mut el) == .done
+		assert bridge.waits.len == 0
+		frames2 := split_frames(out)
 		assert frames2.len == 2
 		assert frames2[0].fh.type_ == .headers
 		assert frames2[0].fh.stream_id == 1
@@ -274,61 +305,25 @@ fn test_bridge_parks_and_resumes_async_stream() ! {
 	}
 }
 
-fn test_second_parker_is_refused_with_rst() {
+// A worker that has no such waits, or refuses one: the stream is reset, and
+// the connection goes on.
+fn test_a_stream_that_cannot_wait_is_reset() {
 	$if linux || macos {
-		mut bridge := &BridgeState{
-			conn: http2.new_server_conn()
+		w := make_worker()
+		mut bridge := opened_bridge(w)
+		mut engine := Engine{
+			refuses: true
 		}
-		mut handshake := []u8{}
-		handshake << http2.preface_tail
-		http2.write_settings(mut handshake, [])
-		_, s0, _ := bridge_step(mut bridge, handshake)
-		assert s0 == .done
-		// TWO /slow streams in one burst: the first parks, the second is
-		// refused (one armed watch per parked connection — engine contract).
-		slow1 := get_block_path('/slow')
-		slow3 := get_block_path('/slow')
-		mut input := []u8{}
-		http2.write_frame_header(mut input, .headers,
-			http2.flag_end_headers | http2.flag_end_stream, 1, slow1.len)
-		input << slow1
-		http2.write_frame_header(mut input, .headers,
-			http2.flag_end_headers | http2.flag_end_stream, 3, slow3.len)
-		input << slow3
-		mut engine_capture := WatchCapture{}
-		mut el := core.EventLoop{
-			client_fd: -1
-			reactor:   unsafe { voidptr(&engine_capture) }
-			register:  capture_register
-		}
+		mut el := engine.loop(.ready)
 		mut out := []u8{}
-		consumed, step :=
-			http2_takeover_conn(input, mut out, -1, voidptr(bridge), unsafe { nil }, mut el)
-		assert consumed == input.len
-		assert step == .suspend
+		_, step := http2_takeover_conn(get_frame(1, get_block_path('/slow')), mut out, 99,
+			voidptr(bridge), w, mut el)
+		assert step == .done
 		frames := split_frames(out)
-		mut saw_rst := false
-		for f in frames {
-			if f.fh.type_ == .rst_stream && f.fh.stream_id == 3 {
-				assert f.payload == [u8(0), 0, 0, 7] // REFUSED_STREAM
-				saw_rst = true
-			}
-		}
-		assert saw_rst
-		// The parked stream still completes.
-		mut resume_capture := WatchCapture{}
-		mut el2 := core.EventLoop{
-			client_fd: -1
-			reactor:   unsafe { voidptr(&resume_capture) }
-			register:  capture_register
-		}
-		mut out2 := []u8{}
-		rstep := engine_capture.cont(mut out2, engine_capture.fd, false, engine_capture.udata,
-			unsafe { nil }, mut el2)
-		assert rstep == .done
-		frames2 := split_frames(out2)
-		assert frames2.len == 2
-		assert frames2[1].payload.bytestr() == 'slow done\n'
+		assert frames.len == 1 && frames[0].fh.type_ == .rst_stream
+		assert frames[0].payload == [u8(0), 0, 0, 2] // INTERNAL_ERROR
+		assert bridge.waits.len == 0
+		assert unsafe { &Worker(w) }.free_waits.len == 1
 	}
 }
 
@@ -365,56 +360,48 @@ fn finish_slow(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload vo
 }
 
 // park_and_resume parks stream 1 the way serve_http2_request does (the app
-// wrote `head`, then armed `app_watch`), and runs the continuation the bridge
-// armed on the engine loop `el`, as the engine would when the fd fires.
-fn park_and_resume(mut bridge BridgeState, head string, app_watch WatchCapture, mut el core.EventLoop, mut engine_capture WatchCapture, mut out []u8) {
+// wrote `head`, then watched a fd), and runs the continuation the bridge gave
+// the worker, as the worker would when the fd fires.
+fn park_and_resume(mut bridge BridgeState, worker_state voidptr, head string, mut el core.EventLoop, mut engine Engine, mut out []u8) {
 	bridge.h1_res.clear()
 	core.append_str(mut bridge.h1_res, head)
 	unsafe {
 		out.len = 0
 	}
-	bridge_park(mut bridge, 1, app_watch, mut out, mut el)
-	step := engine_capture.cont(mut out, engine_capture.fd, false, engine_capture.udata,
-		unsafe { nil }, mut el)
-	if step != .done || bridge.parked {
+	// The fd is never read: finish_slow answers without it.
+	mut app_watch := WatchCapture{
+		fd:           1 << 20
+		cont:         finish_slow
+		worker_state: worker_state
+	}
+	bridge_park(mut bridge, 1, mut app_watch, mut out, mut el)
+	step := engine.cont(mut out, engine.fd, false, engine.payload, worker_state, mut el)
+	if step != .done || bridge.waits.len > 0 {
 		panic('the parked stream did not complete')
 	}
 }
 
-// Parking a stream and resuming it allocates nothing: the parked stream lives
-// in the BridgeState, its h1 bytes in the bridge's reused park buffer. (The
-// old hop allocated a StreamWait and a copy of its h1 bytes per parked
-// stream.) bridge_park and bridge_wake are driven directly, 20k times: the
-// burst path also runs the http2 library's HPACK decoder, which copies every
-// request's header fields.
+// Parking a stream and resuming it allocates nothing once the worker has made
+// as many StreamWaits as wait at once. bridge_park and bridge_wake are driven
+// directly, 20k times.
 fn test_park_and_resume_allocate_nothing() {
 	$if gcboehm ? {
-		mut bridge := &BridgeState{
-			conn: http2.new_server_conn()
-		}
-		// What the app wrote before it suspended, and the watch it armed. The
-		// fd is never read: finish_slow answers without it.
+		w := make_worker()
+		mut bridge := take_bridge(w)
+		// What the app wrote before it suspended.
 		head := slow_response.all_before('slow done')
-		app_watch := WatchCapture{
-			fd:   1 << 20
-			cont: finish_slow
-		}
-		mut engine_capture := WatchCapture{}
-		mut el := core.EventLoop{
-			reactor:  unsafe { voidptr(&engine_capture) }
-			register: capture_register
-		}
+		mut engine := &Engine{}
+		mut el := engine.loop(.ready)
 		mut out := []u8{cap: 4096}
-		park_and_resume(mut bridge, head, app_watch, mut el, mut engine_capture, mut out) // warm-up
+		park_and_resume(mut bridge, w, head, mut el, mut engine, mut out) // warm-up
 		frames := split_frames(out)
 		assert frames.len == 1 // HEADERS only: stream 1 was never opened, so no DATA
 		assert frames[0].fh.type_ == .headers
 		assert frames[0].fh.stream_id == 1
-		assert bridge.park_res.bytestr() == slow_response
 		rounds := 20_000
 		before := gc_heap_usage().total_bytes
 		for _ in 0 .. rounds {
-			park_and_resume(mut bridge, head, app_watch, mut el, mut engine_capture, mut out)
+			park_and_resume(mut bridge, w, head, mut el, mut engine, mut out)
 		}
 		grown := gc_heap_usage().total_bytes - before
 		assert grown < 4096, 'park + resume allocated ${grown} bytes over ${rounds} rounds'
@@ -426,28 +413,13 @@ fn test_park_and_resume_allocate_nothing() {
 // before the connection closes (RFC 9113 §6.8).
 fn test_shutdown_finishes_the_parked_stream() ! {
 	$if linux || macos {
-		mut bridge := &BridgeState{
-			conn: http2.new_server_conn()
-		}
-		mut handshake := []u8{}
-		handshake << http2.preface_tail
-		http2.write_settings(mut handshake, [])
-		_, s0, _ := bridge_step(mut bridge, handshake)
-		assert s0 == .done
-		slow_block := get_block_path('/slow')
-		mut input := []u8{}
-		http2.write_frame_header(mut input, .headers,
-			http2.flag_end_headers | http2.flag_end_stream, 1, slow_block.len)
-		input << slow_block
-		mut capture := WatchCapture{}
-		mut el := core.EventLoop{
-			client_fd: -1
-			reactor:   unsafe { voidptr(&capture) }
-			register:  capture_register
-		}
+		mut bridge := opened_bridge(unsafe { nil })
+		mut engine := Engine{}
+		mut el := engine.loop(.ready)
 		mut out := []u8{}
-		_, step := http2_takeover_conn(input, mut out, -1, voidptr(bridge), unsafe { nil }, mut el)
-		assert step == .suspend
+		_, step := http2_takeover_conn(get_frame(1, get_block_path('/slow')), mut out, 99,
+			voidptr(bridge), unsafe { nil }, mut el)
+		assert step == .done
 
 		mut bye := core.EventLoop{
 			reason: .shutdown
@@ -465,14 +437,14 @@ fn test_shutdown_finishes_the_parked_stream() ! {
 			http2.flag_end_headers | http2.flag_end_stream, 3, home_block.len)
 		late << home_block
 		_, late_step, late_out := bridge_step(mut bridge, late)
-		assert late_step == .suspend // stream 1 still waits
+		assert late_step == .done // stream 1 still waits
 		refused := split_frames(late_out)
 		assert refused.len == 1 && refused[0].fh.type_ == .rst_stream
 		assert refused[0].fh.stream_id == 3
 		assert refused[0].payload == [u8(0), 0, 0, 0x7] // REFUSED_STREAM
 
 		out.clear()
-		assert capture.cont(mut out, capture.fd, false, capture.udata, unsafe { nil }, mut el) == .close
+		assert engine.cont(mut out, engine.fd, false, engine.payload, unsafe { nil }, mut el) == .close
 		done := split_frames(out)
 		assert done.len == 2
 		assert done[1].fh.stream_id == 1
@@ -498,11 +470,10 @@ fn test_shutdown_closes_an_idle_connection() {
 fn test_a_closed_connections_state_is_reused() {
 	w := make_worker()
 	mut b := take_bridge(w)
-	b.parked = true
 	mut goaway := []u8{}
 	b.conn.goaway(mut goaway, .no_error)
 	b.h1_res << 'left over'.bytes()
-	b.park_res << []u8{len: 1 << 20}
+	b.resp_block << []u8{len: 1 << 20}
 	mut closed := core.EventLoop{
 		reason: .closed
 	}
@@ -510,9 +481,9 @@ fn test_a_closed_connections_state_is_reused() {
 	bridge_event(mut scratch, -1, false, voidptr(b), w, mut closed)
 	again := take_bridge(w)
 	assert voidptr(again) == voidptr(b)
-	assert !again.parked && !again.conn.going_away()
+	assert !again.conn.going_away()
 	assert again.h1_res.len == 0 && again.h1_res.cap > 0
-	assert again.park_res.cap < 1 << 20 // a large buffer is not pooled
+	assert again.resp_block.cap < 1 << 20 // a large buffer is not pooled
 	assert voidptr(take_bridge(w)) != voidptr(b) // the pool is empty again
 }
 
@@ -569,75 +540,36 @@ fn test_shutdown_waits_for_a_half_received_header_block() {
 	assert split_frames(answer).last().payload.bytestr() == 'hello over one handler\n'
 }
 
-// A connection that closes while its stream waits on a caller-owned fd keeps
-// its state out of the pool: the worker still wakes it for the reply due.
-fn test_a_state_parked_on_a_shared_fd_is_not_pooled() {
+// A connection that closes while a stream waits on a fd the application owns
+// gives its state back at once: the wait outlives it, for the reply that is
+// due, and answers nobody.
+fn test_a_wait_outlives_its_connection() {
 	w := make_worker()
+	mut b := take_bridge(w)
+	mut engine := Engine{}
+	mut el := engine.loop(.ready)
+	mut app_watch := WatchCapture{
+		fd:           1 << 20
+		cont:         finish_slow
+		persistent:   true
+		timeout_ms:   7
+		worker_state: w
+	}
+	mut out := []u8{}
+	bridge_park(mut b, 1, mut app_watch, mut out, mut el)
+	assert engine.opts.persistent && engine.opts.timeout_ms == 7
 	mut closed := core.EventLoop{
 		reason: .closed
 	}
-	mut out := []u8{}
-	for shared in [true, false] {
-		mut b := take_bridge(w)
-		mut capture := WatchCapture{}
-		mut app_loop := core.EventLoop{
-			reactor:  unsafe { voidptr(&capture) }
-			register: capture_register
-		}
-		if shared {
-			app_loop.watch_fd_persistent(9, .readable, finish_slow, unsafe { nil })
-		} else {
-			app_loop.watch_fd(9, .readable, finish_slow, unsafe { nil })
-		}
-		mut engine := WatchCapture{}
-		mut el := core.EventLoop{
-			reactor:  unsafe { voidptr(&engine) }
-			register: capture_register
-		}
-		assert bridge_park(mut b, 1, capture, mut out, mut el)
-		bridge_event(mut out, -1, false, voidptr(b), w, mut closed)
-		again := take_bridge(w)
-		assert (voidptr(again) == voidptr(b)) == !shared
-	}
-}
-
-// The same when the park timed out: the stream is answered, and the reply
-// still due on the caller-owned fd wakes the state later, even after another
-// stream parked on a request-owned fd and completed.
-fn test_a_timed_out_park_on_a_shared_fd_is_not_pooled() {
-	w := make_worker()
-	mut out := []u8{}
-	for timed_out in [true, false] {
-		mut b := take_bridge(w)
-		for persistent in [true, false] {
-			capture := WatchCapture{
-				fd:         9
-				cont:       finish_slow
-				persistent: persistent
-			}
-			mut engine := WatchCapture{}
-			mut el := core.EventLoop{
-				reactor:  unsafe { voidptr(&engine) }
-				register: capture_register
-			}
-			b.h1_res.clear()
-			core.append_str(mut b.h1_res, slow_response.all_before('slow done'))
-			assert bridge_park(mut b, 1, capture, mut out, mut el)
-			el.reason = if timed_out && persistent {
-				core.WakeReason.timeout
-			} else {
-				core.WakeReason.ready
-			}
-			assert bridge_wake(mut out, 9, false, voidptr(b), w, mut el) == .done
-			assert !b.parked
-		}
-		mut closed := core.EventLoop{
-			reason: .closed
-		}
-		bridge_event(mut out, -1, false, voidptr(b), w, mut closed)
-		again := take_bridge(w)
-		assert (voidptr(again) == voidptr(b)) == !timed_out
-	}
+	bridge_event(mut out, -1, false, voidptr(b), w, mut closed)
+	mut next := take_bridge(w)
+	assert voidptr(next) == voidptr(b) && next.waits.len == 0
+	mut late := engine.loop(.orphaned)
+	out.clear()
+	assert bridge_wake(mut out, 1 << 20, false, engine.payload, w, mut late) == .done
+	assert out.len == 0
+	worker := unsafe { &Worker(w) }
+	assert worker.free_waits.len == 1 && voidptr(worker.free_waits[0]) == engine.payload
 }
 
 // echo_burst completes `streams` POST /echo of `size` bytes in one burst, from
@@ -685,7 +617,7 @@ fn echo_burst(streams int, size int, before int) (int, int, int) {
 	}
 	mut out := []u8{len: before}
 	mut event_loop := core.EventLoop{}
-	_, step2 := http2_takeover_conn(input, mut out, -1, voidptr(bridge), unsafe { nil }, mut
+	_, step2 := http2_takeover_conn(input, mut out, 99, voidptr(bridge), unsafe { nil }, mut
 		event_loop)
 	assert step2 == .done
 	mut served := map[u32]int{}

@@ -22,7 +22,8 @@
 //   * a second drain() leaves alone what took that number since, and one
 //     made while the first still drains waits as well;
 //   * a server that takes the AF_UNIX path while the first still drains keeps
-//     its socket file;
+//     its socket file, and so does one that took it before the first was told
+//     to end, as in a rolling restart (#481);
 //   * drain() before run() closes the listener itself, and run() then
 //     returns at once;
 //   * the issue's sequence: server A stopped, then server B on the same path,
@@ -35,6 +36,8 @@ import time
 import sync.stdatomic
 import server
 import core
+import testkit
+import transport
 import vtest
 
 #include <sys/socket.h>
@@ -373,6 +376,75 @@ fn test_epoll_drain_leaves_the_next_servers_path() ! {
 	assert served == 4, 'server B answered ${served} of 4 after server A had drained'
 }
 
+// B takes A's path while A serves, and then A ends.
+fn check_rolling_restart(backend server.IOBackend) ! {
+	path := lo_path('rolling', true)
+	for only_drain in [true, false] {
+		mut a := vtest.start(server.ServerConfig{
+			io_multiplexing:  backend
+			unix_socket_path: path
+			workers:          1
+			handler:          lo_handler_a
+		})!
+		mut b := vtest.start(server.ServerConfig{
+			io_multiplexing:  backend
+			unix_socket_path: path
+			workers:          1
+			handler:          lo_handler_b
+		})!
+		if only_drain {
+			a.server_ref().drain(500)
+		} else {
+			assert a.server_ref().shutdown(500)
+		}
+		kept := os.exists(path)
+		served := if kept { lo_answers(mut b, 4, lo_b)! } else { 0 }
+		a.stop()
+		b.stop()
+		assert kept, '${backend}, only drained ${only_drain}: server A removed the socket file of server B'
+		assert served == 4, '${backend}, only drained ${only_drain}: server B answered ${served} of 4'
+		assert !os.exists(path), '${backend}: server B left its socket file'
+	}
+}
+
+fn test_epoll_rolling_restart() ! {
+	check_rolling_restart(.epoll)!
+}
+
+fn test_iouring_rolling_restart() ! {
+	if vtest.iouring_ready()! {
+		check_rolling_restart(.io_uring)!
+	}
+}
+
+fn test_poll_rolling_restart() ! {
+	$if vanilla_poll ? {
+		check_rolling_restart(.poll)!
+	}
+}
+
+// The program closed A's listener, so its inode is free, and the file system may
+// give it to B's socket file (ext4 does): the inode alone does not tell them
+// apart.
+fn test_a_lost_listener_leaves_the_next_servers_path() ! {
+	path := lo_path('lost', true)
+	a := server.new_server(server.ServerConfig{
+		unix_socket_path: path
+		workers:          1
+		handler:          lo_handler_a
+	})!
+	C.close(a.socket_fd)
+	mut b := vtest.start(server.ServerConfig{
+		unix_socket_path: path
+		workers:          1
+		handler:          lo_handler_b
+	})!
+	a.drain(0)
+	kept := os.exists(path)
+	b.stop()
+	assert kept, 'server A removed the socket file of server B'
+}
+
 fn check_second_drain_leaves_number_alone(backend server.IOBackend) ! {
 	check_second_drain_on(backend, false)!
 	check_second_drain_on(backend, true)!
@@ -491,5 +563,39 @@ fn test_iouring_stopped_server_takes_no_connection_of_the_next() ! {
 fn test_poll_stopped_server_takes_no_connection_of_the_next() ! {
 	$if vanilla_poll ? {
 		check_stopped_server_takes_no_connection_of_the_next(.poll)!
+	}
+}
+
+// Another server's listener takes the number of A's, which A's worker polls and
+// accepts on: once A is drained it leaves it alone. Nobody else accepts there, so
+// an answer would be A's.
+fn test_poll_drained_server_leaves_the_listener_that_took_the_number() ! {
+	$if vanilla_poll ? {
+		config := server.ServerConfig{
+			io_multiplexing: .poll
+			port:            0
+			workers:         1
+			handler:         lo_handler_a
+		}
+		mut a := vtest.start(config)!
+		b := server.new_server(config)!
+		lfd := a.server_ref().socket_fd
+		own := transport.dial_tcp('127.0.0.1', a.port())!
+		for _ in 0 .. 2 {
+			// The second time the worker polls B's listener from then on.
+			assert testkit.fd_write_all(own, lo_req, 2000)
+			assert testkit.fd_read_until(own, 'A', 2000).ends_with('A')
+			assert C.dup2(b.socket_fd, lfd) == lfd
+		}
+		time.sleep(20 * time.millisecond)
+		a.server_ref().drain(0)
+		client := transport.dial_tcp('127.0.0.1', b.port)!
+		assert testkit.fd_write_all(client, lo_req, 2000)
+		got := testkit.fd_read_until(client, 'A', 200)
+		a.stop()
+		for fd in [client, own, lfd, b.socket_fd] {
+			C.close(fd)
+		}
+		assert got == '', 'the drained server answered: ${got}'
 	}
 }

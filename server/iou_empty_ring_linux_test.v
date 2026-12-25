@@ -4,6 +4,7 @@ module server
 import core
 import io_uring
 import os
+import socket
 
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.close(fd int) int
@@ -24,9 +25,9 @@ fn test_no_recv_is_posted_once_the_ring_is_empty() {
 		mut env := &IouEnv{
 			worker:  w
 			life:    &IouLife{
-				stop:           &core.Counter{}
-				drain:          &core.Counter{}
-				listener_state: &core.Counter{}
+				stop:      &core.Counter{}
+				drain:     &core.Counter{}
+				listeners: &socket.Listeners{}
 			}
 			watches: []IouWatchEntry{len: 64}
 		}

@@ -119,7 +119,10 @@ pub enum WakeReason {
 //                  The server owns it: everything appended during one
 //                  readiness event goes out in a single send and the buffer is
 //                  reused across requests — never free or keep it.
-//   client_fd    — the served client connection's fd
+//   client_fd    — the served client connection's fd. Over HTTP/2 several
+//                  requests of one connection run at once: what belongs to a
+//                  request goes in its watch_payload, never in a table under
+//                  client_fd or event_loop.conn_id()
 //   worker_state — the value ServerConfig.make_state returned on THIS worker
 //                  thread (nil when no make_state is configured). The server
 //                  never inspects it, so `unsafe { &MyState(worker_state) }`
@@ -297,6 +300,12 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // close, and the continuation still runs once the file is ready, though the
 // number is closed or another file's by then, unless this worker has given it
 // to a client meanwhile, or to a watch that is not persistent.
+// Requests that share the fd run in the order they parked. On the epoll workers
+// it is watched for what the first of them waits for, and the interest of one
+// behind counts once its turn comes (core/stream_watch.v has the rule). The other
+// workers still watch it for what the last one asked for, so a request that waits
+// for .writable may never run there once one behind it waits for .readable
+// (vanilla#445).
 // On the epoll and io_uring workers a request that shares the fd with others
 // keeps its turn even if its continuation suspends without watching anything.
 // Once the peer has closed, the fd is ready for good: a continuation that reads
@@ -435,8 +444,15 @@ pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInte
 		timeout_ms:   0
 		conn_hooks:   unsafe { nil }
 	}
-	bg.register(mut bg, fd, interest, continuation, watch_payload)
+	call_register(event_loop.register, mut bg, fd, interest, continuation, watch_payload)
 	return bg.last_watched == fd
+}
+
+// call_register calls the loop's register through a parameter: called from the
+// field, V copies the caller's local loop to the heap (vlang/v#34103).
+@[inline]
+fn call_register(register RegisterFn, mut event_loop EventLoop, fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
+	register(mut event_loop, fd, interest, continuation, watch_payload)
 }
 
 // reject_register is the EventLoop.register stub where nothing can be watched

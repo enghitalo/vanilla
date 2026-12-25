@@ -154,14 +154,28 @@ from a handler that takes the preface over, as this one does.
   ([BEST_PRACTICES §5](../../docs/BEST_PRACTICES.md#5-side-effects-go-through-the-async-runtime--pools-off-the-hot-path)).
   Over HTTP/1.1 the engine parks the request. Over HTTP/2 the bridge passes a
   capture `EventLoop` whose `capture_register` records the watch instead of
-  arming it; `bridge_park` re-arms it on the real loop with `bridge_wake` as
-  the continuation, and `bridge_wake` re-frames the finished response for the
-  stream that parked. The parked stream's state (its id, the app's
-  continuation and payload, the response so far in `park_res`) lives in the
-  connection's `BridgeState`, which is the watch payload: parking and resuming
-  allocate nothing. Other streams keep being served meanwhile. One parked
-  stream per connection: a second one is refused with `RST_STREAM`
-  (`REFUSED_STREAM`) so the client retries.
+  arming it, and then makes the wait itself, with `event_loop.watch_fd_stream`
+  ([stream_wait.v](src/stream_wait.v)): the stream waits, and the connection
+  goes on with the others. Every stream may wait at once. `bridge_wake` is their
+  continuation: it runs the application's, and answers the stream when that is
+  done. A stream's wait (`StreamWait`: the stream's id, the application's
+  continuation and payload, the response so far) comes from the worker's pool:
+  waiting and resuming allocate nothing.
+  - An application behind the bridge is written as for HTTP/1.1. The
+    differences are listed at the top of [stream_wait.v](src/stream_wait.v).
+    The one to know: several requests of one connection run at once, so what
+    belongs to a request goes in its `watch_payload`, never in a table under
+    `client_fd` or `event_loop.conn_id()`.
+  - A response goes out when it is complete: no server-sent events over HTTP/2
+    here. A stream that writes without end is reset when 8 MiB wait on its
+    connection.
+  - A reply due on a fd the application owns (a pooled database connection,
+    `watch_fd_persistent`) is consumed in its turn even when its stream was
+    reset meanwhile, or its client left: it never reaches the next request on
+    that fd. With 128 replies due, a connection's new requests get
+    `REFUSED_STREAM` until one comes.
+  - Epoll and kqueue have such waits. On IOCP a stream that parks is reset
+    (`INTERNAL_ERROR`).
 - **Pooled connection state.** Under `-gc none` nothing is freed, so state
   allocated for each connection would grow the process with every client that
   comes and goes. `make_state` gives each worker a pool (`Worker`): the
@@ -191,13 +205,11 @@ from a handler that takes the preface over, as this one does.
   ceiling: a client that tries can bring it to about 32 MiB.
 - **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
   naming the last stream the server will answer (RFC 9113 §6.8). The open
-  streams finish, a parked one included, and the connection closes after them;
-  a stream the client opened before it read the GOAWAY is refused, so it can
-  be retried elsewhere. `Server.shutdown()` itself waits for running handlers
-  and parked streams, not for a response the client's flow-control window
-  still holds back, nor for a request body still arriving: a process that
-  exits right after it can cut those short
-  ([#141](https://github.com/enghitalo/vanilla/issues/141)).
+  streams finish, those that wait included, and the connection closes after
+  them; a stream the client opened before it read the GOAWAY is refused, so it
+  can be retried elsewhere. On epoll and kqueue `Server.shutdown()` waits, up to
+  its grace, until each connection has answered its streams, a response the
+  client's window still holds back and a request body still arriving included.
 - **Static parts are consts.** The HTTP/1.1 responses are `const`s; the echo
   head is framed with `core.append_str` and `write_int` (a `strconv.write_dec`
   into a stack scratch) ([BEST_PRACTICES §3b](../../docs/BEST_PRACTICES.md#3b-dynamic-responses--append-parts-straight-into-out)).
@@ -214,16 +226,19 @@ without exercising it. [main_test.v](src/main_test.v) runs without sockets:
 the HTTP/1.1 routes, the GOAWAY for a non-HTTP/1.x version, the 501 when no
 worker can take over, and the whole bridge driven as a bare `ConnHandler`
 (GET, POST with a body, a peer GOAWAY that keeps the connection serving, a
-stream that parks and resumes, a second parker refused with `RST_STREAM`, a
-partial frame), and checks that parking and resuming a stream allocate
-nothing (`bridge_park` and `bridge_wake` driven directly, 20k times), and
-that a shutdown lets a parked stream finish.
+stream that parks and resumes, one that cannot wait, a wait that outlives its
+connection, a partial frame), and checks that parking and resuming a stream
+allocate nothing, and that a shutdown lets a parked stream finish.
 [server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real
 server (epoll on Linux, kqueue on macOS, IOCP on Windows) through `vtest`: the
 preface, requests and a PING on one connection, HTTP/1.1 on another connection
 to the same port, and (not on Windows) `/slow` over both protocols, with `/` on
-another stream not waiting behind the parked one, and a graceful shutdown while
-`/slow` waits.
+another stream not waiting behind the parked one, `/slow` on 3 and on 128
+streams at once, and a graceful shutdown while streams wait.
+[shared_fd_end_to_end_test.v](src/shared_fd_end_to_end_test.v) runs an
+application whose requests share one fd, as those of a pooled database
+connection do: streams reset, timed out and answered early, and clients that
+leave, with every reply still reaching its own request.
 [churn_test.v](src/churn_test.v) opens and closes 2000 connections and checks
 that the heap does not grow; it measures only on Linux in a `-gc none` build
 (`v -gc none -cc gcc test examples/http2_cleartext/src`).

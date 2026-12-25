@@ -362,9 +362,10 @@ cancel the members still open (fire a timer now, `shutdown(2)` a socket)
 rather than closing the aggregator: the tombstone stays on its number until
 the run that closes the last member, and that run closes the aggregator too.
 [examples/async_fan_out](../examples/async_fan_out/) does all of this with
-per-worker groups and no allocation. Several watches armed for one connection
-by the engine itself is a different design:
-[vanilla#141](https://github.com/enghitalo/vanilla/issues/141).
+per-worker groups and no allocation. Several waits of one taken-over
+connection, each with a continuation of its own, are another matter:
+`event_loop.watch_fd_stream` (`core/stream_watch.v`), which is how the streams
+of an HTTP/2 connection wait.
 
 **Bound every park.** A parked request has no read, write or idle deadline:
 it waits as long as its fd does, so a database or upstream that stops
