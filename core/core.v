@@ -99,12 +99,13 @@ pub type WakeFn = fn (mut response []u8, ready_fd int, ready_fd_error bool, watc
 // event_loop.timed_out()). One notion for every backend wake-up, so later
 // reasons extend this enum instead of adding a second continuation type.
 pub enum WakeReason {
-	ready    // the watched fd is ready, or failed (ready_fd_error)
-	timeout  // the watch's deadline passed before the fd was ready; or, for a wake fn, its wake_after timer
-	posted   // a wake fn: a post reached the connection's ConnHandle (post_tag, post_data)
-	closed   // a wake fn's last call: the connection is gone, `response` is scratch
-	shutdown // a wake fn: Server.shutdown() was called
-	orphaned // a tombstone's run: the fd is ready, or failed, but no request waits for this reply and `response` is discarded (EventLoop.orphaned)
+	ready     // the watched fd is ready, or failed (ready_fd_error)
+	timeout   // the watch's deadline passed before the fd was ready; or, for a wake fn, its wake_after timer
+	posted    // a wake fn: a post reached the connection's ConnHandle (post_tag, post_data)
+	closed    // a wake fn's last call: the connection is gone, `response` is scratch
+	shutdown  // a wake fn: Server.shutdown() was called
+	orphaned  // a tombstone's run: the fd is ready, or failed, but no request waits for this reply and `response` is discarded (EventLoop.orphaned)
+	cancelled // the last call of a watch_fd_stream wait that ended before its fd was ready: no fd, `response` is discarded (stream_watch.v)
 }
 
 // Handler is THE request handler contract — one signature for every use case:
@@ -159,6 +160,8 @@ pub type RegisterFn = fn (mut event_loop EventLoop, ext_fd int, interest WatchIn
 //   event_loop.watch_fd_background(fd, .readable, continuation, watch_payload)
 //   event_loop.subscribe(wake_fn, sub_state) // server push (conn_handle.v)
 //   event_loop.wake_after(ms)
+//   event_loop.watch_fd_stream(fd, .readable, continuation, watch_payload) // a taken-over connection waits and goes on reading (stream_watch.v)
+//   event_loop.cancel_stream(watch_payload)
 //   event_loop.reason() / post_tag() / post_data() // in a wake fn
 //   event_loop.conn_id() // which connection: never reused, 0 = unknown
 //
@@ -192,13 +195,13 @@ pub mut:
 	// reason: plumbing, why the backend is running the current continuation.
 	reason   WakeReason
 	register RegisterFn = unsafe { nil }
-	// Subscriptions (conn_handle.v): the backend's hooks (nil = none here),
-	// and the post a wake fn is delivering (.posted).
-	subscribe_hook  SubscribeFn = unsafe { nil }
-	wake_after_hook WakeAfterFn = unsafe { nil }
-	post_tag        u64
-	post_ptr        voidptr
-	post_len        int
+	// conn_hooks: plumbing, what the backend does for a taken-over connection
+	// (conn_handle.v; nil = nothing here). post_*: the post a wake fn is
+	// delivering (.posted).
+	conn_hooks &ConnHooks = unsafe { nil }
+	post_tag   u64
+	post_ptr   voidptr
+	post_len   int
 	// conn_id: plumbing, the identity of the connection the call serves
 	// (conn_id()); 0 = none, or the backend does not track it.
 	conn_id u64
@@ -416,12 +419,11 @@ pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInte
 	}
 	mut bg := EventLoop{
 		...event_loop
-		client_fd:       -1
-		last_watched:    -1
-		persistent:      false
-		timeout_ms:      0
-		subscribe_hook:  unsafe { nil }
-		wake_after_hook: unsafe { nil }
+		client_fd:    -1
+		last_watched: -1
+		persistent:   false
+		timeout_ms:   0
+		conn_hooks:   unsafe { nil }
 	}
 	bg.register(mut bg, fd, interest, continuation, watch_payload)
 	return bg.last_watched == fd

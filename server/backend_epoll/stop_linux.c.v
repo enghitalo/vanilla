@@ -45,8 +45,8 @@ pub fn signal_stop(stop &core.Counter) {
 }
 
 // end_worker is a worker's last step, on its own thread: its connections are
-// closed, whatever they were doing, its subscriptions get their .closed, its
-// clientless watch_fd watches end, and on_worker_stop runs. A caller-owned fd
+// closed, whatever they were doing, its watch_fd_stream waits get .cancelled
+// and its subscriptions their .closed, its clientless watch_fd watches end, and on_worker_stop runs. A caller-owned fd
 // (watch_fd_persistent) stays open: on_worker_stop closes it.
 @[direct_array_access; manualfree]
 fn end_worker(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr, on_worker_stop core.WorkerStopFn) {
@@ -54,6 +54,9 @@ fn end_worker(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &co
 		// What subscribed since .shutdown was delivered is due one: its wake
 		// may be behind the stop.
 		on_mailbox_wake(mut reactor, epoll_fd, limits, counter, active_conns, mut st, state)
+	}
+	if reactor.armed {
+		cancel_all_waits(mut reactor, epoll_fd, mut st)
 	}
 	for fd in 0 .. st.conns.len {
 		if unsafe { st.conns[fd] != nil } {
@@ -78,6 +81,7 @@ fn end_worker(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &co
 		for cs in st.free_conns {
 			cs.read_buf.free()
 			cs.write_buf.free()
+			cs.streams.free()
 			free(cs)
 		}
 		st.free_conns.free()

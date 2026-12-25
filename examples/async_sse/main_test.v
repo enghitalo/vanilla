@@ -51,9 +51,11 @@ fn record_wake_after(mut el core.EventLoop, ms int) bool {
 
 fn recording_loop(r &Recorded) core.EventLoop {
 	return core.EventLoop{
-		reactor:         voidptr(r)
-		subscribe_hook:  record_subscribe
-		wake_after_hook: record_wake_after
+		reactor:    voidptr(r)
+		conn_hooks: &core.ConnHooks{
+			subscribe:  record_subscribe
+			wake_after: record_wake_after
+		}
 	}
 }
 

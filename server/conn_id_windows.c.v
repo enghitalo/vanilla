@@ -35,17 +35,21 @@ fn (mut w WinWorker) take_conn_id() u64 {
 	return id
 }
 
+const win_conn_hooks = core.ConnHooks{
+	subscribe:  win_subscribe_conn
+	wake_after: win_wake_after_conn
+}
+
 // conn_loop is the EventLoop a handler, ConnHandler, continuation or wake fn
 // of connection fd runs with. loop_fd is the worker's completion port.
 @[inline]
 fn (mut w WinWorker) conn_loop(fd int, cs &WinConn) core.EventLoop {
 	return core.EventLoop{
-		client_fd:       fd
-		loop_fd:         int(u64(w.port))
-		reactor:         unsafe { voidptr(w) }
-		register:        iocp_async_register
-		subscribe_hook:  win_subscribe_conn
-		wake_after_hook: win_wake_after_conn
-		conn_id:         cs.conn_id
+		client_fd:  fd
+		loop_fd:    int(u64(w.port))
+		reactor:    unsafe { voidptr(w) }
+		register:   iocp_async_register
+		conn_hooks: unsafe { &win_conn_hooks }
+		conn_id:    cs.conn_id
 	}
 }

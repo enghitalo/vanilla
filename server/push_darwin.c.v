@@ -79,7 +79,7 @@ fn (mut w KqWorker) init_push(mbox voidptr, push_watermark int) bool {
 }
 
 // kq_subscribe_conn is core.EventLoop.subscribe on this worker
-// (subscribe_hook).
+// (core.ConnHooks).
 @[direct_array_access]
 fn kq_subscribe_conn(mut el core.EventLoop, wake_fn core.WakeFn, sub_state voidptr) core.ConnHandle {
 	mut w := unsafe { &KqWorker(el.reactor) }

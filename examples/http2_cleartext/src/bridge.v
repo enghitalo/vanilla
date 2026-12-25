@@ -120,7 +120,8 @@ fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 	match event_loop.reason() {
 		.shutdown {
 			bridge.conn.goaway(mut out, .no_error)
-			return if bridge.finished() { core.Step.close } else { core.Step.done }
+			// .suspend: the drain waits for the streams still open (epoll).
+			return if bridge.finished() { core.Step.close } else { core.Step.suspend }
 		}
 		.closed {
 			// A stream parked, or timed out, on a caller-owned fd that others

@@ -97,6 +97,8 @@ const ta_count_head = 'HTTP/1.1 200 OK\r\nContent-Length: '
 // The body of GET /close: far more than one write of a 4 KiB send buffer.
 const ta_close_len = 512 * 1024
 const ta_close_head = 'HTTP/1.1 200 OK\r\nContent-Length: 524288\r\nConnection: close\r\n\r\n'
+// The answer to `wait` (ta_lines).
+const ta_woke_len = 40_000
 // An upload large enough to be streamed (backend_epoll's sm_stream_body_above
 // is 1 MiB) rather than buffered.
 const ta_upload_len = 3 * 1024 * 1024
@@ -459,7 +461,8 @@ fn ta_hang_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 }
 
 // ta_lines is the taken-over protocol: `ping` -> `pong`, `close` closes,
-// anything else is echoed.
+// `wait` waits on a pipe that the test writes (ta.wait_w) without parking the
+// connection, anything else is echoed.
 fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker_state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
 	mut consumed := 0
 	for {
@@ -477,6 +480,13 @@ fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 		} else if line.len == 5 && ta_prefix(line, 'close') {
 			core.append_str(mut out, 'bye\n')
 			return consumed, core.Step.close
+		} else if line.len == 4 && ta_prefix(line, 'wait') {
+			mut fds := [2]i32{}
+			C.pipe(&fds[0])
+			mut s := unsafe { ta }
+			stdatomic.store_i64(&s.wait_w, i64(fds[1]))
+			ok := event_loop.watch_fd_stream(int(fds[0]), .readable, ta_stream_done, voidptr(ta))
+			core.append_str(mut out, if ok { 'waiting\n' } else { 'refused\n' })
 		} else {
 			core.append_str(mut out, 'echo:')
 			unsafe { out.push_many(line.data, line.len) }
@@ -484,6 +494,18 @@ fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 		}
 	}
 	return consumed, core.Step.done
+}
+
+// ta_stream_done answers a `wait`, with more than one TLS record.
+fn ta_stream_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	if event_loop.reason() == .ready {
+		C.close(ready_fd)
+		for _ in 0 .. ta_woke_len - 1 {
+			out << `w`
+		}
+		out << `\n`
+	}
+	return .done
 }
 
 // ta_wake is the subscription's wake fn: a post's data goes out as a line.
@@ -1123,6 +1145,31 @@ fn check_tls_takeover_and_push(backend server.IOBackend) ! {
 	}
 }
 
+// A taken-over connection over TLS goes on reading while a wait of its own is
+// open (watch_fd_stream), and the answer goes out when the fd is ready: with
+// the connection idle, and with the client's next line already on its way.
+fn check_tls_wait_does_not_park(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_dial(h.port())!
+		c.write_string('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+		ta_read_n(mut c, ta_101.len + 'sub\n'.len)
+		mut s := unsafe { ta }
+		for _ in 0 .. 2 {
+			c.write_string('wait\nping\n')!
+			got := ta_read_n(mut c, 'waiting\npong\n'.len)
+			assert got == 'waiting\npong\n', 'ktls=${ktls}: got ${got}'
+			C.close(int(stdatomic.load_i64(&s.wait_w)))
+			woke := ta_read_n(mut c, ta_woke_len)
+			assert woke == 'w'.repeat(ta_woke_len - 1) + '\n', 'ktls=${ktls}: got ${woke.len} bytes'
+		}
+		c.write_string('wait\nclose\n')!
+		assert ta_read_until_close(mut c) == 'waiting\nbye\n'
+		C.close(int(stdatomic.load_i64(&s.wait_w)))
+		h.stop()
+	}
+}
+
 // A taken-over, subscribed client that leaves (a close_notify, then the FIN)
 // is noticed at once: over TLS the end of the stream is the session's, which
 // the socket reports as data. Its subscription gets .closed once and its
@@ -1546,6 +1593,12 @@ fn test_epoll_tls_on_worker_start_timer_ticks() ! {
 fn test_epoll_tls_takeover_and_push() ! {
 	$if linux {
 		check_tls_takeover_and_push(.epoll)!
+	}
+}
+
+fn test_epoll_tls_wait_does_not_park() ! {
+	$if linux {
+		check_tls_wait_does_not_park(.epoll)!
 	}
 }
 

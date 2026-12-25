@@ -14,7 +14,11 @@ module core
 //   .timeout  — the timer armed with event_loop.wake_after(ms) expired;
 //   .shutdown — Server.shutdown() was called (also for a connection that
 //               subscribes afterwards): say goodbye, e.g. a WebSocket close
-//               1001, and return .close;
+//               1001, and return .close; or .suspend, when something is
+//               still to be done before the connection may close (HTTP/2
+//               streams still open, the peer's close frame still to come):
+//               it then counts as in flight until it closes, so the drain
+//               waits for it, up to its grace (epoll);
 //   .closed   — the LAST call: the connection is gone, for whatever reason
 //               (peer, error, timeout, pending-write cap, shutdown). `response`
 //               is scratch; event_loop.conn_id() still names the connection.
@@ -26,10 +30,12 @@ module core
 // It appends to `response` (the connection's write buffer, as a ConnHandler
 // does) and returns .done (keep going) or .close (what was appended is sent,
 // then the connection closes; meanwhile it reads nothing more). A wake fn
-// does not park: .suspend counts as .done and any watch it armed is torn
-// down. While subscribed, the connection keeps reading client bytes: waiting
-// for application events does not need a watch, so a subscription neither
-// parks the connection nor holds Server.shutdown(grace).
+// does not park: .suspend counts as .done, but for .shutdown, and any watch it
+// armed is torn down (watch_fd_stream is no park, and stays). While subscribed,
+// the connection keeps reading client bytes: waiting for application events
+// does not need a watch, so a subscription neither parks the connection nor
+// holds Server.shutdown(grace), unless its wake fn asks for that (.shutdown,
+// above).
 //
 // The wake fn reuses WakeFn, with the reason, tag and data read through the
 // event loop, rather than a second continuation type: the same helpers serve
@@ -102,6 +108,17 @@ pub type SubscribeFn = fn (mut event_loop EventLoop, wake_fn WakeFn, sub_state v
 
 pub type WakeAfterFn = fn (mut event_loop EventLoop, ms int) bool
 
+// ConnHooks is what a backend does for a taken-over connection besides reading
+// and writing: one constant per backend, so that an EventLoop, which is made
+// for every request, holds one pointer to it (EventLoop.conn_hooks). A nil
+// hook: this backend does not have it.
+pub struct ConnHooks {
+pub:
+	subscribe  SubscribeFn   = unsafe { nil } // EventLoop.subscribe
+	wake_after WakeAfterFn   = unsafe { nil } // EventLoop.wake_after
+	watch      StreamWatchFn = unsafe { nil } // EventLoop.watch_fd_stream, cancel_stream (stream_watch.v)
+}
+
 // subscribe registers `wake_fn` on the current connection (see the top of
 // this file) and returns its handle. Call it from the upgrade handler right
 // after core.queue_takeover, or later from the connection's ConnHandler or
@@ -112,10 +129,11 @@ pub type WakeAfterFn = fn (mut event_loop EventLoop, ms int) bool
 // state (same handle).
 // Returns the nil handle where subscriptions are not supported.
 pub fn (mut event_loop EventLoop) subscribe(wake_fn WakeFn, sub_state voidptr) ConnHandle {
-	if event_loop.subscribe_hook == unsafe { nil } || wake_fn == unsafe { nil } {
+	if event_loop.conn_hooks == unsafe { nil }
+		|| event_loop.conn_hooks.subscribe == unsafe { nil } || wake_fn == unsafe { nil } {
 		return ConnHandle{}
 	}
-	return event_loop.subscribe_hook(mut event_loop, wake_fn, sub_state)
+	return event_loop.conn_hooks.subscribe(mut event_loop, wake_fn, sub_state)
 }
 
 // wake_after arms a one-shot timer on the current, subscribed connection: in
@@ -124,10 +142,11 @@ pub fn (mut event_loop EventLoop) subscribe(wake_fn WakeFn, sub_state voidptr) C
 // cancels it. It needs no Limits timeout. False when the connection has no
 // subscription or the backend has no timers.
 pub fn (mut event_loop EventLoop) wake_after(ms int) bool {
-	if event_loop.wake_after_hook == unsafe { nil } {
+	if event_loop.conn_hooks == unsafe { nil }
+		|| event_loop.conn_hooks.wake_after == unsafe { nil } {
 		return false
 	}
-	return event_loop.wake_after_hook(mut event_loop, ms)
+	return event_loop.conn_hooks.wake_after(mut event_loop, ms)
 }
 
 // reason is why the running continuation or wake fn was called.

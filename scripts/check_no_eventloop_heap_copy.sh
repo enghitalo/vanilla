@@ -22,6 +22,8 @@
 #     here. A renamed or removed function fails too: update the list.
 #   - negative: no `memdup` of a core.EventLoop (or WatchCapture) anywhere,
 #     to name the functions outside the list.
+#     Nor of a ParkSlot, which a wait puts in its fd's queue: array.insert
+#     copies its argument to the heap.
 #
 # Uses `v` from PATH, or $V. Run from the repo root. Exits non-zero on a copy,
 # on a missing declaration, or when the C cannot be generated or read.
@@ -43,6 +45,8 @@ eventloop_locals=(
     backend_epoll__on_watch_ready:event_loop
     backend_epoll__on_watch_ready:bg_loop
     backend_epoll__run_tombstone:dead_loop
+    backend_epoll__call_wait:el
+    backend_epoll__run_dead_wait:el
     backend_epoll__start_body_drain:event_loop
     server__iou_drain_requests:event_loop
     server__iou_start_body_drain:event_loop
@@ -158,12 +162,12 @@ no_memdup() {
 
 gen simple
 by_value simple core__EventLoop "${eventloop_locals[@]}"
-no_memdup simple 'core__EventLoop'
+no_memdup simple 'core__EventLoop|backend_epoll__ParkSlot'
 
 gen http2_cleartext
 by_value http2_cleartext core__EventLoop "${eventloop_locals[@]}"
 by_value http2_cleartext main__WatchCapture bridge_wake:capture
-no_memdup http2_cleartext 'core__EventLoop|main__WatchCapture'
+no_memdup http2_cleartext 'core__EventLoop|backend_epoll__ParkSlot|main__WatchCapture'
 
 gen simple macos
 by_value simple_macos core__EventLoop "${kqueue_locals[@]}"

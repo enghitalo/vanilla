@@ -179,6 +179,9 @@ mut:
 	// fin: an event said that the client's FIN is in (EPOLLRDHUP). No other
 	// event will: a request that parks after it asks here (fin_while_parked).
 	fin bool
+	// drain_waits: its wake fn answered .shutdown with .suspend, so it holds a
+	// count of the worker's in-flight counter until it closes (deliver_wake).
+	drain_waits bool
 	// The conn-mode seam (issue #136): nil (the default) means the HTTP/1.1
 	// state machine drives this connection — the hot path pays exactly one
 	// predictable nil-check in handle_readable. Set (via core.queue_takeover
@@ -222,6 +225,9 @@ mut:
 	wake_fn    core.WakeFn = unsafe { nil }
 	sub_state  voidptr
 	wake_timer int = -1
+	// Its open watch_fd_stream waits (stream_watch_linux.c.v), in no order. The
+	// buffer stays with the state for its next connection.
+	streams []StreamWait
 	// TLS only (tls_conn_linux.c.v): the length a userspace write that
 	// returned WANT_WRITE must be retried with (0 = none pending), and the
 	// session (zero for a plain connection, and until a TLS connection's
@@ -847,6 +853,9 @@ fn begin_close(mut st PlainState, mut cs ConnState) {
 // closing on return: callers must not touch it.
 @[noinline]
 fn flush_then_close(epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
+	if cs.streams.len > 0 {
+		end_waits(mut st.reactor, epoll_fd, fd, mut cs) // nothing may follow what is appended
+	}
 	begin_close(mut st, mut cs)
 	flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 }
@@ -1122,6 +1131,13 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 				detach_rejected_watch(mut st.reactor, epoll_fd, cs.awaiting_fd, fd)
 			}
 			unpark_conn(mut st, mut cs) // releases a parked request's in-flight count
+			if cs.streams.len > 0 {
+				end_waits(mut st.reactor, epoll_fd, fd, mut cs) // their last calls come before .closed
+			}
+			if cs.drain_waits {
+				cs.drain_waits = false
+				stdatomic.add_i64(&st.inflight.n, -1)
+			}
 			if cs.wake_fn != unsafe { nil } {
 				// A subscription ends with the connection: its wake fn gets
 				// .closed once, at the end of this loop iteration
