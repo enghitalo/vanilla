@@ -216,18 +216,18 @@ fn test_dead_run_refuses_its_client_number() {
 		register:  register_watch
 	}
 	w.watch_fd(n, .writable, noop_cont, unsafe { nil })
-	assert w.last_watched == -1 && r.dead_refused
-	r.dead_refused = false
+	assert w.last_watched == -1 && r.refused
+	r.refused = false
 	w.watch_fd_persistent(n, .writable, noop_cont, unsafe { nil })
-	assert w.last_watched == -1 && r.dead_refused
+	assert w.last_watched == -1 && r.refused
 	// Held by the run, no longer a connection: refused as well.
 	unsafe {
 		st.conns[n] = nil
 	}
 	r.dead_held = true
-	r.dead_refused = false
+	r.refused = false
 	w.watch_fd_persistent(n, .writable, noop_cont, unsafe { nil })
-	assert w.last_watched == -1 && r.dead_refused
+	assert w.last_watched == -1 && r.refused
 	assert n >= r.watches.len || !r.watches[n].active
 	assert epoll_events_of(ep, n) == registered
 }
@@ -260,7 +260,7 @@ fn test_dead_run_steps_to_a_pooled_fd_on_its_client_number() {
 		register:  register_watch
 	}
 	w.watch_fd_persistent(m, .readable, noop_cont, voidptr(u64(5)))
-	assert w.last_watched == m && !r.dead_refused
+	assert w.last_watched == m && !r.refused
 	assert r.watches[m].active && r.watches[m].queue.len == 1
 	assert r.watches[m].queue[0].dead && r.watches[m].queue[0].udata == voidptr(u64(5))
 	assert epoll_events_of(ep, m) != 0

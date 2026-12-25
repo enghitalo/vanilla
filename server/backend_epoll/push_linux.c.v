@@ -145,11 +145,26 @@ fn wake_after_conn(mut el core.EventLoop, ms int) bool {
 // post's tag and data view, .timeout, .shutdown) and carries out its step:
 //   .close  — what it appended goes out, then the connection closes
 //             (flush_then_close, as for any other .close);
-//   else    — over the push watermark the connection is closed (a subscriber
-//             that does not read); otherwise what was appended is flushed,
-//             unless a flush is already parked on EPOLLOUT, which sends it.
+//   else    — over the push watermark (pending_own) the connection is closed
+//             (a subscriber that does not read); otherwise what was appended
+//             is flushed, unless a flush is already parked on EPOLLOUT, which
+//             sends it.
 // Skipped (false) for a connection that is closing (close_after_flush) or not
 // taken over (a subscription whose takeover never happened).
+//
+// A wake fn is the only app code that runs while its own connection is parked
+// (resumes unpark first; handlers and ConnHandlers run unparked), so its watch
+// calls are the only ones that can end that park under it:
+//   • it closed the fd the connection is parked on, and gives the number,
+//     another file's now, to a clientless watch: the runtime closes whoever
+//     was parked on the old file (retire_stale), this connection included.
+//     Nothing of it is touched after that (wake_closed_conn, #416);
+//   • its watches left the park without one (it watched the park's fd, then
+//     another, which ends the first; or its re-arm was refused): nothing would
+//     resume the connection, so it ends as for .close. This looks at the
+//     watch entry, not at the epoll set: a wake fn that closes the park's fd
+//     and does not watch the number again leaves the connection parked on a
+//     closed file until its client leaves or its park deadline passes.
 fn deliver_wake(mut reactor Reactor, epoll_fd int, fd int, reason core.WakeReason, tag u64, data voidptr, data_len int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, mut cs ConnState, state voidptr) bool {
 	if cs.wake_fn == unsafe { nil } || cs.takeover == unsafe { nil } || cs.close_after_flush {
 		return false
@@ -167,17 +182,30 @@ fn deliver_wake(mut reactor Reactor, epoll_fd int, fd int, reason core.WakeReaso
 	core.set_queue_file_allowed(false) // no file from a wake fn: it writes its bytes
 	step := call_wake(cs.wake_fn, mut cs.write_buf, fd, false, cs.sub_state, state, mut el)
 	core.set_queue_file_allowed(true)
+	if _ := core.take_queued_takeover() {
+	}
+	if unsafe { voidptr(st.conns[fd]) != voidptr(cs) } {
+		// A watch of the wake fn closed the connection. (No other state can be
+		// in the slot: only the worker loop makes one.)
+		wake_closed_conn(mut reactor, epoll_fd, fd, mut cs, el.last_watched)
+		return true
+	}
 	if el.last_watched >= 0 && el.last_watched != cs.awaiting_fd {
 		// A wake fn does not park: tear down a watch it armed.
 		detach_rejected_watch(mut reactor, epoll_fd, el.last_watched, fd)
 	}
-	if _ := core.take_queued_takeover() {
+	mut ending := step == .close
+	if cs.awaiting_fd >= 0 && !reactor.holds_watch(cs.awaiting_fd, fd) {
+		// Unparked first, so that the close leaves the number alone: it may be
+		// another watch's by now.
+		unpark_conn(mut st, mut cs)
+		ending = true
 	}
-	if step == .close {
+	if ending {
 		flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 		return true
 	}
-	if cs.write_buf.len - cs.write_off > st.push_watermark {
+	if pending_own(cs) > st.push_watermark {
 		close_conn(epoll_fd, fd, active_conns, mut st) // not reading: no point flushing
 		return true
 	}
@@ -185,6 +213,37 @@ fn deliver_wake(mut reactor Reactor, epoll_fd int, fd int, reason core.WakeReaso
 		flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 	}
 	return true
+}
+
+// wake_closed_conn is deliver_wake's end when a watch of the wake fn closed
+// the connection it ran for. close_conn has done everything a close does, so
+// the connection is not closed, flushed or counted again. What is left is what
+// the wake fn did with a state that is in the pool by then: a watch it armed
+// in the connection's name ends, and the bytes it appended go, or the next
+// connection to take the state would send them to its own client. Its fd number
+// is not touched: it may be another connection's already, on this worker or on
+// another. Out of line: only an app that closes a watched fd gets here.
+@[noinline]
+fn wake_closed_conn(mut reactor Reactor, epoll_fd int, fd int, mut cs ConnState, armed int) {
+	if armed == fd {
+		// A watch on its own number: only the record goes, never the fd. If it is
+		// still registered, its first event finds no watch and the loop detaches it.
+		reactor.reactor_clear(fd)
+	} else if armed >= 0 && reactor.holds_watch(armed, fd) {
+		// Not when the number is another watch's by now: the background one that
+		// closed the connection, made after a re-arm of the park.
+		detach_rejected_watch(mut reactor, epoll_fd, armed, fd)
+	}
+	unsafe {
+		cs.write_buf.len = 0
+	}
+}
+
+// holds_watch reports whether connection fd still has a live watch on ext_fd,
+// the fd it is parked on: the single one there, or a slot in its queue.
+@[direct_array_access]
+fn (r &Reactor) holds_watch(ext_fd int, fd int) bool {
+	return ext_fd < r.watches.len && r.watches[ext_fd].active && r.waits_on(ext_fd, fd)
 }
 
 // drain_mailbox delivers up to mailbox_drain_max posts, in order. A post goes

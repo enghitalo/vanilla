@@ -11,8 +11,8 @@ fn bg_cont(mut _ []u8, _ int, _ bool, _ voidptr, _ voidptr, mut _ EventLoop) Ste
 }
 
 // bg_arming_register is a worker that runs clientless watches. For a fd below
-// 0 it leaves last_watched as the call had it, like the kqueue worker's; the
-// epoll and io_uring ones set -1, as reject_register does for every fd.
+// 0 it leaves last_watched as the call had it, like the epoll and kqueue
+// workers'; the io_uring one sets -1, as reject_register does for every fd.
 fn bg_arming_register(mut event_loop EventLoop, ext_fd int, _ WatchInterest, _ WakeFn, _ voidptr) {
 	if ext_fd >= 0 {
 		event_loop.last_watched = ext_fd

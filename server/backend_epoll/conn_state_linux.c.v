@@ -130,6 +130,9 @@ mut:
 	// handler appended its headers to write_buf and handed the body off via
 	// core.queue_file). file_fd is BORROWED (the asset table owns it) and is
 	// never closed here; file_off is advanced by the kernel as bytes go out.
+	// It stays set after the region was read into write_buf
+	// (materialise_file), until the flush that empties the buffer: pending_own
+	// reads it.
 	file_fd        int = -1
 	file_off       i64
 	file_remaining i64
@@ -195,6 +198,10 @@ mut:
 	// starts in write_buf (start_body_drain). Everything before it answers
 	// earlier requests.
 	drain_off int
+	// On a taken-over connection: where the bytes HTTP/1.1 appended before the
+	// takeover end in write_buf (install_takeover). Read only while file_fd is
+	// set (pending_own).
+	http_end int
 	// While parked with a deadline (park_conn): this connection's entry in
 	// PlainState.timers, -1 when none is armed. Kept in step by the heap.
 	park_timer int = -1
@@ -657,7 +664,6 @@ fn drain_file(fd int, mut cs ConnState) int {
 fn materialise_file(mut cs ConnState) bool {
 	want := cs.file_remaining
 	got := core.append_file_region(mut cs.write_buf, cs.file_fd, cs.file_off, want)
-	cs.file_fd = -1
 	cs.file_remaining = 0
 	return got == want
 }
@@ -1085,6 +1091,7 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			cs.file_remaining = 0
 			cs.body_drain = 0
 			cs.drain_off = 0
+			cs.http_end = 0
 			// awaiting_fd and park_timer are already -1 (unpark_conn above),
 			// wake_fn, sub_state and wake_timer reset (queue_closed); the next
 			// connection gets a conn_id of its own (state_create)
