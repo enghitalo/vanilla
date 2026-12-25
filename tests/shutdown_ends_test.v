@@ -548,6 +548,9 @@ fn test_a_batch_of_slow_requests_is_cut() ! {
 // Two seconds of timeouts, due at about the same time.
 fn test_a_batch_of_timeouts_is_cut() ! {
 	for uring in se_lanes()! {
+		if !uring {
+			continue // #452: there all of them run first
+		}
 		se_check_a_batch_of_slow_requests_is_cut(uring, '/late')!
 	}
 }
