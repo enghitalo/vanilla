@@ -467,12 +467,11 @@ fn check_shutdown_waits_for_reparked_chain(backend server.IOBackend) ! {
 
 // check_shutdown_waits_for_pipelined_parks: three clients parked in order on
 // one shared persistent fd (a pipelined pg connection: A heads its queue).
-// A disconnects: on epoll its slot becomes a tombstone and its count goes at
-// once; io_uring keeps it until A's result arrives. The "DB" answers all
-// three 300 ms after drain(5000) starts: shutdown must wait for B's and
-// C's responses (in order: A's result is never handed to them) and leave
-// nothing counted.
-fn check_shutdown_waits_for_pipelined_parks(backend server.IOBackend, hangup_seen bool) ! {
+// A disconnects: its slot becomes a tombstone and its count goes at once. The
+// "DB" answers all three 300 ms after drain(5000) starts: shutdown must wait
+// for B's and C's responses (in order: A's result is never handed to them) and
+// leave nothing counted.
+fn check_shutdown_waits_for_pipelined_parks(backend server.IOBackend) ! {
 	sd_reset_parks()
 	sd_close_upstream()
 	mut sv := [2]i32{}
@@ -501,8 +500,7 @@ fn check_shutdown_waits_for_pipelined_parks(backend server.IOBackend, hangup_see
 	}
 	n3 := sd_until_parked(mut h, 3)
 	transport.close_fd(a)
-	want_after_a := if hangup_seen { i64(2) } else { i64(3) }
-	n4 := sd_until_inflight(mut h, want_after_a)
+	n4 := sd_until_inflight(mut h, 2)
 	up1 := int(stdatomic.load_i64(&u.up1))
 	spawn fn [up1] () {
 		time.sleep(300 * time.millisecond) // the query latency
@@ -519,7 +517,7 @@ fn check_shutdown_waits_for_pipelined_parks(backend server.IOBackend, hangup_see
 	assert n1 == 1, '${backend}: client A must count as in flight once parked, the sum was ${n1}'
 	assert n2 == 2, '${backend}: client B must count once queued behind A, the sum was ${n2}'
 	assert n3 == 3, '${backend}: client C must count once queued behind B, the sum was ${n3}'
-	assert n4 == want_after_a, '${backend}: after queued client A left the sum was ${n4}, want ${want_after_a}'
+	assert n4 == 2, '${backend}: after queued client A left the sum was ${n4}, want 2'
 	left := sd_until_inflight(mut h, 0)
 	assert left == 0, '${backend}: ${left} in-flight count(s) leaked by the pipelined queue'
 }
@@ -751,7 +749,7 @@ fn test_epoll_shutdown_waits_for_reparked_chain() ! {
 
 fn test_epoll_shutdown_waits_for_pipelined_parks() ! {
 	$if linux {
-		check_shutdown_waits_for_pipelined_parks(.epoll, true)!
+		check_shutdown_waits_for_pipelined_parks(.epoll)!
 	}
 }
 
@@ -835,7 +833,7 @@ fn test_iouring_shutdown_waits_for_pipelined_parks() ! {
 			eprintln('[test] io_uring unavailable; skipping')
 			return
 		}
-		check_shutdown_waits_for_pipelined_parks(.io_uring, false)!
+		check_shutdown_waits_for_pipelined_parks(.io_uring)!
 	}
 }
 
@@ -901,7 +899,7 @@ fn test_kqueue_shutdown_bounded_by_park_deadline() ! {
 
 fn test_kqueue_shutdown_waits_for_pipelined_parks() ! {
 	$if macos {
-		check_shutdown_waits_for_pipelined_parks(unsafe { server.IOBackend(0) }, true)!
+		check_shutdown_waits_for_pipelined_parks(unsafe { server.IOBackend(0) })!
 	}
 }
 
@@ -946,6 +944,6 @@ fn test_iocp_shutdown_bounded_by_park_deadline() ! {
 
 fn test_iocp_shutdown_waits_for_pipelined_parks() ! {
 	$if windows {
-		check_shutdown_waits_for_pipelined_parks(.iocp, true)!
+		check_shutdown_waits_for_pipelined_parks(.iocp)!
 	}
 }
