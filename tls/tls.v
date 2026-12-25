@@ -36,10 +36,12 @@ pub const want_write = -3
 pub const closed = -1
 
 // default_alpn is the ALPN list every server config advertises until set_alpn
-// replaces it. Only `http/1.1` for now: advertising `h2` while the server
-// speaks only HTTP/1.1 would let an h2 client negotiate a protocol we can't
-// serve (RFC 7301 §3.2). When HTTP/2 lands, this becomes 'h2,http/1.1' and the
-// worker branches on Session.alpn().
+// replaces it: `http/1.1` alone. A client that negotiates `h2` opens with the
+// HTTP/2 connection preface, which reaches the handler as an HTTP/1.1 request
+// (PRI *), so only a handler that takes such a connection over can serve it
+// (RFC 7301 §3.2: never advertise a protocol you cannot speak). A server whose
+// handler does offers h2 itself with set_alpn('h2,http/1.1'), h2 first:
+// examples/http2_cleartext.
 pub const default_alpn = 'http/1.1'
 
 // Config is a TLS configuration that sessions are created from: a server's

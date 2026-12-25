@@ -410,6 +410,10 @@ jobs:
         shell: bash
         run: |
           v -cc clang -d vanilla_tls test examples/https/src
+      - name: HTTP/2 over TLS (ALPN h2) on kqueue
+        shell: bash
+        run: |
+          v -cc clang -d vanilla_tls test examples/http2_cleartext/src
 
   # File bodies on kqueue: core.queue_file sent with macOS's sendfile(2)
   # (server/sendfile_darwin.c.v). Built with clang: the hand-off slot is inert
