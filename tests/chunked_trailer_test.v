@@ -117,8 +117,7 @@ fn test_iocp_chunked_bad_size_line() ! {
 
 fn test_iouring_chunked_trailer() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_chunked_trailer(.io_uring)!
@@ -127,8 +126,7 @@ fn test_iouring_chunked_trailer() ! {
 
 fn test_iouring_chunked_bad_size_line() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_chunked_bad_size_line(.io_uring)!

@@ -15,17 +15,18 @@ fn handle_request(req_buffer []u8, mut out []u8, client_fd int, worker_state voi
 
 // pick_backend returns io_uring on Linux when this process can run it, and
 // epoll otherwise; elsewhere the platform's only backend (kqueue on macOS, IOCP
-// on Windows). iou_backend_available sets up one small ring per worker the
+// on Windows). iou_unavailable_reason sets up one small ring per worker the
 // server will spawn, so a kernel without io_uring, kernel.io_uring_disabled,
 // a seccomp policy that denies io_uring_setup (Docker's default, GitHub's
 // hosted runners), VANILLA_NO_IOURING or a memlock limit too small for even the
 // smallest rings all fall back here instead of failing at startup.
 fn pick_backend() server.IOBackend {
 	$if linux {
-		if server.iou_backend_available() {
+		why := server.iou_unavailable_reason()
+		if why == '' {
 			return .io_uring
 		}
-		eprintln('io_uring is not available to this process; serving on epoll')
+		eprintln('io_uring is not available to this process (${why}); serving on epoll')
 		return .epoll
 	} $else {
 		return unsafe { server.IOBackend(0) }

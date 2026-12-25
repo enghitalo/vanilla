@@ -266,8 +266,7 @@ fn test_iocp_acceptor_stops_when_listener_closes_mid_burst() ! {
 // and an armed accept holds the listening socket itself, not its number.
 fn test_iouring_acceptor_stops_on_shut_down_listener() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_listener_shut_down(.io_uring, false)!

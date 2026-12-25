@@ -195,10 +195,3 @@ fn run_selected_backend(srv Server, mut threads []thread) {
 pub fn (mut srv Server) run() {
 	run_selected_backend(srv, mut srv.threads)
 }
-
-// iou_backend_available reports whether the io_uring backend can run in this
-// process: never here, io_uring is Linux-only. See the Linux definition
-// (server_io_uring_linux.c.v) for the real probe.
-pub fn iou_backend_available() bool {
-	return false
-}

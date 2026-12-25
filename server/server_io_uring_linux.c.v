@@ -35,27 +35,62 @@ fn C.vanilla_memmove(dest voidptr, src voidptr, n u64) voidptr
 // clash with any V-side struct declaration).
 fn C.sched_setaffinity(pid int, cpusetsize u64, mask voidptr) int
 
-// iou_backend_available reports whether the io_uring backend can actually run in
-// THIS process (kernel supports io_uring_setup AND it is not blocked by a
-// sandbox). Platform-dispatched: this Linux definition probes for real; the
-// darwin/windows facades return false. Exposed so callers — tests especially —
-// can skip the io_uring backend instead of aborting where it is unavailable
-// (e.g. GitHub's hosted runners deny io_uring_setup under their seccomp policy,
-// which is why CI cannot run the io_uring end-to-end tests).
-pub fn iou_backend_available() bool {
+// iou_probe_linux finds out whether the io_uring backend can run in this
+// process (see iou_backend_status).
+fn iou_probe_linux() IouProbe {
 	// VANILLA_NO_IOURING is the operator/CI kill-switch. A probe cannot be
 	// atomic with server startup: on a host that caps io_uring (memcg/memlock —
 	// GitHub hosted runners), concurrent processes race for ring capacity, so a
 	// probe that passes at time T does not stop worker N's ring from failing a
 	// moment later. Environments like that declare themselves unfit explicitly.
 	if os.getenv('VANILLA_NO_IOURING') != '' {
-		return false
+		return IouProbe{
+			status: .disabled_by_env
+		}
 	}
 	// Probe one minimum-size ring PER worker the backend would spawn, held
 	// concurrently: hosts that allow io_uring but cap it pass a single-ring
 	// probe and then kill worker N mid-startup — probing the real fan-out
 	// skips instead of aborting.
-	return io_uring.io_uring_available_for(max_thread_pool_size)
+	rings, errno := io_uring.probe_rings(max_thread_pool_size)
+	status := iou_status_of(errno)
+	return IouProbe{
+		status: status
+		error:  iou_errno_name(errno)
+		rings:  rings
+		wanted: max_thread_pool_size
+		sysctl: if status == .blocked {
+			(os.read_file('/proc/sys/kernel/io_uring_disabled') or { '' }).int()
+		} else {
+			0
+		}
+	}
+}
+
+// iou_status_of maps the errno of the first ring that could not be set up, 0
+// for none.
+fn iou_status_of(errno int) IouStatus {
+	return match errno {
+		0 { IouStatus.available }
+		C.ENOSYS { IouStatus.unsupported }
+		C.EPERM { IouStatus.blocked }
+		else { IouStatus.ring_init_failed }
+	}
+}
+
+// iou_errno_name names the errnos io_uring_setup and the ring's mmaps can
+// fail with; any other is its number and the C library's text.
+fn iou_errno_name(errno int) string {
+	return match errno {
+		0 { '' }
+		C.ENOSYS { 'ENOSYS' }
+		C.EPERM { 'EPERM' }
+		C.ENOMEM { 'ENOMEM' }
+		C.EMFILE { 'EMFILE' }
+		C.ENFILE { 'ENFILE' }
+		C.EINVAL { 'EINVAL' }
+		else { 'errno ${errno}, ${os.posix_get_error_msg(errno)}' }
+	}
 }
 
 // A request body larger than this is STREAMED, not buffered: the head is answered

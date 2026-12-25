@@ -130,8 +130,7 @@ fn test_epoll_ambiguous_framing() ! {
 
 fn test_iouring_ambiguous_framing() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_ambiguous_framing(.io_uring)!

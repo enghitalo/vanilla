@@ -1011,11 +1011,24 @@ pub fn io_uring_available() bool {
 // too old, the syscall is sandbox-blocked, or the host can't hold all rings.
 // Costs a handful of syscalls and leaks nothing; off the hot path.
 pub fn io_uring_available_for(workers int) bool {
+	_, errno := probe_rings(workers)
+	return errno == 0
+}
+
+// probe_rings is io_uring_available_for with the reason: how many rings came
+// up, and the errno of the one that did not (0 when all did). ENOSYS is a
+// kernel without io_uring, EPERM a process that may not use it
+// (kernel.io_uring_disabled, seccomp), ENOMEM locked or cgroup memory that is
+// used up.
+pub fn probe_rings(workers int) (int, int) {
 	n := if workers < 1 { 1 } else { workers }
 	mut rings := []Ring{len: n}
 	mut ok := 0
+	mut errno := 0
 	for i in 0 .. n {
-		if queue_init(min_probe_ring_entries, unsafe { &rings[i] }, 0) != 0 {
+		ret := queue_init(min_probe_ring_entries, unsafe { &rings[i] }, 0)
+		if ret != 0 {
+			errno = -ret
 			break
 		}
 		ok++
@@ -1023,7 +1036,7 @@ pub fn io_uring_available_for(workers int) bool {
 	for i in 0 .. ok {
 		queue_exit(unsafe { &rings[i] })
 	}
-	return ok == n
+	return ok, errno
 }
 
 // min_probe_ring_entries mirrors the smallest candidate in the backend's

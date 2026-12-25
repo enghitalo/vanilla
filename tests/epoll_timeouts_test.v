@@ -2903,8 +2903,7 @@ fn test_epoll_tombstone_hold_released_once() ! {
 // The #257 checks on io_uring, where a rejected park makes the tombstone.
 fn test_iouring_tombstone_step_gaps() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_tombstone_timer_step_no_leak(.io_uring, server.Limits{})!
@@ -2917,8 +2916,7 @@ fn test_iouring_tombstone_step_gaps() ! {
 
 fn test_iouring_tombstone_steps_to_new_fd() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		et_pinned_tombstone_step(.io_uring, server.Limits{})!
@@ -2983,8 +2981,7 @@ fn test_epoll_unwatched_suspend_closed() ! {
 
 fn test_iouring_unwatched_suspend_closed() ! {
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring_setup blocked (sandboxed runner); skipping')
+		if !vtest.iouring_ready()! {
 			return
 		}
 		check_unwatched_suspend_closed(.io_uring)!

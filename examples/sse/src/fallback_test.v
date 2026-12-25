@@ -22,8 +22,8 @@ fn test_events_is_501_without_takeover() ! {
 		}
 	}
 	$if linux {
-		if !server.iou_backend_available() {
-			eprintln('[test] io_uring unavailable; skipping (Linux streams run on epoll)')
+		// Linux streams run on epoll; io_uring is the backend without them.
+		if !vtest.iouring_ready()! {
 			return
 		}
 		cfg = server.ServerConfig{
