@@ -600,3 +600,42 @@ fn test_a_state_parked_on_a_shared_fd_is_not_pooled() {
 		assert (voidptr(again) == voidptr(b)) == !shared
 	}
 }
+
+// The same when the park timed out: the stream is answered, and the reply
+// still due on the caller-owned fd wakes the state later, even after another
+// stream parked on a request-owned fd and completed.
+fn test_a_timed_out_park_on_a_shared_fd_is_not_pooled() {
+	w := make_worker()
+	mut out := []u8{}
+	for timed_out in [true, false] {
+		mut b := take_bridge(w)
+		for persistent in [true, false] {
+			capture := WatchCapture{
+				fd:         9
+				cont:       finish_slow
+				persistent: persistent
+			}
+			mut engine := WatchCapture{}
+			mut el := core.EventLoop{
+				reactor:  unsafe { voidptr(&engine) }
+				register: capture_register
+			}
+			b.h1_res.clear()
+			core.append_str(mut b.h1_res, slow_response.all_before('slow done'))
+			assert bridge_park(mut b, 1, capture, mut out, mut el)
+			el.reason = if timed_out && persistent {
+				core.WakeReason.timeout
+			} else {
+				core.WakeReason.ready
+			}
+			assert bridge_wake(mut out, 9, false, voidptr(b), w, mut el) == .done
+			assert !b.parked
+		}
+		mut closed := core.EventLoop{
+			reason: .closed
+		}
+		bridge_event(mut out, -1, false, voidptr(b), w, mut closed)
+		again := take_bridge(w)
+		assert (voidptr(again) == voidptr(b)) == !timed_out
+	}
+}
