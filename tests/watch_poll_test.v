@@ -17,7 +17,8 @@
 //   * a request parked on a fd whose number the app gave to another file: it is
 //     closed, for nothing can resume it;
 //   * a request that watched a fd and, in the same call, gave it to a clientless
-//     watch: it is answered or closed, never left waiting;
+//     watch: it is answered or closed, never left waiting, and not closed if it
+//     then waits on that fd again, or on another;
 //   * a clientless watch at the head of a pooled fd's queue, which watches the
 //     fd again: the request behind it keeps its place;
 //   * a watch of on_worker_start's that found no room in the ring: it runs
@@ -98,6 +99,14 @@ fn wq_handler(req []u8, mut out []u8, client_fd int, _ voidptr, mut event_loop c
 		`h` { // /h: parks on it, and hands it to a clientless watch
 			event_loop.watch_fd(fd, .readable, wq_old, unsafe { nil })
 			event_loop.watch_fd_background(fd, .readable, wq_ran, unsafe { nil })
+			stdatomic.add_i64(&s.parked, 1)
+			return .suspend
+		}
+		`x`, `y` { // the same, and then parks on it after all (/x), or on another (/y)
+			event_loop.watch_fd(fd, .readable, wq_old, unsafe { nil })
+			event_loop.watch_fd_background(fd, .readable, wq_ran, unsafe { nil })
+			next := if req[5] == `x` { fd } else { int(stdatomic.load_i64(&s.fresh)) }
+			event_loop.watch_fd(next, .readable, wq_bye, unsafe { nil })
 			stdatomic.add_i64(&s.parked, 1)
 			return .suspend
 		}
@@ -408,6 +417,30 @@ fn check_a_fd_handed_to_a_clientless_watch(backend server.IOBackend) ! {
 	assert wq_idle(mut h), '${backend}: the request waits for good'
 }
 
+fn check_a_request_that_waits_elsewhere(backend server.IOBackend) ! {
+	for route in ['x', 'y'] {
+		mut h := wq_start(backend)!
+		mut s := unsafe { wq }
+		fd, peer := wq_pair()
+		fresh, new_peer := wq_pair()
+		stdatomic.store_i64(&s.fd, i64(fd))
+		stdatomic.store_i64(&s.fresh, i64(fresh))
+		c := transport.dial_tcp('127.0.0.1', h.port())!
+		defer {
+			transport.close_fd(c)
+			h.stop()
+			C.close(peer)
+			C.close(new_peer)
+		}
+		wq_ask(c, route)!
+		assert wq_until(&s.parked, 1)
+		time.sleep(20 * time.millisecond) // time enough to close it by mistake
+		x := u8(`x`)
+		assert C.vanilla_write(if route == 'x' { peer } else { new_peer }, &x, 1) == 1
+		assert testkit.fd_read_until(c, '\r\n\r\nok', 2000).ends_with('ok'), '${backend}: /${route} was closed while it could go on'
+	}
+}
+
 fn check_a_clientless_head_that_waits_on(backend server.IOBackend) ! {
 	mut s := unsafe { wq }
 	fd, peer := wq_pair()
@@ -634,5 +667,20 @@ fn test_iouring_more_watches_than_the_ring_takes() ! {
 			return
 		}
 		check_more_watches_than_the_ring_takes(.io_uring)!
+	}
+}
+
+fn test_epoll_a_request_that_waits_elsewhere() ! {
+	$if linux {
+		check_a_request_that_waits_elsewhere(.epoll)!
+	}
+}
+
+fn test_iouring_a_request_that_waits_elsewhere() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_request_that_waits_elsewhere(.io_uring)!
 	}
 }
