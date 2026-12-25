@@ -125,7 +125,7 @@ mut:
 	write_buf      []u8 // persistent response buffer; [write_off..len) pending
 	write_off      int
 	read_deadline  u64 // monotonic ns; >0 while a request is mid-read (read_timeout) — from accept for the first one
-	write_deadline u64 // monotonic ns; >0 while a batch is parked (write_timeout)
+	write_deadline u64 // monotonic ns; >0 while response bytes wait to go out (begin_write_wait): write_timeout, or no_write_deadline
 	// Deferred file body to stream with sendfile(2) AFTER write_buf drains (a
 	// handler appended its headers to write_buf and handed the body off via
 	// core.queue_file). file_fd is BORROWED (the asset table owns it) and is
@@ -173,6 +173,9 @@ mut:
 	// into write_buf ahead of its answer (materialise_file), as any pipelined
 	// request does, and the 100 is then not needed.
 	held bool
+	// write_counted: a response waits to go out, and holds a count of the
+	// worker's in-flight counter (count_response).
+	write_counted bool
 	// The conn-mode seam (issue #136): nil (the default) means the HTTP/1.1
 	// state machine drives this connection — the hot path pays exactly one
 	// predictable nil-check in handle_readable. Set (via core.queue_takeover
@@ -202,6 +205,11 @@ mut:
 	// takeover end in write_buf (install_takeover). Read only while file_fd is
 	// set (pending_own).
 	http_end int
+	// While bytes wait to go out: where the last response in write_buf ends,
+	// and how much of write_buf had been told apart by then (count_response).
+	// resp_seen goes back to 0 whenever write_buf is emptied.
+	resp_end  int
+	resp_seen int
 	// While parked with a deadline (park_conn): this connection's entry in
 	// PlainState.timers, -1 when none is armed. Kept in step by the heap.
 	park_timer int = -1
@@ -604,15 +612,77 @@ fn unpark_conn(mut st PlainState, mut cs ConnState) {
 	}
 }
 
+// client_in is the epoll mask of a client connection. EPOLLRDHUP brings no
+// event of its own: it makes the one that reports the client's FIN say so,
+// which a userspace TLS session has to be told (tls_on_readable).
+@[inline]
+fn client_in() u32 {
+	return u32(C.EPOLLIN) | u32(C.EPOLLRDHUP) | u32(C.EPOLLET)
+}
+
+// no_write_deadline is ConnState.write_deadline of bytes that wait to go out
+// with no time limit: a moment that never comes.
+const no_write_deadline = max_u64
+
+// begin_write_wait: the connection has bytes that cannot go out yet, because
+// its socket is full (park_write), or because they are the reply to an upload
+// whose body is still arriving (start_body_drain).
+@[inline]
+fn begin_write_wait(mut st PlainState, mut cs ConnState) {
+	if cs.write_deadline == 0 {
+		cs.write_deadline = no_write_deadline
+	}
+	count_response(mut st, mut cs)
+}
+
+// count_response holds one count of the worker's in-flight counter while bytes
+// of a response wait to go out, so that Server.shutdown() waits for them
+// (#422), and gives it back once the last of them is out. What waits behind it
+// was written by a wake fn, and the drain does not wait for that. Call it
+// wherever bytes are left waiting: what was appended since its last run is a
+// response's, because deliver_wake moves resp_seen past what its wake fn wrote.
+@[noinline]
+fn count_response(mut st PlainState, mut cs ConnState) {
+	if cs.write_buf.len > cs.resp_seen {
+		cs.resp_seen = cs.write_buf.len
+		cs.resp_end = cs.write_buf.len
+	}
+	waits := cs.write_off < cs.resp_end || cs.file_remaining > 0
+	if waits != cs.write_counted {
+		cs.write_counted = waits
+		stdatomic.add_i64(&st.inflight.n, if waits { i64(1) } else { i64(-1) })
+	}
+}
+
+// end_write_wait: nothing waits any more, because all of it is out or the
+// connection closes. A connection whose bytes all went out at once pays the
+// one compare.
+@[inline]
+fn end_write_wait(mut st PlainState, mut cs ConnState) {
+	if cs.write_deadline == 0 {
+		return
+	}
+	if cs.write_deadline != no_write_deadline {
+		st.parked--
+	}
+	cs.write_deadline = 0
+	cs.resp_seen = 0
+	if cs.write_counted {
+		cs.write_counted = false
+		stdatomic.add_i64(&st.inflight.n, -1)
+	}
+}
+
 // park_write arms the write deadline (once) and subscribes the fd to EPOLLOUT so
 // a batch that couldn't fully drain is resumed on the next writable edge.
-@[inline]
+@[noinline]
 fn park_write(epoll_fd int, fd int, limits core.Limits, mut st PlainState, mut cs ConnState) {
-	if limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
+	begin_write_wait(mut st, mut cs)
+	if limits.write_timeout_ms > 0 && cs.write_deadline == no_write_deadline {
 		cs.write_deadline = st.now + u64(limits.write_timeout_ms) * 1_000_000
 		st.parked++
 	}
-	epoll.mod_fd_in_epoll(epoll_fd, fd, (u32(C.EPOLLIN) | u32(C.EPOLLOUT) | u32(C.EPOLLET)))
+	epoll.mod_fd_in_epoll(epoll_fd, fd, client_in() | u32(C.EPOLLOUT))
 }
 
 // drain_file streams the connection's deferred file body to the socket with
@@ -745,10 +815,7 @@ fn flush_batch(epoll_fd int, fd int, limits core.Limits, active_conns &core.Coun
 	cs.write_buf.clear()
 	cs.write_off = 0
 	cs.file_fd = -1 // borrowed — never closed here
-	if cs.write_deadline != 0 {
-		cs.write_deadline = 0
-		st.parked--
-	}
+	end_write_wait(mut st, mut cs)
 	if cs.close_after_flush {
 		close_drained(epoll_fd, fd, active_conns, mut st, mut cs)
 		return false
@@ -924,7 +991,7 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 	}
 	if cs.write_off >= cs.write_buf.len && cs.file_remaining <= 0 {
 		// Spurious wake — nothing parked; stop watching writability.
-		epoll.mod_fd_in_epoll(epoll_fd, fd, (u32(C.EPOLLIN) | u32(C.EPOLLET)))
+		epoll.mod_fd_in_epoll(epoll_fd, fd, client_in())
 		return true
 	}
 	for {
@@ -937,6 +1004,7 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 				continue
 			}
 			if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
+				count_response(mut st, mut cs)
 				return true // still parked
 			}
 			close_conn(epoll_fd, fd, active_conns, mut st)
@@ -967,17 +1035,14 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 	cs.write_buf.clear()
 	cs.write_off = 0
 	cs.file_fd = -1 // borrowed — never closed here
-	if cs.write_deadline != 0 {
-		cs.write_deadline = 0
-		st.parked--
-	}
+	end_write_wait(mut st, mut cs)
 	// A closing connection (begin_close) and this was the last, backpressured
 	// chunk of its reply: the response is fully out, so close.
 	if cs.close_after_flush {
 		close_drained(epoll_fd, fd, active_conns, mut st, mut cs)
 		return false
 	}
-	epoll.mod_fd_in_epoll(epoll_fd, fd, (u32(C.EPOLLIN) | u32(C.EPOLLET))) // stop watching writability
+	epoll.mod_fd_in_epoll(epoll_fd, fd, client_in()) // stop watching writability
 	// The parked reply is fully out: back at a request boundary.
 	arm_idle_deadline(mut st, mut cs)
 	return true
@@ -1062,9 +1127,7 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			if cs.read_deadline != 0 {
 				st.parked--
 			}
-			if cs.write_deadline != 0 {
-				st.parked--
-			}
+			end_write_wait(mut st, mut cs)
 			if cs.idle_deadline != 0 {
 				st.parked--
 			}
@@ -1084,7 +1147,6 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			}
 			cs.write_off = 0
 			cs.read_deadline = 0
-			cs.write_deadline = 0
 			cs.idle_deadline = 0
 			cs.file_fd = -1
 			cs.file_off = 0

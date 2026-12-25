@@ -7,8 +7,9 @@ module backend_epoll
 // its wake_after timer (the park-deadline heap, timer_wake), the server's
 // shutdown, and, last, its close. The connection stays in takeover mode the
 // whole time: it keeps reading client frames, it is not parked (it holds no
-// in-flight count, so Server.shutdown(grace) does not wait for it), and the
-// wake fn runs on the same thread as its ConnHandler, never at the same time.
+// in-flight count, so Server.shutdown(grace) does not wait for it, except for
+// what its ConnHandler answered: count_response), and the wake fn runs on the
+// same thread as its ConnHandler, never at the same time.
 //
 // A ConnHandle carries the fd and the worker's close stamp for it
 // (PlainState.closed_at, the generation every close of the number moves), so
@@ -201,16 +202,30 @@ fn deliver_wake(mut reactor Reactor, epoll_fd int, fd int, reason core.WakeReaso
 		unpark_conn(mut st, mut cs)
 		ending = true
 	}
+	// What a wake fn writes is no response: if it has to wait, the drain of
+	// Server.shutdown() does not wait for it (count_response). A stream has no
+	// end, and a subscriber that stopped reading would hold the drain for the
+	// whole grace.
+	if parked_flush {
+		cs.resp_seen = cs.write_buf.len
+		if ending {
+			flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+		} else if pending_own(cs) > st.push_watermark {
+			close_conn(epoll_fd, fd, active_conns, mut st) // not reading: no point flushing
+		}
+		return true // else the parked flush sends it
+	}
 	if ending {
-		flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+		begin_close(mut st, mut cs) // what was appended goes out, then the close
+	} else if pending_own(cs) > st.push_watermark {
+		close_conn(epoll_fd, fd, active_conns, mut st)
+		return true
+	} else if cs.write_off >= cs.write_buf.len {
 		return true
 	}
-	if pending_own(cs) > st.push_watermark {
-		close_conn(epoll_fd, fd, active_conns, mut st) // not reading: no point flushing
-		return true
-	}
-	if !parked_flush && cs.write_off < cs.write_buf.len {
-		flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+	if flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) && cs.write_counted {
+		cs.resp_end = 0 // nothing waited before it: all that waits is the wake fn's
+		count_response(mut st, mut cs)
 	}
 	return true
 }

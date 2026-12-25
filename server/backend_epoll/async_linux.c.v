@@ -514,7 +514,7 @@ fn detach_rejected_watch(mut reactor Reactor, epoll_fd int, ext_fd int, client_f
 		// A watch on the client's own socket: drop the watch and give the socket
 		// back its connection registration. Only close_conn closes the socket.
 		reactor.reactor_clear(ext_fd)
-		epoll.mod_fd_in_epoll(epoll_fd, ext_fd, u32(C.EPOLLIN) | u32(C.EPOLLET))
+		epoll.mod_fd_in_epoll(epoll_fd, ext_fd, client_in())
 		return
 	}
 	if reactor.watches[ext_fd].queue.len > 0 {
@@ -736,9 +736,10 @@ fn register_dead_watch(mut w core.EventLoop, mut r Reactor, ext_fd int, interest
 // watched-fd readiness to on_watch_ready and client reads here; the event
 // loop, accept, the busy-poll hybrid and the timeout sweep live there. `known`
 // is fd's state as the worker loop already looked it up — nil on the first
-// event of a connection with births off, whose state is created here.
-@[direct_array_access; manualfree]
-fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, known &ConnState, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr) {
+// event of a connection with births off, whose state is created here. inline:
+// it belongs in the worker loop, and on_writable calls it too.
+@[direct_array_access; inline; manualfree]
+fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev u32, known &ConnState, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr) {
 	// In-flight window for the graceful-shutdown drain (per-worker counter, own
 	// cache line — uncontended, measured free on the hot path).
 	stdatomic.add_i64(&counter.n, 1)
@@ -752,7 +753,7 @@ fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, kn
 	}
 	// TLS (tls_conn_linux.c.v): the handshake comes first, a userspace session
 	// learns of every edge, and a connection held behind a file waits.
-	if cs.tls != tls_plain && !tls_on_readable(epoll_fd, fd, mut cs, active_conns, mut st) {
+	if cs.tls != tls_plain && !tls_on_readable(epoll_fd, fd, ev, mut cs, active_conns, mut st) {
 		return
 	}
 	// Already parked on a watch: a readable edge here is either the client hanging
@@ -1408,6 +1409,8 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 		cs.body_drain = 0
 		end_read_deadline(mut st, mut cs) // the whole body was buffered: complete
 		cs.sent_100 = false
+	} else if cs.write_off < cs.write_buf.len || cs.file_remaining > 0 {
+		begin_write_wait(mut st, mut cs) // the reply waits for the rest of the body
 	}
 	unsafe {
 		cs.read_buf.len = 0 // head (and any buffered body bytes) consumed
@@ -1711,6 +1714,13 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 	qt := core.take_queued_takeover() or { core.QueuedTakeover{} }
 	match cont_step {
 		.done {
+			if ext_fd == client_fd {
+				// It waited on the client's own socket, still registered for that
+				// one event, level-triggered. Give the connection its registration
+				// back first: with a body yet to come (start_body_drain) the worker
+				// would never read it, and spin on a socket that stays writable.
+				restore_client(epoll_fd, client_fd)
+			}
 			if qt.cont != unsafe { nil } && cs.takeover == unsafe { nil } {
 				if !install_takeover(mut cs, qt) {
 					flush_then_close(epoll_fd, client_fd, limits, active_conns, mut st, mut cs)
@@ -1764,7 +1774,7 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 				// file now (detach_watch_fd). The client's own socket keeps its
 				// registration: restore it at once.
 				if ext_fd == client_fd {
-					epoll.mod_fd_in_epoll(epoll_fd, client_fd, u32(C.EPOLLIN) | u32(C.EPOLLET))
+					restore_client(epoll_fd, client_fd)
 				} else {
 					reactor.detach_watch_fd(epoll_fd, ext_fd)
 				}
@@ -1801,6 +1811,13 @@ fn resume_step(h core.Handler, mut reactor Reactor, epoll_fd int, ext_fd int, cl
 			flush_then_close(epoll_fd, client_fd, limits, active_conns, mut st, mut cs)
 		}
 	}
+}
+
+// restore_client gives the client's own socket the registration of a
+// connection back, after a watch on it.
+@[noinline]
+fn restore_client(epoll_fd int, fd int) {
+	epoll.mod_fd_in_epoll(epoll_fd, fd, client_in())
 }
 
 // run_tombstone runs the continuation of the tombstone at the head of

@@ -304,7 +304,7 @@ fn retire_watch(mut reactor Reactor, epoll_fd int, ext_fd int, fd int) {
 	}
 	if ext_fd == fd {
 		reactor.reactor_clear(ext_fd)
-		epoll.mod_fd_in_epoll(epoll_fd, fd, u32(C.EPOLLIN) | u32(C.EPOLLET))
+		epoll.mod_fd_in_epoll(epoll_fd, fd, client_in())
 		return
 	}
 	if !reactor.reactor_orphan_single(ext_fd, fd) {

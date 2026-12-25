@@ -71,10 +71,13 @@ after the request started, not at the 2 s cap.
   closes the listening sockets so the kernel refuses new connections, then
   sums the per-worker in-flight counters until they reach zero or `grace_ms`
   passes. A request parked with `.suspend` (a DB query, an upstream call, a
-  timer) counts as in flight, so size the grace for the slowest of those; an
-  endless stream (SSE) holds the drain for the whole grace. The counters are
-  per worker, each on its own cache line, so counting costs the hot path
-  nothing measurable.
+  timer) counts as in flight, and so does a response still going out to a slow
+  client (epoll and io_uring), so size the grace for the slowest of those. A
+  stream that parks between its events holds the drain for the whole grace; a
+  subscribed one (`EventLoop.subscribe`: [`sse`](../sse),
+  [`websocket_chat`](../websocket_chat)) is told goodbye and holds nothing. The
+  counters are per worker, each on its own cache line, so counting costs the
+  hot path nothing measurable.
 - **The handler** appends a `const` string with `core.append_str`: no
   allocation per request
   ([BEST_PRACTICES §3a](../../docs/BEST_PRACTICES.md#3a-static-responses--a-const-string-appended-with-coreappend_str)).

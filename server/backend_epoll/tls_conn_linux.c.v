@@ -147,21 +147,28 @@ fn tls_send(mut cs ConnState, fd int, ptr &u8, len int) int {
 // tls_on_readable runs first on a TLS connection's readable edge. Userspace:
 // it tells the session that its socket may hold new bytes
 // (Session.mark_readable): after a short read the session answers "drained"
-// from its own state, until the next edge says otherwise. Handshaking: the
+// from its own state, until the next edge says otherwise. An edge that brought
+// the client's FIN too says so (Session.mark_fin): behind a short read the
+// session would never meet it, and no other edge reports it. Handshaking: the
 // handshake's next step. Returns true when the caller goes on to serve the
 // connection (established, maybe with a request already waiting), false
 // while the handshake waits, after it failed and closed the connection, or
 // while the connection is held behind a file (send_file_first): what the
 // client sent then waits until the file is out.
 @[noinline]
-fn tls_on_readable(epoll_fd int, fd int, mut cs ConnState, active_conns &core.Counter, mut st PlainState) bool {
+fn tls_on_readable(epoll_fd int, fd int, ev u32, mut cs ConnState, active_conns &core.Counter, mut st PlainState) bool {
+	fin := ev & u32(C.EPOLLRDHUP) != 0
 	if cs.tls < tls_handshake {
 		if cs.tls == tls_user {
-			cs.sess.mark_readable()
+			if fin {
+				cs.sess.mark_fin()
+			} else {
+				cs.sess.mark_readable()
+			}
 		}
 		return !cs.held
 	}
-	return tls_handshake_step(epoll_fd, fd, mut cs, active_conns, mut st) == 1
+	return tls_handshake_step(epoll_fd, fd, fin, mut cs, active_conns, mut st) == 1
 }
 
 // tls_while_parked takes what the client of a TLS connection parked on a
@@ -209,19 +216,19 @@ fn tls_while_parked(mut reactor Reactor, epoll_fd int, fd int, active_conns &cor
 @[noinline]
 fn tls_on_writable(epoll_fd int, fd int, mut cs ConnState, active_conns &core.Counter, mut st PlainState) bool {
 	if cs.tls != tls_handshake_out {
-		epoll.mod_fd_in_epoll(epoll_fd, fd, u32(C.EPOLLIN) | u32(C.EPOLLET))
+		epoll.mod_fd_in_epoll(epoll_fd, fd, client_in())
 		return true
 	}
-	return tls_handshake_step(epoll_fd, fd, mut cs, active_conns, mut st) >= 0
+	return tls_handshake_step(epoll_fd, fd, false, mut cs, active_conns, mut st) >= 0
 }
 
 // tls_handshake_step advances the handshake of a connection in tls_handshake
 // or tls_handshake_out, creating its session on its first event (a new
 // session starts out readable: the ClientHello may have come with the
-// connect). Returns 1 once established (cs.tls is then tls_kernel or
-// tls_user), 0 while it waits, and -1 when it failed and the connection was
-// closed.
-fn tls_handshake_step(epoll_fd int, fd int, mut cs ConnState, active_conns &core.Counter, mut st PlainState) int {
+// connect). `fin`: the client's FIN is in too (tls_on_readable). Returns 1
+// once established (cs.tls is then tls_kernel or tls_user), 0 while it waits,
+// and -1 when it failed and the connection was closed.
+fn tls_handshake_step(epoll_fd int, fd int, fin bool, mut cs ConnState, active_conns &core.Counter, mut st PlainState) int {
 	if cs.sess.active() {
 		cs.sess.mark_readable()
 	} else {
@@ -230,14 +237,17 @@ fn tls_handshake_step(epoll_fd int, fd int, mut cs ConnState, active_conns &core
 			return -1
 		}
 	}
+	if fin {
+		cs.sess.mark_fin()
+	}
 	r := cs.sess.handshake()
 	if r == tls.want || r == tls.want_write {
 		next := if r == tls.want_write { tls_handshake_out } else { tls_handshake }
 		if next != cs.tls {
 			events := if next == tls_handshake_out {
-				u32(C.EPOLLIN) | u32(C.EPOLLOUT) | u32(C.EPOLLET)
+				client_in() | u32(C.EPOLLOUT)
 			} else {
-				u32(C.EPOLLIN) | u32(C.EPOLLET)
+				client_in()
 			}
 			epoll.mod_fd_in_epoll(epoll_fd, fd, events)
 			cs.tls = next
@@ -260,7 +270,7 @@ fn tls_handshake_step(epoll_fd int, fd int, mut cs ConnState, active_conns &core
 	if cs.tls == tls_handshake_out {
 		// Back to reading. The MOD reports EPOLLIN again if a request is
 		// already waiting: the handshake read nothing past its Finished.
-		epoll.mod_fd_in_epoll(epoll_fd, fd, u32(C.EPOLLIN) | u32(C.EPOLLET))
+		epoll.mod_fd_in_epoll(epoll_fd, fd, client_in())
 	}
 	if ktls {
 		cs.tls = tls_kernel
@@ -324,6 +334,7 @@ fn tls_file_chunk(mut cs ConnState) int {
 		cs.write_buf.len = 0
 	}
 	cs.write_off = 0
+	cs.resp_seen = 0 // count_response's marks were places in what was there
 	want := if cs.file_remaining > tls_file_chunk_bytes {
 		i64(tls_file_chunk_bytes)
 	} else {

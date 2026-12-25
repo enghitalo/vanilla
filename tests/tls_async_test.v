@@ -27,8 +27,11 @@
 //     an Expect: 100-continue head held so, or read while parked, gets its
 //     100 once it is its turn;
 //   * an upgrade request that arrives with the end of the client's stream
-//     (a close_notify; on kqueue and IOCP a bare FIN too) still gets its switching
-//     response, and the response pipelined before it;
+//     (a close_notify, or a bare FIN) still gets its switching response, and
+//     the response pipelined before it;
+//   * a client that dies in the middle of something it was sending (its last
+//     bytes and a bare FIN arrive together) is noticed, with no timeout set,
+//     and leaves nothing for Server.shutdown() to wait for;
 //   * event_loop.conn_id (vanilla#350): one id per connection, in its
 //     requests and their continuations, and another for the next one.
 // Each case runs over userspace Mbed TLS (set_ktls(false)) and, when the
@@ -55,6 +58,7 @@ import tls
 import sync
 import sync.stdatomic
 import testkit
+import transport
 import vtest
 
 $if linux {
@@ -1098,10 +1102,10 @@ fn check_tls_taken_over_client_close_is_noticed(backend server.IOBackend) ! {
 // another client's request, so it reads both in one pass. Returns what came
 // back before the server closed.
 fn ta_with_end(port int, reqs string, bare bool) !string {
+	mut c := ta_dial(port)! // before the nap: its handshake needs the worker
 	mut busy := ta_dial(port)!
 	busy.write_string('GET /nap HTTP/1.1\r\nHost: x\r\n\r\n')!
-	time.sleep(100 * time.millisecond) // the worker is inside /nap
-	mut c := ta_dial(port)!
+	time.sleep(ta_nap / 3) // the worker is inside /nap
 	c.write_string(reqs)!
 	if !bare {
 		C.SSL_shutdown(voidptr(c.ssl)) // sends the close_notify; the read half stays
@@ -1117,35 +1121,79 @@ fn ta_with_end(port int, reqs string, bare bool) !string {
 // An upgrade request read together with the end of its client's stream gets
 // its switching response before the close, and so does a request pipelined
 // ahead of it: what is already appended goes out (RFC 9112 section 9.6).
-// The stream ends with a close_notify and, with `bare_fin`, also with a FIN
-// alone. The epoll worker does not run that one: its userspace session takes
-// a short recv for a drained socket (tls/vanilla_tls.c, vtls_recv), so a FIN
-// already queued behind the last record read on that edge is never met, and
-// the connection stays open. No timeout ends that: a taken-over connection
-// with nothing buffered has neither a read deadline nor an idle one. That
-// is the session's to fix.
-fn check_tls_upgrade_with_end_of_stream(backend server.IOBackend, bare_fin bool) ! {
+// The stream ends with a close_notify, and then with a FIN alone.
+fn check_tls_upgrade_with_end_of_stream(backend server.IOBackend) ! {
 	up := 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n'
-	ends := if bare_fin { [false, true] } else { [false] }
 	for ktls in ta_ktls_runs() {
 		mut h := ta_start(backend, ktls, 1, server.Limits{})!
-		for bare in ends {
+		for bare in [false, true] {
 			alone := ta_with_end(h.port(), up, bare)!
 			assert alone == ta_101 + 'sub\n', 'ktls=${ktls} bare=${bare}: an upgrade with the end of its stream: ${alone}'
 			behind := ta_with_end(h.port(), 'GET / HTTP/1.1\r\nHost: x\r\n\r\n' + up, bare)!
 			assert behind == ta_ok + ta_101 + 'sub\n', 'ktls=${ktls} bare=${bare}: a GET, an upgrade and the end: ${behind}'
 		}
-		mut left := i64(-1)
-		for _ in 0 .. 400 {
-			left = ta_active(mut h)
-			if left == 0 {
-				break
-			}
-			time.sleep(5 * time.millisecond)
-		}
+		left := ta_until_none(mut h)
 		h.stop()
 		assert left == 0, 'ktls=${ktls}: ${left} connections left open'
 	}
+}
+
+// ta_until_none waits, for at most 2 s, until the server has no connection
+// open, and returns how many it has.
+fn ta_until_none(mut h vtest.Harness) i64 {
+	mut left := i64(-1)
+	for _ in 0 .. 400 {
+		left = ta_active(mut h)
+		if left == 0 {
+			break
+		}
+		time.sleep(5 * time.millisecond)
+	}
+	return left
+}
+
+// A client that dies while it is sending: its last bytes and the FIN its
+// kernel sends for it (no close_notify) are in the socket when the worker
+// looks. A read that takes those bytes says nothing about a FIN behind them,
+// and nothing else is coming: the connection stayed open for good, with no
+// timeout set, and a streamed upload held Server.shutdown() for the whole
+// grace, its reply waiting for the rest of the body. It dies in the middle of
+// a request's head, of a streamed body, and of its ClientHello.
+fn check_tls_dead_client_is_noticed(backend server.IOBackend) ! {
+	upload := 'POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: ${ta_upload_len}\r\n\r\n' +
+		'u'.repeat(100_000)
+	for ktls in ta_ktls_runs() {
+		for reqs in ['GET / HTTP/1.1\r\nHo', upload, ''] {
+			what := 'ktls=${ktls}: ${reqs.len} bytes and a FIN'
+			mut h := ta_start(backend, ktls, 1, server.Limits{})!
+			if reqs == '' {
+				ta_half_hello(h.port())!
+			} else {
+				got := ta_with_end(h.port(), reqs, true)!
+				assert got == '', '${what}: answered ${got}'
+			}
+			left := ta_until_none(mut h)
+			sw := time.new_stopwatch()
+			h.server_ref().shutdown(3000)
+			waited := sw.elapsed().milliseconds()
+			h.stop()
+			assert left == 0, '${what}: ${left} connections left open'
+			assert waited < 1500, '${what}: held shutdown(3000) for ${waited} ms'
+		}
+	}
+}
+
+// ta_half_hello sends the first bytes of a ClientHello and a FIN while the one
+// worker naps in another client's request.
+fn ta_half_hello(port int) ! {
+	mut busy := ta_dial(port)!
+	busy.write_string('GET /nap HTTP/1.1\r\nHost: x\r\n\r\n')!
+	time.sleep(ta_nap / 3) // the worker is inside /nap
+	fd := transport.dial_tcp('127.0.0.1', port)!
+	assert testkit.fd_write_all(fd, [u8(0x16), 0x03, 0x01, 0x00, 0xc8, 0x01], 2000)
+	transport.close_fd(fd)
+	assert ta_read_n(mut busy, ta_ok.len) == ta_ok
+	busy.shutdown() or {}
 }
 
 // A .close whose response is far larger than one write of the socket (4 KiB
@@ -1320,7 +1368,13 @@ fn test_kqueue_tls_taken_over_client_close_is_noticed() ! {
 
 fn test_kqueue_tls_upgrade_with_end_of_stream() ! {
 	$if macos {
-		check_tls_upgrade_with_end_of_stream(unsafe { server.IOBackend(0) }, true)!
+		check_tls_upgrade_with_end_of_stream(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_dead_client_is_noticed() ! {
+	$if macos {
+		check_tls_dead_client_is_noticed(unsafe { server.IOBackend(0) })!
 	}
 }
 
@@ -1418,7 +1472,13 @@ fn test_epoll_tls_taken_over_client_close_is_noticed() ! {
 
 fn test_epoll_tls_upgrade_with_end_of_stream() ! {
 	$if linux {
-		check_tls_upgrade_with_end_of_stream(.epoll, false)!
+		check_tls_upgrade_with_end_of_stream(.epoll)!
+	}
+}
+
+fn test_epoll_tls_dead_client_is_noticed() ! {
+	$if linux {
+		check_tls_dead_client_is_noticed(.epoll)!
 	}
 }
 
@@ -1528,7 +1588,13 @@ fn test_iocp_tls_taken_over_client_close_is_noticed() ! {
 
 fn test_iocp_tls_upgrade_with_end_of_stream() ! {
 	$if windows {
-		check_tls_upgrade_with_end_of_stream(.iocp, true)!
+		check_tls_upgrade_with_end_of_stream(.iocp)!
+	}
+}
+
+fn test_iocp_tls_dead_client_is_noticed() ! {
+	$if windows {
+		check_tls_dead_client_is_noticed(.iocp)!
 	}
 }
 

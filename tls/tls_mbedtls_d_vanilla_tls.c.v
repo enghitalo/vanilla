@@ -37,6 +37,7 @@ fn C.vtls_session_free(sess voidptr)
 fn C.vtls_handshake(sess voidptr) int
 fn C.vtls_read(sess voidptr, buf &u8, len u64) int
 fn C.vtls_mark_readable(sess voidptr)
+fn C.vtls_mark_fin(sess voidptr)
 fn C.vtls_write(sess voidptr, buf &u8, len u64) int
 fn C.vtls_enable_ktls(sess voidptr, fd int) int
 fn C.vtls_ktls_active(sess voidptr) int
@@ -315,6 +316,14 @@ pub fn (s &Session) read_into(ptr &u8, len int) int {
 // the socket drained, handshake and read_into answer `want` without a syscall.
 pub fn (s &Session) mark_readable() {
 	C.vtls_mark_readable(s.sess)
+}
+
+// mark_fin is mark_readable for an edge that also says the peer's FIN is in
+// the socket (EPOLLRDHUP). A read that comes back short tells the session that
+// the socket is drained, but nothing about a FIN behind those bytes, and no
+// other edge would report it.
+pub fn (s &Session) mark_fin() {
+	C.vtls_mark_fin(s.sess)
 }
 
 // write_from encrypts and sends up to `len` bytes from `ptr` and returns how

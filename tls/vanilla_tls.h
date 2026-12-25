@@ -98,6 +98,11 @@ int vtls_write(void *sess, const unsigned char *buf, size_t len);
 // raises a new edge for any byte that arrives later.
 void vtls_mark_readable(void *sess);
 
+// The same, on an edge that also says the peer's FIN is in the socket
+// (EPOLLRDHUP). A recv that came back short does not show a FIN queued behind
+// its bytes, and no new edge would, so reads go on until they meet it.
+void vtls_mark_fin(void *sess);
+
 // Read the TLS stream (handshake, read, write) the way the edge-triggered
 // workers need it: a "want" result means the socket really is drained (or
 // full), never that Mbed TLS stopped early with records still buffered — a
