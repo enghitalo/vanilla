@@ -10,6 +10,8 @@
 //   - a parked client that leaves frees its slot at once, and its
 //     request-owned fd is closed;
 //   - what a client sent before its FIN is still answered once the park ends;
+//   - on epoll, that and nothing else decides what a FIN does to a parked
+//     request: not the event it comes on, nor a response still going out (#429);
 //   - a caller-owned fd (watch_fd_persistent) outlives the client parked on
 //     it: the reply still due is consumed by an orphaned run, and the next
 //     request on that fd gets its own reply;
@@ -65,6 +67,7 @@ fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
+fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
 fn C.signal(sig int, handler voidptr) voidptr
 fn C.clock_gettime(clk int, ts &C.timespec) int
 
@@ -72,6 +75,8 @@ const wp_wait_req = 'GET /wait HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_ok_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_pool_req = 'GET /pool HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_self_req = 'GET /self HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_big_req = 'GET /big HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
+const wp_nap_req = 'GET /nap HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_nowatch_req = 'GET /nowatch HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_stream_req = 'GET /stream HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const wp_queued_req = 'GET /queued HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
@@ -96,6 +101,11 @@ const wp_stream_head = 'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnect
 const wp_chunk_head = '1\r\n'.bytes()
 const wp_chunk_tail = '\r\n'.bytes()
 const wp_last_chunk = '0\r\n\r\n'.bytes()
+
+// /big: more than the two sockets hold, so the rest waits for the client.
+const wp_big_len = 6 * 1024 * 1024
+const wp_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: 6291456\r\nConnection: keep-alive\r\n\r\n'.bytes()
+const wp_nap = time.Duration(60 * time.millisecond)
 
 const wp_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
 
@@ -183,6 +193,9 @@ fn wp_target_is(req []u8, target string) bool {
 //              suspend
 //   /dial/P  — connects to port P on loopback, parked, and answers wp_ok, or
 //              wp_dial_failed
+//   /big     — wp_big_head and wp_big_len bytes, .done
+//   /nap     — holds the worker for wp_nap, then wp_ok: what other clients
+//              send meanwhile reaches it in one event
 //   other    — wp_ok, .done
 fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	mut s := unsafe { wp }
@@ -280,6 +293,18 @@ fn wp_handler(req []u8, mut res []u8, client_fd int, _worker_state voidptr, mut 
 		}
 		event_loop.watch_fd(fd, .writable, wp_dial_done, unsafe { nil })
 		return .suspend
+	}
+	if wp_target_is(req, '/big') {
+		res << wp_big_head
+		old := res.len
+		unsafe {
+			res.grow_len(wp_big_len)
+			vmemset(&res[old], `b`, wp_big_len)
+		}
+		return .done
+	}
+	if wp_target_is(req, '/nap') {
+		time.sleep(wp_nap)
 	}
 	res << wp_ok
 	return .done
@@ -662,6 +687,168 @@ fn check_parked_then_pipelined_then_fin(backend server.IOBackend) ! {
 	assert got == want, '${backend}: got ${got.bytestr()}'
 	assert idle_cpu <= wp_idle_cpu_ms, '${backend}: the server used ${idle_cpu} ms of CPU in ${wp_idle_ms} ms parked behind a half-closed peer'
 	assert wp_until(&srv.active_conns.n, 0)
+}
+
+// wp_send_then_fin sends `writes`, one after the other, and then the client's
+// FIN: in an event of its own, or, with `one_event`, in the one that brings the
+// last of them (the only worker naps in another client's request meanwhile).
+fn wp_send_then_fin(backend server.IOBackend, port int, fd int, writes [][]u8, one_event bool) ! {
+	for i, w in writes {
+		if one_event && i == writes.len - 1 {
+			busy := wp_dial(port)!
+			wp_send(backend, busy, wp_nap_req)!
+			time.sleep(wp_nap / 3) // the worker is in the nap
+			wp_send(backend, fd, w)!
+			socket.shutdown_write(fd)
+			mut ok := []u8{len: wp_ok.len}
+			C.vanilla_recv(busy, ok.data, u64(ok.len), C.MSG_WAITALL)
+			transport.close_fd(busy)
+			return
+		}
+		wp_send(backend, fd, w)!
+		time.sleep(10 * time.millisecond)
+	}
+	socket.shutdown_write(fd)
+}
+
+// A client half-closes with a request parked. Its bytes alone decide what it
+// gets, whatever the writes they came in and the event the FIN came on (#429):
+//   - all that is owed before the parked request, also when it is still going
+//     out (a client that reads late);
+//   - the parked request's answer when more requests follow it, and then
+//     theirs;
+//   - not the answer of a request with nothing behind it: its client looks
+//     like one that left. The request is dropped at once, its fd closed;
+//   - the answer of a request parked on the client's own socket ('self'),
+//     though: it waits for room to go on answering;
+//   - the close, always.
+// `waits` is how many of the requests, in a row, park; the check ends each of
+// those parks but the last when `dropped`.
+fn check_half_close_while_parked(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { wp }
+	mut srv := h.server_ref()
+	mut big := wp_big_head.clone()
+	big << []u8{len: wp_big_len, init: `b`}
+	mut wrong := []string{}
+	for name in ['wait', 'big wait', 'wait ok', 'wait wait', 'big wait ok', 'big ok wait wait ok',
+		'self', 'big self'] {
+		mut reqs := [][]u8{}
+		mut want := []u8{}
+		words := name.split(' ')
+		dropped := words.last() == 'wait'
+		mut to_end := 0 // parks the check ends
+		for i, word in words {
+			reqs << match word {
+				'wait' { wp_wait_req }
+				'big' { wp_big_req }
+				'self' { wp_self_req }
+				else { wp_ok_req }
+			}
+			if word == 'wait' {
+				if i < words.len - 1 {
+					want << wp_waited
+					to_end++
+				}
+			} else {
+				want << match word {
+					'big' { big }
+					'self' { wp_self }
+					else { wp_ok }
+				}
+			}
+		}
+		mut joined := []u8{}
+		for r in reqs {
+			joined << r
+		}
+		for one_write in [true, false] {
+			for one_event in [true, false] {
+				if one_write && reqs.len == 1 {
+					continue
+				}
+				what := '${name}: ' + if one_write { 'one write' } else { 'a write each' } +
+					if one_event { ', the FIN with the last' } else { ', then the FIN' }
+				stdatomic.store_i64(&s.parked, 0)
+				fd := wp_dial(h.port())!
+				tv := C.timeval{
+					tv_sec: 3
+				}
+				C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVTIMEO, &tv, sizeof(tv))
+				wp_send_then_fin(backend, h.port(), fd, if one_write { [joined] } else { reqs },
+					one_event)!
+				mut ends := []int{}
+				for i in 0 .. to_end + int(dropped) {
+					wp_parked(backend, i + 1) or { return error('${what}: ${err}') }
+					ends << int(stdatomic.load_i64(&s.wait_w))
+					if i < to_end {
+						wp_trigger(`x`)
+					}
+				}
+				got := wp_read_to_eof(fd)
+				if got != want {
+					wrong << '${what}: ${got.len} bytes of ${want.len}'
+				}
+				// The connection is gone before the client closes its end.
+				if !wp_until(&srv.active_conns.n, 0) {
+					wrong << '${what}: the connection is still open'
+				}
+				transport.close_fd(fd)
+				if dropped {
+					b := u8(1)
+					if C.vanilla_write(ends.last(), &b, 1) != -1 {
+						wrong << '${what}: the fd of the dropped request is still open'
+					}
+				}
+				for w in ends {
+					C.close(w)
+				}
+				if !wp_until(&srv.active_conns.n, 0) {
+					return error('${backend}: ${what}: the connection never ends')
+				}
+			}
+		}
+	}
+	assert wrong == [], '${backend}: ${wrong.join('\n')}'
+	assert wp_none_in_flight(mut h)!
+}
+
+// The FIN of a client whose request parks on its own socket, in the batch of
+// events that ends the park before it. There the request can lose its watch
+// (#440): nothing would resume it, so the FIN has to end the connection, whether
+// or not the answer went out.
+fn check_fin_with_a_self_park_behind_another(backend server.IOBackend) ! {
+	mut h := wp_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut srv := h.server_ref()
+	fd := wp_dial(h.port())!
+	tv := C.timeval{
+		tv_sec: 2
+	}
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVTIMEO, &tv, sizeof(tv))
+	mut two := wp_wait_req.clone()
+	two << wp_self_req
+	wp_send(backend, fd, two)!
+	wp_parked(backend, 1)!
+	busy := wp_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+		transport.close_fd(busy)
+	}
+	wp_send(backend, busy, wp_nap_req)!
+	time.sleep(wp_nap / 3) // the worker is in the nap
+	wp_trigger(`x`) // first: the park's fd is ready
+	time.sleep(5 * time.millisecond)
+	socket.shutdown_write(fd) // then the FIN
+	got := wp_read_to_eof(fd)
+	assert got.len >= wp_waited.len && got[..wp_waited.len] == wp_waited, '${backend}: got ${got.bytestr()}'
+	assert wp_until(&srv.active_conns.n, 1), '${backend}: the connection of a client that half-closed never ends'
+	assert wp_none_in_flight(mut h)!
 }
 
 // A caller-owned fd (watch_fd_persistent: a pooled connection) outlives the
@@ -1366,6 +1553,18 @@ fn test_epoll_parked_client_gone() ! {
 fn test_epoll_parked_then_pipelined_then_fin() ! {
 	$if linux {
 		check_parked_then_pipelined_then_fin(.epoll)!
+	}
+}
+
+fn test_epoll_fin_with_a_self_park_behind_another() ! {
+	$if linux {
+		check_fin_with_a_self_park_behind_another(.epoll)!
+	}
+}
+
+fn test_epoll_half_close_while_parked() ! {
+	$if linux {
+		check_half_close_while_parked(.epoll)!
 	}
 }
 
