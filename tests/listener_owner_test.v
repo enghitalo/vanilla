@@ -57,11 +57,21 @@ fn lo_handler_b(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut
 	return .done
 }
 
-const lo_slow_ms = 400
+// LoBusy holds lo_handler_slow: it returns once `hold` is 0, or after ten
+// seconds.
+struct LoBusy {
+mut:
+	hold i64
+}
+
+const lo_busy = &LoBusy{}
 
 // lo_handler_slow keeps its worker busy: a request in flight for the drain.
 fn lo_handler_slow(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
-	time.sleep(lo_slow_ms * time.millisecond)
+	sw := time.new_stopwatch()
+	for stdatomic.load_i64(&lo_busy.hold) != 0 && sw.elapsed().seconds() < 10 {
+		time.sleep(time.millisecond)
+	}
 	core.append_str(mut out, lo_a)
 	return .done
 }
@@ -109,8 +119,10 @@ fn lo_answers(mut h vtest.Harness, n int, want string) !int {
 	return ok
 }
 
-// lo_start_busy starts a one-worker server whose worker is inside a request.
+// lo_start_busy starts a one-worker server whose worker is inside a request,
+// until lo_busy.hold is 0.
 fn lo_start_busy(path string) !&vtest.Harness {
+	stdatomic.store_i64(&lo_busy.hold, 1)
 	mut h := vtest.start(server.ServerConfig{
 		unix_socket_path: path
 		workers:          1
@@ -205,9 +217,10 @@ fn check_calls_meanwhile(uds bool) ! {
 	sw := time.new_stopwatch()
 	srv.shutdown(0)
 	at_once := sw.elapsed().milliseconds()
+	stdatomic.store_i64(&lo_busy.hold, 0)
 	left := [<-done, <-done]
 	h.stop()
-	assert at_once < lo_slow_ms / 2, 'uds ${uds}: shutdown(0) waited ${at_once} ms'
+	assert at_once < 3000, 'uds ${uds}: shutdown(0) waited ${at_once} ms'
 	assert left == [i64(0), 0], 'uds ${uds}: a shutdown(5000) returned with the request still running'
 }
 
@@ -279,6 +292,7 @@ fn test_epoll_drain_leaves_the_next_servers_path() ! {
 		handler:          lo_handler_b
 	})!
 	draining := stdatomic.load_i64(&srv.inflight[0].n)
+	stdatomic.store_i64(&lo_busy.hold, 0)
 	_ := <-done
 	served := lo_answers(mut b, 4, lo_b)!
 	a.stop()
@@ -325,6 +339,8 @@ fn test_epoll_shutdown_before_run_closes_listener() ! {
 // The issue's sequence, many times over: each server B gets the number of the
 // listener server A had, and every connection must reach B's handler, none a
 // stopped server's acceptor.
+// The old race hit only now and then, so this one is a smoke test:
+// the held acceptor and the second call above always caught it.
 fn test_epoll_stopped_server_takes_no_connection_of_the_next() ! {
 	path := lo_path('ab', true)
 	rounds := 16

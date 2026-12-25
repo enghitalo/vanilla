@@ -272,8 +272,9 @@ pipelining are family-agnostic. What changed:
    examples' documented handling of a failed `getpeername`). `local_port`
    returns `-1` the same way. The UDS-native replacement for IP identity is
    `socket.peer_cred` (§6).
-6. **Lifecycle**: `Server.shutdown` unlinks the socket file after the drain;
-   the unlink-before-bind (item 1) covers non-graceful exits. `bind()` creates
+6. **Lifecycle**: `Server.shutdown` unlinks the socket file before it closes
+   the listener, so the path is free for the next server from then on; the
+   unlink-before-bind (item 1) covers non-graceful exits. `bind()` creates
    the file as `0777 & ~umask` and there is no `unix_socket_mode` option:
    set a restrictive umask before `new_server`, or — portable, and what §6
    recommends anyway — gate access with the socket's directory.

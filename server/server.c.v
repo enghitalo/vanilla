@@ -79,7 +79,7 @@ pub mut:
 	// listener_state says which thread may close socket_fd (socket.hold_listener):
 	// on epoll its acceptor, while run() accepts on it, so its number is never
 	// freed under an accept() (#163). No acceptor of the other backends holds it
-	// yet: there shutdown() closes it.
+	// yet: there shutdown() closes it (io_uring: #433).
 	listener_state &core.Counter = &core.Counter{}
 	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
 	// (empty on the other backends), opaque here and never freed (ConnHandles

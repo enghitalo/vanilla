@@ -44,7 +44,7 @@ fn fill_sockaddr_un(path string, mut a C.sockaddr_un) ! {
 
 // unlink_socket_path removes a socket file, ignoring errors (the path may
 // never have existed). Called before bind (stale socket from a previous run
-// would make bind fail with EADDRINUSE) and after shutdown (cleanup).
+// would make bind fail with EADDRINUSE) and as the server stops (cleanup).
 pub fn unlink_socket_path(path string) {
 	C.unlink(&char(path.str))
 }
