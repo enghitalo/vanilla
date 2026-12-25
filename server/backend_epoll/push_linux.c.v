@@ -16,6 +16,7 @@ module backend_epoll
 // a post for a connection that is gone, its number maybe reused, is dropped
 // here and counted (Mailbox.stale), never delivered to the new owner.
 import core
+import epoll
 import sync.stdatomic
 
 #include "@VMODROOT/core/libc_shim.h"
@@ -304,6 +305,11 @@ fn deliver_wake(mut reactor Reactor, epoll_fd int, fd int, reason core.WakeReaso
 			flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 		} else if pending_own(cs) > st.push_watermark {
 			close_conn(epoll_fd, fd, active_conns, mut st) // not reading: no point flushing
+		} else if el.last_watched == fd && cs.awaiting_fd == fd {
+			// It made the watch that its connection is parked on again, on the
+			// client's own socket, which is registered for the watch's event alone
+			// now: the flush asks for room again (#467).
+			epoll.mod_fd_in_epoll(epoll_fd, fd, client_in() | u32(C.EPOLLOUT))
 		}
 		return true // else the parked flush sends it
 	}

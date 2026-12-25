@@ -583,9 +583,16 @@ fn detach_rejected_watch(mut reactor Reactor, epoll_fd int, ext_fd int, client_f
 	}
 	if ext_fd == client_fd {
 		// A watch on the client's own socket: drop the watch and give the socket
-		// back its connection registration. Only close_conn closes the socket.
+		// back its connection registration, with room asked for if a flush
+		// waits for it (#467). Only close_conn closes the socket.
 		reactor.reactor_clear(ext_fd)
-		epoll.mod_fd_in_epoll(epoll_fd, ext_fd, client_in())
+		st := reactor.st
+		mut events := client_in()
+		if unsafe { st != nil } && ext_fd < st.conns.len && unsafe { st.conns[ext_fd] != nil }
+			&& st.conns[ext_fd].write_deadline != 0 {
+			events |= u32(C.EPOLLOUT)
+		}
+		epoll.mod_fd_in_epoll(epoll_fd, ext_fd, events)
 		return
 	}
 	if reactor.watches[ext_fd].queue.len > 0 {

@@ -24,7 +24,10 @@
 //     for that room still goes out;
 //   - a client that leaves ends the connection in every one of them;
 //   - a watch_fd_stream that is refused, because the fd is another watch's,
-//     leaves that watch as it was.
+//     leaves that watch as it was;
+//   - a wake fn that watches the socket while a flush waits for room does not
+//     stop that flush, whether its connection is parked there or not, or the fn
+//     then watches a fd that is refused (#467).
 import core
 import server
 import sync.stdatomic
@@ -372,4 +375,77 @@ fn test_a_refused_wait_leaves_the_watch() ! {
 	assert os_until(&s.runs, 1), 'the watch lost its interest to the one refused'
 	os_end(mut h, fd)
 	C.close(int(sv[1]))
+}
+
+// A connection taken over, which writes more than the sockets hold and then
+// parks on its own socket ('p'), or not. Its wake fn watches that socket.
+struct OsWoken {
+mut:
+	handle core.ConnHandle
+	big    i64 // big replies written
+	wakes  i64
+}
+
+const os_no_fd = 900_000 // open nowhere: epoll refuses it
+const os_woken = &OsWoken{}
+
+fn os_wake_again(mut _out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut el core.EventLoop) core.Step {
+	mut s := unsafe { os_woken }
+	if el.reason() == .posted {
+		el.watch_fd(fd, .readable, os_readable, unsafe { nil })
+		if el.post_tag() == 2 {
+			el.watch_fd(os_no_fd, .readable, os_readable, unsafe { nil })
+		}
+		stdatomic.add_i64(&s.wakes, 1)
+	}
+	return .suspend
+}
+
+fn os_big_lines(buf []u8, mut out []u8, fd int, _takeover voidptr, _state voidptr, mut el core.EventLoop) (int, core.Step) {
+	mut s := unsafe { os_woken }
+	s.handle = el.subscribe(os_wake_again, unsafe { nil })
+	out << []u8{len: os_big_len, init: `b`}
+	parks := buf[0] == `p`
+	if parks {
+		el.watch_fd(fd, .readable, os_readable, unsafe { nil })
+	}
+	stdatomic.add_i64(&s.big, 1)
+	return buf.len, if parks { core.Step.suspend } else { core.Step.done }
+}
+
+fn os_upgrade_big(_req []u8, mut out []u8, _fd int, _state voidptr, mut _el core.EventLoop) core.Step {
+	if !core.queue_takeover(os_big_lines, unsafe { nil }) {
+		return .close
+	}
+	core.append_str(mut out, os_ok)
+	return .done
+}
+
+fn test_a_wake_fn_that_watches_the_socket_of_a_flush() ! {
+	$if tinyc {
+		return // takeover is inert there (#173)
+	}
+	mut s := unsafe { os_woken }
+	for how in ['parked', 'open', 'refused'] {
+		stdatomic.store_i64(&s.big, 0)
+		stdatomic.store_i64(&s.wakes, 0)
+		mut h := vtest.start(server.ServerConfig{
+			io_multiplexing:      .epoll
+			push_mailbox_slots:   16
+			push_watermark_bytes: os_big_len + 1024 // above what may wait, or the wake fn cuts its connection
+			workers:              1
+			handler:              os_upgrade_big
+		})!
+		fd := os_dial(h)!
+		os_send(fd, '/up')
+		assert os_take(fd, os_ok.len).bytestr() == os_ok
+		assert testkit.fd_write_all(fd, how.bytes(), 5000)
+		assert os_until(&s.big, 1)
+		time.sleep(30 * time.millisecond) // the flush has filled the socket
+		assert s.handle.post_wake(if how == 'refused' { u64(2) } else { 1 }) == .ok
+		assert os_until(&s.wakes, 1)
+		got := os_take(fd, os_big_len).len
+		assert got == os_big_len, '${how}: the flush stopped at ${got} bytes'
+		os_end(mut h, fd)
+	}
 }
