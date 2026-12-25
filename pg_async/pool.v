@@ -40,9 +40,9 @@ const rollback_timeout = u64(5 * time.second)
 // event_loop.watch_fd_persistent, several requests on one fd when they
 // pipeline. The epoll worker (plain HTTP and HTTPS), kqueue and io_uring keep
 // such an fd open when a parked client leaves, and run every request parked
-// on it, in order. IOCP and poll cannot park a request. Park deadlines and
-// PgConn.cancel need the epoll or the kqueue worker; start_maintenance needs
-// a timerfd (Linux: elsewhere call maintain() from your own timer).
+// on it, in order. They enforce park deadlines and run PgConn.cancel too. IOCP
+// and poll cannot park a request. start_maintenance needs a timerfd (Linux:
+// elsewhere call maintain() from your own timer).
 pub struct PgPool {
 mut:
 	conns []PgConn

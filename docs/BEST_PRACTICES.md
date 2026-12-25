@@ -401,7 +401,9 @@ tombstone's run then sees the hangup, and releases the connection. A
 it in the timeout branch then. The epoll worker drops the tombstone once the
 number names another file, a client or an fd you watch, whose events it
 would otherwise take
-([vanilla#342](https://github.com/enghitalo/vanilla/issues/342)). Never close
+([vanilla#342](https://github.com/enghitalo/vanilla/issues/342)). io_uring
+cannot tell when the number goes to another **pooled** fd: there, always
+`shutdown(2)` before the `close(2)`. Never close
 a connection that other requests still wait on, though: they wait for their
 deadlines, or are closed once the number names another file. Shut it down,
 and their runs see the hangup.

@@ -283,7 +283,7 @@ fn ct_listener() !CtListener {
 
 // A CancelRequest whose connect is still in progress waits for it on a
 // background watch, then goes out as protocol 3.0 lays it out. Where no
-// background watch can run (every worker but the epoll plain one) cancel()
+// background watch can run (the poll backend) cancel()
 // fails and leaves nothing behind; while one is in flight a second cancel()
 // is a no-op; without BackendKeyData there is nothing to send.
 fn test_cancel_waits_for_its_connect_on_a_background_watch() ! {

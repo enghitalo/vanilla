@@ -252,7 +252,7 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // kind it does not watch): the request then has no watch, and suspending closes
 // its connection. The io_uring worker hears of a fd that is not open only
 // after the call, so there the continuation runs once, with ready_fd_error,
-// and a watch it makes on that fd is the one refused.
+// and what is refused is a watch it then makes on a fd that is not open.
 // A fd below 0 (a timer or a pipe that failed to open) is no watch: nothing is
 // armed and nothing ends (the call keeps the watch it made before, if any).
 // Check the fd before the call and answer without suspending when there is
@@ -285,6 +285,10 @@ fn (mut event_loop EventLoop) set_deadline(fd int, timeout_ms int) {
 // watch_fd() so they are closed on disconnect and do not leak. A continuation
 // that watches such an fd again (the reply came in part) calls this again: a
 // plain watch_fd() there makes the fd the request's, closed on disconnect.
+// Only fds watched this way are shared: every watch on one that other requests
+// wait on has to be persistent. (The io_uring worker takes any other watch
+// there, watch_fd() or watch_fd_background(), for one on a new file under the
+// number, and closes the connections that wait on the old one.)
 pub fn (mut event_loop EventLoop) watch_fd_persistent(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) {
 	event_loop.set_deadline(fd, 0)
 	event_loop.persistent = true

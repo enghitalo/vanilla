@@ -98,8 +98,8 @@ Connection: keep-alive
   server-wide `Limits.park_timeout_ms` applies (none by default). When the
   deadline passes, `on_ready` runs with `event_loop.timed_out()`. It answers
   504 and cancels every member still open: a timer is re-armed to fire at
-  once (an upstream socket would get `shutdown(2)`). Park deadlines are
-  enforced by the epoll worker only; on io_uring the budget does nothing.
+  once (an upstream socket would get `shutdown(2)`). Both Linux
+  backends enforce park deadlines.
 - [fan_out.h](src/fan_out.h) holds the three epoll calls, so V never models
   `union epoll_data` (see `epoll/epoll_shim.h` for why).
 

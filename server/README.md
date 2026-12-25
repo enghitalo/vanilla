@@ -64,9 +64,8 @@ per-request allocation.
   The watch it stops waiting on is retired — a request-owned fd leaves the
   event loop; a persistent fd keeps a tombstone that consumes the reply still
   due, in order, in a run that sees `event_loop.orphaned()` (see
-  `core.EventLoop.timed_out`, `core.EventLoop.orphaned`). The epoll worker
-  enforces it, with or without TLS, and so do kqueue and IOCP; on io_uring a
-  deadline watch is a plain watch.
+  `core.EventLoop.timed_out`, `core.EventLoop.orphaned`). Every worker that
+  runs watches enforces it, with or without TLS.
   `event_loop.watch_fd_background(...)` arms a clientless watch from a handler
   or continuation (fire-and-forget I/O on the worker, e.g. pg_async's
   CancelRequest; every worker but the poll backend's, false there).
@@ -182,8 +181,7 @@ Behind a load balancer that pools upstream connections, keep `idle_timeout_ms`
 longer than the balancer's own idle timeout, or it will reuse a connection the
 server is closing and answer 502.
 
-kqueue (macOS) and IOCP (Windows) enforce every limit and timeout; io_uring
-every one but the park deadlines.
+io_uring, kqueue (macOS) and IOCP (Windows) enforce every limit and timeout.
 
 ### Running out of file descriptors
 

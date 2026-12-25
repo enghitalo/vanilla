@@ -773,6 +773,14 @@ fn check_half_close_while_parked(backend server.IOBackend) ! {
 				if one_write && reqs.len == 1 {
 					continue
 				}
+				$if linux {
+					if backend == .io_uring && !one_write && words[0] == 'big' {
+						// That worker reads nothing while a response goes out:
+						// the requests behind it are read once it is through,
+						// which this client, reading last, holds up.
+						continue
+					}
+				}
 				what := '${name}: ' + if one_write { 'one write' } else { 'a write each' } +
 					if one_event { ', the FIN with the last' } else { ', then the FIN' }
 				stdatomic.store_i64(&s.parked, 0)

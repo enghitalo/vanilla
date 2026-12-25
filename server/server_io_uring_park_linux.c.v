@@ -242,6 +242,10 @@ fn iou_disarm_hangup(worker &io_uring.Worker, mut conn io_uring.Connection) {
 //     then has nothing behind it: the next park arms the poll again, which
 //     completes at once.
 //
+// A request parked on the client's own socket is not dropped: it waits for room
+// to go on answering, and the client may still be reading. If it is not, the
+// socket fails, and that watch reports it.
+//
 // A connection that is not parked needs none of this: its recv or its send
 // reports the same.
 @[noinline]
@@ -251,15 +255,11 @@ fn handle_io_uring_hangup(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, acti
 		return // released since
 	}
 	conn.hangup_armed = false
-	if conn.awaiting_fd < 0 || cqe.res < 0 {
+	if conn.awaiting_fd < 0 || cqe.res < 0 || conn.awaiting_fd == conn.fd {
 		return
 	}
 	failed := u32(cqe.res) & (io_uring.pollerr | io_uring.pollhup) != 0
-	if failed {
-		if conn.awaiting_fd == conn.fd {
-			return // parked on its own socket: that watch reports it
-		}
-	} else {
+	if !failed {
 		if conn.read_buf.len > 0 {
 			return
 		}

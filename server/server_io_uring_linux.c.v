@@ -566,7 +566,12 @@ fn handle_io_uring_write(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 		} else {
 			unsafe { &u8(conn.response_buffer.data) + conn.bytes_sent }
 		}
-		iou_arm_send(worker, mut *conn, ptr, u64(pending_total - conn.bytes_sent), limits)
+		if !iou_arm_send(worker, mut *conn, ptr, u64(pending_total - conn.bytes_sent),
+			limits) {
+			// SQ full: no completion would ever come for it again. Drop it.
+			iou_inflight_add(worker, -1)
+			iou_release(worker, mut *conn, active_conns, track)
+		}
 		return
 	}
 	// Whole response sent — the write is no longer outstanding; release the drain
@@ -771,7 +776,7 @@ fn iou_timed_wait(worker &io_uring.Worker, mut ts io_uring.KernelTimespec, wait_
 
 @[direct_array_access]
 fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, active_conns &core.Counter, ring_entries u32) {
-	io_uring.prepare_accept(&worker.ring, worker.socket_fd, worker.use_multishot)
+	iou_arm_accept(worker) // on_worker_start may have filled the SQ
 
 	// The deadline sweep runs only when a timeout (read, write or idle) is
 	// configured; otherwise the loop blocks indefinitely — no clock read, no wake

@@ -282,7 +282,7 @@ concatenates, interpolates or allocates per request. The
   original plan (a fixed 5-second `epoll_wait`/`kevent` timeout) was not used:
   a rate-limited sweep costs nothing when no timeout is configured (PR #151).
   Parked requests are bounded by `Limits.park_timeout_ms` /
-  `watch_fd_deadline` (PR #249, #200; the epoll, kqueue and IOCP workers). An
+  `watch_fd_deadline` (PR #249, #200; every worker but poll's). An
   `http1_1.upstream` exchange ends at whichever passes first, its own deadline
   (the pool's maintenance timer) or `park_timeout_ms`, which bounds each wait,
   with `.timeout` either way (#322).
