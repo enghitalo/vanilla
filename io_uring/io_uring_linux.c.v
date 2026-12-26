@@ -811,15 +811,32 @@ pub mut:
 	// Where the bytes its ConnHandler has not consumed begin in read_buf: they do
 	// not move while that recv is in flight.
 	read_head int
+	// Its open waits (core.EventLoop.watch_fd_stream), in no order. The capacity
+	// stays with the slot.
+	streams []StreamWait
+	// stranded: the app closed the file that a wait of it was on. It is closed
+	// shortly, after that wait's last call.
+	stranded bool
+}
+
+// StreamWait is an open wait of a taken-over connection, in its list.
+pub struct StreamWait {
+pub mut:
+	fd    int // the fd whose queue has its slot
+	timer int = -1 // where its deadline is in Worker.timers, -1 without one
+	key   voidptr // the payload: what names it on the connection
 }
 
 // ParkTimer is one armed park deadline (the server's iou_arm_park_timer), or
-// with `wake` a wake_after timer: when it is due (monotonic ns), and whose it is.
+// with `wake` a wake_after timer, or with `wait` >= 0 the deadline of that entry
+// of Connection.streams: when it is due (monotonic ns), and whose it is.
 pub struct ParkTimer {
 pub:
 	at   u64
 	conn &Connection = unsafe { nil }
 	wake bool
+pub mut:
+	wait i32 = -1
 }
 
 // ClosedNote is a .closed notification due: the subscription that ended
@@ -829,6 +846,10 @@ pub:
 	wake_fn   voidptr
 	sub_state voidptr
 	conn_id   u64
+	// The last call of a wait instead, .cancelled, and the connection to close
+	// after it, nil = none.
+	cancelled bool
+	stranded  &Connection = unsafe { nil }
 }
 
 // ==================== Worker Structure ====================
@@ -1006,6 +1027,11 @@ pub fn pool_release(mut w Worker, mut c Connection) {
 		c.takeover = unsafe { nil }
 		c.takeover_state = unsafe { nil }
 		c.read_head = 0
+		c.stranded = false
+		if c.streams.cap > 64 {
+			unsafe { c.streams.free() }
+			c.streams = []StreamWait{}
+		}
 	}
 	c.bytes_sent = 0
 	c.close_after_send = false
@@ -1070,6 +1096,7 @@ pub fn pool_free(mut w Worker) {
 		for i in w.used_lo .. w.conns.len {
 			w.conns[i].read_buf.free()
 			w.conns[i].response_buffer.free()
+			w.conns[i].streams.free()
 		}
 		w.conns.free()
 		w.free_stack.free()

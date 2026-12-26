@@ -14,7 +14,7 @@
 //     while the region is still going out, and behind another region: the
 //     answers arrive whole and in order;
 //   * requests behind a file too large to be copied ahead of them wait for it,
-//     however slowly the client takes it (IOCP);
+//     however slowly the client takes it (epoll, IOCP);
 //   * .close after a region, and a client that half-closes while one is
 //     going out: all of it arrives, then an orderly close;
 //   * a client that stops reading mid-file is closed by write_timeout_ms, one
@@ -852,9 +852,10 @@ fn check_held_continue_outlives_read_timeout(backend server.IOBackend) ! {
 // behind it. The file is past the pending cap, so the worker cannot copy it
 // ahead of the second answer: the requests wait, with no read deadline, and
 // what comes meanwhile is neither lost nor served early. Reading again, the
-// client gets the four answers whole and in order. IOCP only: over plaintext the
-// other workers copy the file into the write buffer, and its cap ends the
-// connection (TLS ones hold: check_past_cap_file in tests/tls_static_test.v).
+// client gets the four answers whole and in order. epoll and IOCP: over plaintext
+// the kqueue worker copies the file into the write buffer, and its cap ends the
+// connection (#410; TLS ones hold: check_past_cap_file in
+// tests/tls_static_test.v).
 fn check_requests_behind_a_held_file(backend server.IOBackend) ! {
 	accepted := &core.Counter{}
 	mut h := vtest.start(server.ServerConfig{
@@ -936,6 +937,44 @@ fn check_oversized_request_behind_region(backend server.IOBackend) ! {
 	if !c.eof || c.reset {
 		return error('${backend}: a 413 behind a region: eof=${c.eof} reset=${c.reset}, want an orderly close')
 	}
+	qf_handoffs(backend, accepted, 1)!
+	assert out.active_after == 0
+}
+
+// check_oversized_request_with_its_region: GET /whole and all of a request that
+// outgrows Limits.max_request_bytes, in one write. Nothing comes from the client
+// after it, so the 413 that waits for the file follows it with no other event.
+fn check_oversized_request_with_its_region(backend server.IOBackend) ! {
+	accepted := &core.Counter{}
+	mut want := qf_want(qf_get_whole)
+	want << response.status_413_response
+	mut both := qf_get_whole.clone()
+	both << 'GET / HTTP/1.1\r\nX-Pad: '.bytes()
+	both << []u8{len: 40 * 1024, init: `a`}
+	out := vtest.drive(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         qf_handler(true, accepted)
+		workers:         1
+		limits:          server.Limits{
+			max_request_bytes: 32 * 1024
+		}
+	}, [
+		vtest.Script{
+			rounds:   [
+				vtest.Round{
+					send:  both
+					until: qf_len_reached(want.len)
+				},
+			]
+			then_eof: true
+		},
+	])!
+	c := out.conns[0]
+	if c.connect_err != '' {
+		return error(c.connect_err)
+	}
+	qf_same('${backend}: a 413 with the region ahead of it', c.raw, want)!
+	assert c.eof && !c.reset
 	qf_handoffs(backend, accepted, 1)!
 	assert out.active_after == 0
 }
@@ -1204,6 +1243,24 @@ fn test_epoll_read_timeout_behind_region() ! {
 			return
 		}
 		check_read_timeout_behind_region(.epoll)!
+	}
+}
+
+fn test_epoll_requests_behind_a_held_file() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_requests_behind_a_held_file(.epoll)!
+	}
+}
+
+fn test_epoll_oversized_request_with_its_region() ! {
+	$if linux {
+		if qf_skip() {
+			return
+		}
+		check_oversized_request_with_its_region(.epoll)!
 	}
 }
 
