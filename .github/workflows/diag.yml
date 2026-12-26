@@ -17,3 +17,7 @@ jobs:
           rm -rf vlang || true
           v -cc gcc -run-only 'test_a_hang_up_runs_them_all' -o diag.exe tests/diag_hang_up_test.v
           for i in 1 2 3 4 5 6 7 8 9 10; do ./diag.exe > out.txt 2>&1; echo "DIAG run $i rc=$?"; grep 'assert\|Message' out.txt || true; done
+          v -cc gcc -run-only 'test_diag_close' -o diag2.exe tests/diag_close_test.v
+          for i in 1 2; do ./diag2.exe 2>&1 | grep 'DIAG\|assert\|Message' || true; done
+          v -cc gcc -o diag3.exe -run-only 'test_iocp_close_serves_nothing_more' tests/diag_close_test.v
+          for i in $(seq 1 30); do ./diag3.exe > out.txt 2>&1; echo "DIAG serves_nothing_more rc=$? $(grep -o '[0-9]* of [0-9]* bytes' out.txt | head -1)"; done
