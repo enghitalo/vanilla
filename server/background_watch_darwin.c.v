@@ -8,7 +8,7 @@
 // CancelRequest.
 //
 // Such a watch is a KqWatch whose client_fd is kq_watch_background, armed by
-// kqueue_async_register like any other (one-shot, generation-tagged). It has
+// kqueue_async_register like any other (one report, generation-tagged). It has
 // no deadline and no connection: nothing sweeps it, and it does not count as
 // in flight.
 
@@ -31,7 +31,7 @@ fn (mut w KqWorker) start_background(on_worker_start core.WorkerStartFn) {
 }
 
 // run_background runs a clientless watch's continuation: ext_fd is ready (or
-// failed: ready_err). Its one-shot registration is gone, so the only way the
+// failed: ready_err). Its registration has reported and is off, so the only way the
 // watch stays is the continuation watching THIS fd again and returning
 // .suspend (a periodic refresh). Otherwise it stopped watching ext_fd:
 //   • .done / .close: the runtime closes ext_fd, which also takes a

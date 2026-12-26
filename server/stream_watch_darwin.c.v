@@ -64,17 +64,19 @@ fn kq_watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInteres
 		}
 		if w.wait_again {
 			// Twice in one run: still one wait.
-			if w.join_fd(ext_fd, writable) != .queued {
+			if w.join_fd(ext_fd, writable, true) != .queued {
 				return false
 			}
 			w.watches[ext_fd].cont = cont
+			w.watches[ext_fd].writable = writable
 			return true
 		}
-		if !w.arm_fd(ext_fd, writable) {
+		if !w.arm_again(ext_fd, writable, w.watches[ext_fd].client_fd != kq_watch_free) {
 			return false
 		}
 		w.take_place(ext_fd, KqSlot{
 			client_fd: kq_watch_dead_wait
+			writable:  writable
 			cont:      cont
 			udata:     key
 		}, true, true)
@@ -92,7 +94,7 @@ fn kq_watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInteres
 		return false
 	}
 	if ext_fd < 0 || w.is_conn(ext_fd) || cs.takeover == unsafe { nil } || cs.close_after_flush
-		|| cs.stranded {
+		|| (cs.stranded && w.is_over(cs, key)) {
 		return false
 	}
 	if i >= 0 || (own && w.wait_run == kq_run_expired) {
@@ -104,9 +106,14 @@ fn kq_watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInteres
 		} else {
 			kq_watch_dead_wait
 		})
-		if place == unsafe { nil } || w.join_fd(ext_fd, writable) != .queued {
+		if place == unsafe { nil } {
 			return false
 		}
+		leads := voidptr(place) == unsafe { voidptr(&w.watches[ext_fd].KqSlot) }
+		if w.join_fd(ext_fd, writable, leads) != .queued {
+			return false
+		}
+		place.writable = writable
 		place.cont = cont
 		place.client_fd = kq_watch_wait
 		if opts.persistent {
@@ -137,7 +144,7 @@ fn kq_watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInteres
 	}
 	mut armed := false
 	if w.watches[ext_fd].client_fd != kq_watch_free && !again {
-		match w.join_fd(ext_fd, writable) {
+		match w.join_fd(ext_fd, writable, false) {
 			.queued {
 				armed = true
 			}
@@ -149,15 +156,22 @@ fn kq_watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInteres
 				if unsafe { voidptr(w.conns[fd]) != voidptr(cs) } {
 					return false // this very connection was parked on the closed file
 				}
+				if ext_fd == w.run_src {
+					w.run_src = -1 // the park's own run closed it (gave_up)
+				}
 			}
 		}
 	}
-	if !armed && !w.arm_fd(ext_fd, writable) {
+	if !armed && !w.arm_again(ext_fd, writable, w.watches[ext_fd].client_fd != kq_watch_free) {
 		return false
+	}
+	if unsafe { voidptr(w.conns[fd]) != voidptr(cs) } {
+		return false // as above, by its own run
 	}
 	w.take_place(ext_fd, KqSlot{
 		client_fd: kq_watch_wait
 		conn:      fd
+		writable:  writable
 		cont:      cont
 		udata:     key
 	}, opts.persistent, again)
@@ -346,8 +360,24 @@ fn (mut w KqWorker) strand_wait(slot KqSlot) {
 	}
 	mut cs := w.conns[slot.conn]
 	w.close_wait(mut cs, cs.wait_index(slot.udata))
-	cs.stranded = true // until then no waits: this payload's would be a second one
+	cs.stranded = true
 	w.note_cancelled(slot, cs.conn_id, slot.conn)
+}
+
+// is_over reports whether the last call of connection cs's wait with this
+// payload is queued: another wait with it would get a second one. The
+// connection's other waits go on until it closes: one that has read a part of
+// its reply on a shared fd must be able to wait for the rest, or the wait
+// behind it, maybe another connection's, gets that (vanilla#486).
+@[direct_array_access; noinline]
+fn (w &KqWorker) is_over(cs &KqConn, key voidptr) bool {
+	for i in 0 .. w.closed_q.len {
+		if w.closed_q[i].cancelled && w.closed_q[i].sub_state == key
+			&& w.closed_q[i].conn_id == cs.conn_id {
+			return true
+		}
+	}
+	return false
 }
 
 // kq_register_beside is EventLoop.register in a wait's continuation. A plain
@@ -445,7 +475,8 @@ fn (mut w KqWorker) call_wait(ext_fd int, slot KqSlot, ready_err bool, run u8, r
 	}
 	if cs.write_off < cs.write_buf.len && !cs.write_armed {
 		if reason == .ready && !w.watches[ext_fd].armed
-			&& w.watches[ext_fd].client_fd == kq_watch_wait && w.watches[ext_fd].conn == fd {
+			&& w.watches[ext_fd].client_fd == kq_watch_wait && w.watches[ext_fd].conn == fd
+			&& !w.head_differs(ext_fd) {
 			// The next reply on this fd is for this connection too, and its run
 			// comes now: one send for both.
 			return
@@ -482,11 +513,8 @@ fn (mut w KqWorker) on_wait_timeout(fd int, mut cs KqConn, i int) {
 		place.client_fd = kq_watch_dead_wait
 		run = kq_run_expired
 	} else {
-		kqueue.change_fd_in_kqueue(w.kq, ext_fd, if w.watches[ext_fd].writable {
-			kqueue.evfilt_write
-		} else {
-			kqueue.evfilt_read
-		}, kqueue.ev_delete, unsafe { nil })
+		kqueue.change_fd_in_kqueue(w.kq, ext_fd, w.watches[ext_fd].filter, kqueue.ev_delete,
+			unsafe { nil })
 		w.watches[ext_fd].client_fd = kq_watch_free
 		w.watches[ext_fd].armed = false
 	}
