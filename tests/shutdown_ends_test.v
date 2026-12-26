@@ -78,6 +78,7 @@ const se_limits = core.Limits{
 struct SeState {
 mut:
 	states   i64             // make_state calls
+	started  i64             // workers that have opened every fd of theirs
 	stops    i64             // on_worker_stop calls
 	late     i64             // on_worker_stop calls that were not the worker's last thing, or whose fd was gone
 	ticks    i64             // runs of the workers' timers
@@ -160,6 +161,8 @@ fn se_config(st &SeState, backend server.IOBackend) server.ServerConfig {
 			w := unsafe { &SeWorker(state) }
 			el.watch_fd_persistent(w.own, .readable, se_never, unsafe { nil })
 			el.watch_fd_background(testkit.timer_fd(2, 2, true), .readable, se_tick, unsafe { nil })
+			mut st := unsafe { w.st }
+			stdatomic.add_i64(&st.started, 1)
 		}
 		on_worker_stop:     se_worker_stop
 	}
@@ -461,9 +464,10 @@ fn se_check_a_watch_whose_number_a_client_got(backend server.IOBackend) ! {
 		hold: 1
 	}
 	mut h := vtest.start(se_config(st, backend))!
+	assert se_wait(&st.started, se_workers) // no fd of theirs takes a number below
 	mut peers := []int{}
 	mut clients := []int{}
-	mut taken := 0
+	mut taken := []int{} // the kinds of round (i % 8) in which it happened
 	mut parked := 0
 	for i in 0 .. 16 {
 		asker := se_client(h, '/')!
@@ -471,7 +475,7 @@ fn se_check_a_watch_whose_number_a_client_got(backend server.IOBackend) ! {
 		clients << asker
 		if i % 4 > 1 {
 			// The acceptor deals them out in turn: with one between, the asker's
-			// own worker gets the next.
+			// own worker gets the next. (On io_uring the kernel picks the worker.)
 			clients << se_client(h, '/')!
 			assert testkit.fd_read_until(clients.last(), 'ok', 5000).ends_with('ok')
 		}
@@ -504,10 +508,13 @@ fn se_check_a_watch_whose_number_a_client_got(backend server.IOBackend) ! {
 			time.sleep(time.millisecond)
 		}
 		if next == hole && socket.local_port(sv[0]) == h.port() {
-			taken++
+			taken << i % 8
 		}
 	}
-	// One worker is held, and the other ends first, with its watches.
+	// One worker is held, and the other ends first: with one client more, that of
+	// the watches whose number the held one's clients have.
+	clients << se_client(h, '/')!
+	assert testkit.fd_read_until(clients.last(), 'ok', 5000).ends_with('ok')
 	clients << se_client(h, '/hold')!
 	assert se_wait(&st.entered, parked + 1)
 	assert !h.server_ref().shutdown(50)
@@ -515,7 +522,9 @@ fn se_check_a_watch_whose_number_a_client_got(backend server.IOBackend) ! {
 	sw := time.new_stopwatch()
 	assert h.server_ref().shutdown(1000), '${backend}: shutdown() gave false'
 	took := sw.elapsed().milliseconds()
-	assert taken > 0, '${backend}: no client got a closed number'
+	assert taken.len > 0, '${backend}: no client got a closed number'
+	// Silent, and on the watch's own worker: what only the stop can tell apart.
+	assert backend != se_default || (3 in taken && 7 in taken), '${backend}: only ${taken}'
 	assert took < 450, '${backend}: ${took} ms to end the workers'
 	for fd in clients {
 		assert se_ended(fd), '${backend}: a client was left open'
@@ -550,7 +559,7 @@ fn se_udp_socket(port int) !int {
 		}
 	}
 	addr[2], addr[3] = u8(port >> 8), u8(port)
-	assert C.bind(fd, voidptr(&addr[0]), 16) == 0
+	assert C.bind(fd, voidptr(&addr[0]), 16) == 0, 'the UDP port ${port} is taken'
 	return fd
 }
 
