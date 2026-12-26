@@ -521,7 +521,7 @@ concatenates, interpolates or allocates per request. The
     is never read. The field is now documented as ignored, and
     `server/README.md` no longer says to set it.
   - [#297](https://github.com/enghitalo/vanilla/issues/297): `set_alpn`
-    silently merges a 5th protocol into the 4th.
+    silently merged a 5th protocol into the 4th. It now returns an error.
   - [#298](https://github.com/enghitalo/vanilla/issues/298): kqueue's `run()`
     returned silently when a kqueue could not be created. It now reports why
     and exits with status 1.
