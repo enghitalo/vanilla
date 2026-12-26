@@ -19,8 +19,9 @@
 //     and never has to read until EAGAIN;
 //   • EVFILT_WRITE is always one-shot: the accept-time birth event, a
 //     response waiting for room, a handler waiting for its client to read;
-//   • a watched fd (event_loop.watch_fd) is one-shot too, and its events
-//     carry the watch's generation in udata. That tells them from a
+//   • a watched fd (event_loop.watch_fd) reports once too, but stays
+//     registered, disabled (EV_DISPATCH: watch_queue_darwin.c.v says why). Its
+//     events carry the watch's generation in udata. That tells them from a
 //     connection's (udata nil), and a stale one from the watch that holds
 //     the number now;
 //   • server push (push_darwin.c.v) adds two kinds of event, told apart by
@@ -158,14 +159,14 @@ mut:
 // KqWatch is the watch on one fd (KqWorker.watches[fd]): the request parked on
 // it, and how to resume it. With several parked on the fd these fields are
 // the first one's, the head of the line, and queue holds the others in order
-// (watch_queue_darwin.c.v); gen, writable, persistent and armed are the fd's.
+// (watch_queue_darwin.c.v); gen, filter, persistent and armed are the fd's.
 struct KqWatch {
 	KqSlot
 mut:
 	gen        u64      // the udata its kqueue registration carries
-	writable   bool     // waits for EVFILT_WRITE (else EVFILT_READ)
+	filter     i16      // the filter that registration is for: once armed, what the head waits for
 	persistent bool     // caller-owned (watch_fd_persistent): never closed here
-	armed      bool     // registration `gen` is in the kqueue: armed, and its event not served yet
+	armed      bool     // registration `gen` is enabled in the kqueue, or its event not served yet
 	queue      []KqSlot // who waits behind the head; empty for the usual one waiter per fd
 }
 
@@ -225,10 +226,8 @@ mut:
 	// run_background), -1 once that head gave the fd up (gave_up): a watch on
 	// it from a run with no client is the head's own, and one from another
 	// caller may be on a new file under the number. orphan_step is the other
-	// caller-owned fd a tombstone's run last stepped to. drain_fd is the fd whose waiters
-	// on_watch_event is running. batch and batch_len are the events of the
-	// kevent() call being served, where a registration that is out of the
-	// kqueue may still have its event (event_pending).
+	// caller-owned fd a tombstone's run last stepped to. drain_fd is the fd whose
+	// waiters on_watch_event is running.
 	run_src     int = -1
 	orphan_step int = -1
 	// The running tombstone's last watch was refused and no watch of the run
@@ -238,9 +237,7 @@ mut:
 	// refused: one that suspends with none armed tried to step away, which
 	// is not "it watched nothing" (resume, stays_head).
 	watch_tried bool
-	drain_fd    int       = -1
-	batch       &C.kevent = unsafe { nil }
-	batch_len   int
+	drain_fd    int = -1
 	// Park deadlines (park_deadline_darwin.c.v). timers is the heap of the
 	// armed ones; park_ns is Limits.park_timeout_ms in ns (0 = none). park_fd
 	// and park_ms are the connection and the deadline (EventLoop.timeout_ms) of
@@ -319,7 +316,6 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 	sweep_on := sweep_ms > 0
 	sweep_ns := u64(sweep_ms) * 1_000_000
 	mut events := [kq_max_events]C.kevent{}
-	w.batch = &events[0]
 	for stdatomic.load_i64(&life.n) != life_ending {
 		// With a deadline armed, block only until the next scan is due (at most
 		// one interval): a traffic wake just before next_sweep skips the scan,
@@ -381,7 +377,6 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 		if sweep_on || parks_due {
 			w.now = time.sys_mono_now()
 		}
-		w.batch_len = nev
 		if w.posts {
 			// Posts published so far, delivered between client bursts (one
 			// atomic load when there are none).
@@ -1335,8 +1330,8 @@ fn (mut w KqWorker) discard_while_closing(fd int, mut cs KqConn) {
 
 // kqueue_async_register is installed into EventLoop.register on macOS; it is
 // what `event_loop.watch_fd(...)` ultimately calls, on the worker thread. It
-// records the watch and registers ext_fd with this worker's kqueue, one-shot:
-// the registration is gone once it has reported, so a fd the app keeps (a
+// records the watch and registers ext_fd with this worker's kqueue. The
+// registration is off once it has reported, so a fd the app keeps (a
 // pooled connection) reports nothing between two watches. A fd another
 // request is parked on gets no second registration: the request queues behind
 // it (watch_queue_darwin.c.v). last_watched stays -1 when nothing was armed:
@@ -1401,12 +1396,12 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 			w.read_filter(ext_fd, mut cs, true)
 		}
 		w.watches[ext_fd] = KqWatch{
-			KqSlot:   KqSlot{
+			KqSlot: KqSlot{
 				client_fd: client_fd
+				writable:  writable
 				cont:      cont
 				udata:     udata
 			}
-			writable: writable
 		}
 		ev.last_watched = ext_fd
 		w.park_fd = client_fd
@@ -1447,18 +1442,19 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 			}
 			.fresh {
 				holder = kq_watch_free // a closed file's waiters, retired
+				if ext_fd == w.run_src {
+					w.run_src = -1 // and the head whose run closed it with them (gave_up)
+				}
 			}
 		}
 	}
-	// A fresh watch, or the head watching its fd again: its one-shot
-	// registration is gone (it reported), or still there after a park
-	// deadline, and then this replaces it.
-	w.watch_gen++
-	if kqueue.change_fd_in_kqueue(w.kq, ext_fd, if writable {
-		kqueue.evfilt_write
-	} else {
-		kqueue.evfilt_read
-	}, kqueue.ev_add | kqueue.ev_oneshot, unsafe { voidptr(w.watch_gen) }) < 0 {
+	// A fresh watch, or the head watching its fd again: its registration is off
+	// (it reported), or still armed after a park deadline, and then this
+	// replaces it. A request's watch on the fd it is the head of is its own,
+	// also when its run closed that and the number is a new file's: those behind
+	// it go on waiting, there. A clientless one's is not (as on epoll, #413).
+	if !w.arm_again(ext_fd, writable, holder == kq_watch_background
+		&& w.watches[ext_fd].queue.len > 0) {
 		// It could not be armed (a bad fd): the watch is absent, not silently
 		// dead. A clientless head's place is run_background's to give.
 		if holder != kq_watch_free && client_fd >= 0 {
@@ -1468,11 +1464,9 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 	}
 	// Field by field: the slot keeps its queue's buffer.
 	w.watches[ext_fd].client_fd = slot_client
-	w.watches[ext_fd].gen = w.watch_gen
 	w.watches[ext_fd].cont = cont
 	w.watches[ext_fd].udata = udata
 	w.watches[ext_fd].writable = writable
-	w.watches[ext_fd].armed = true
 	if holder == kq_watch_free || w.watches[ext_fd].queue.len == 0 {
 		// Nobody else waits on it: the fd is what this watch says it is, also
 		// for a head that watches its number again (a fd of its own may have
@@ -1542,7 +1536,9 @@ fn (mut w KqWorker) drop_watch(ext_fd int, client_fd int) {
 // carry the replies of more than the first: each one that finishes gives its
 // place to the next, which runs too, until one finds its reply not there yet
 // and watches the fd again, or nobody is left (by the order of the queue, if
-// the first reply is not there no later one is). A stale event changes
+// the first reply is not there no later one is). A next one that waits for
+// something else does not run on this event (vanilla#445): the fd is armed for
+// that. If kqueue refuses it runs, told that the fd failed. A stale event changes
 // nothing: its watch is over (the connection closed, or the watch was
 // dropped), and the number may already be another watch's.
 @[direct_array_access]
@@ -1552,6 +1548,7 @@ fn (mut w KqWorker) on_watch_event(ext_fd int, gen u64, ready_err bool) {
 	}
 	w.watches[ext_fd].armed = false
 	w.drain_fd = ext_fd
+	mut failed := ready_err
 	for {
 		client_fd := w.watches[ext_fd].client_fd
 		if client_fd >= 0 {
@@ -1560,19 +1557,36 @@ fn (mut w KqWorker) on_watch_event(ext_fd int, gen u64, ready_err bool) {
 				// Armed, but its request parked elsewhere, or not at all.
 				w.next_head(ext_fd)
 			} else {
-				w.resume(client_fd, mut cs, ext_fd, ready_err)
+				w.resume(client_fd, mut cs, ext_fd, failed)
 			}
 		} else if client_fd == kq_watch_orphaned {
-			w.run_orphan(ext_fd, ready_err)
+			w.run_orphan(ext_fd, failed)
 		} else if client_fd == kq_watch_background {
-			w.run_background(ext_fd, ready_err)
+			w.run_background(ext_fd, failed)
 		} else if client_fd == kq_watch_wait || client_fd == kq_watch_dead_wait {
-			w.run_wait(ext_fd, ready_err)
+			w.run_wait(ext_fd, failed)
 		}
 		// Whoever ran either watches the fd again (armed) or gave its place
 		// to the next waiter, which has not run yet.
 		if w.watches[ext_fd].armed || w.watches[ext_fd].client_fd == kq_watch_free {
 			break
+		}
+		failed = ready_err
+		if w.head_differs(ext_fd) {
+			// The one before it may have closed the fd, and a client may have the
+			// number already: its registration is not theirs.
+			armed := if w.is_unseen(ext_fd) {
+				KqJoin.fresh
+			} else {
+				w.arm_kept(ext_fd, w.watches[ext_fd].writable)
+			}
+			if armed == .fresh {
+				w.retire_stale(ext_fd)
+			}
+			if armed != .refused {
+				break
+			}
+			failed = true
 		}
 	}
 	w.drain_fd = -1
@@ -1621,8 +1635,8 @@ fn (mut w KqWorker) leave_watch(ext_fd int, fd int, timed_out bool) {
 @[direct_array_access]
 fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	// The watch stays in its slot while the continuation runs, so a watch on
-	// ext_fd from it is that slot's re-arm (its one-shot registration is
-	// gone, or still there after a timeout: the re-arm replaces it).
+	// ext_fd from it is that slot's re-arm (its registration is off, or still
+	// armed after a timeout: the re-arm replaces it).
 	mut cont := w.watches[ext_fd].cont
 	mut udata := w.watches[ext_fd].udata
 	// Resumes count toward the in-flight window too: this hold covers the
