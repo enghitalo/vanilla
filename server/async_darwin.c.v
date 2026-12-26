@@ -1392,16 +1392,18 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 //   • the end of the stream with nothing buffered: the client is gone. Close,
 //     which ends the watch (a request-owned fd is closed, see drop_watch);
 //   • the end of the stream behind buffered bytes: keep them, they are served
-//     once the park ends, then the connection closes. A taken-over connection
-//     closes at once instead, and the frames before the FIN are dropped
-//     unprocessed: a bare FIN is a peer that is gone, whose last frames nobody
-//     could answer (the epoll worker's rule, read_while_parked);
-//   • either close is close_conn, at once: output the connection still owed
-//     (a response or an answer not yet sent, the rest of a file region) is
-//     cut, not flushed first. The same on the epoll worker;
+//     once the park ends, then the connection closes. The first close is
+//     close_conn, at once: output the connection still owed (a response not yet
+//     sent, the rest of a file region) is cut, not flushed first. The same on
+//     the epoll worker;
+//   • the end of the stream on a taken-over connection: the frames before it
+//     are dropped unprocessed, since a bare FIN is a peer that is gone, whose
+//     last frames nobody could answer. What it still owes goes out, then it
+//     closes. One with more to send in parts (wake_on_flush) stays for that,
+//     with its park and those frames (takeover_eof, vanilla#536);
 //   • a buffer as large as a request may be: the rest waits in the socket
-//     until the park ends (resume). Not the end of the stream on a taken-over
-//     connection: what came before it is read and dropped, and it closes.
+//     until the park ends (resume). Not on a taken-over connection that the end
+//     of the stream closes: what came before it is read and dropped.
 // The bytes that a ConnHandler consumed before the park (KqConn.read_at) give
 // their room back once they are half of a full buffer: what moves then is no
 // more than was consumed (#498).
@@ -1423,7 +1425,7 @@ fn (mut w KqWorker) on_readable_parked(fd int, mut cs KqConn, peer_eof bool) {
 		}
 		if cs.read_buf.len == cs.read_buf.cap {
 			if cs.read_buf.len >= w.req_cap {
-				if cs.takeover == unsafe { nil } {
+				if cs.takeover == unsafe { nil } || (peer_eof && cs.flush_asked) {
 					w.read_filter(fd, mut cs, false)
 					return
 				}
@@ -1457,7 +1459,13 @@ fn (mut w KqWorker) on_readable_parked(fd int, mut cs KqConn, peer_eof bool) {
 		if n > 0 && !peer_eof {
 			return // the socket is empty
 		}
-		if cs.read_buf.len == 0 || cs.takeover != unsafe { nil } {
+		if cs.takeover != unsafe { nil } {
+			if w.takeover_eof(fd, mut cs) {
+				w.end_burst(fd, mut cs)
+			}
+			return
+		}
+		if cs.read_buf.len == 0 {
 			w.close_conn(fd, mut cs)
 			return
 		}
@@ -1884,7 +1892,9 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 			return
 		}
 	} else if cs.awaiting_fd < 0 {
-		if cs.eof {
+		if cs.eof && cs.flush_asked {
+			w.takeover_eof(fd, mut cs) // it stays for the parts it has to send
+		} else if cs.eof {
 			// The peer half-closed while this request was parked: everything
 			// it sent is answered now, and nothing more can come.
 			w.begin_close(fd, mut cs)

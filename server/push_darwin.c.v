@@ -263,8 +263,7 @@ fn (mut w KqWorker) notify_flushed() {
 		}
 		cs.flush_asked = false
 		w.deliver_wake(note.fd, mut cs, .flushed, 0, unsafe { nil }, 0)
-		if cs.eof && !w.is_dead(cs) && cs.conn_id == note.conn_id && !cs.close_after_flush
-			&& cs.awaiting_fd < 0 {
+		if cs.eof && !w.is_dead(cs) && cs.conn_id == note.conn_id && !cs.close_after_flush {
 			w.takeover_eof(note.fd, mut cs) // its client ended its side, and waits for the parts
 		}
 	}

@@ -2487,13 +2487,25 @@ fn check_push_flushed_goes_on_after_a_fin(backend server.IOBackend, late bool) !
 
 // The same with a request that waits for something behind the one for the parts:
 // neither the FIN, read with them or during the wait (late), nor the end of the
-// wait is the end of the connection.
-fn check_push_flushed_goes_on_after_a_park(backend server.IOBackend, late bool) ! {
+// wait is the end of the connection. The frames behind that request are answered
+// once it is over, `pings` of them, also more than the read buffer takes. A wait
+// that is not over when the last part is out (not released) ends with it.
+fn check_push_flushed_goes_on_after_a_park(backend server.IOBackend, late bool, released bool, pings int) ! {
 	$if tinyc {
 		return
 	}
+	what := 'late ${late}, released ${released}, ${pings} pings'
 	cp_reset()
-	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
+	defer {
+		cp_close_park()
+	}
+	mut h := vtest.start(server.ServerConfig{
+		...cp_config(backend, 1, 0, 0)
+		limits: server.Limits{
+			max_connections:   4096
+			max_request_bytes: 64 * 1024
+		}
+	})!
 	defer {
 		h.stop()
 	}
@@ -2511,23 +2523,32 @@ fn check_push_flushed_goes_on_after_a_park(backend server.IOBackend, late bool) 
 		time.sleep(20 * time.millisecond)
 	}
 	pieces := 64
-	a.send('big ${pieces}\npark\n')!
+	a.send('big ${pieces}\npark\n' + 'ping\n'.repeat(pings))!
 	if late {
 		time.sleep(300 * time.millisecond) // the sockets are full
 	}
 	C.shutdown(a.fd, C.SHUT_WR)
 	time.sleep(300 * time.millisecond)
-	assert stdatomic.load_i64(&c.closed) == 0, 'late ${late}: the FIN closed it'
-	x := u8(`x`)
-	C.vanilla_write(int(stdatomic.load_i64(&c.park_w)), &x, 1)
-	assert cp_until(&c.park_runs, 1, 2000) == 1
-	want := pieces * cp_piece_len + 'resumed\n'.len
-	assert a.take(want, 20_000), 'late ${late}: cut after ${a.acc.len} of ${want} bytes'
-	assert a.eof(5000), 'the connection did not close'
+	assert stdatomic.load_i64(&c.closed) == 0, '${what}: the FIN closed it'
+	$if !windows {
+		before := C.clock()
+		time.sleep(300 * time.millisecond)
+		used := C.clock() - before
+		assert used < 60_000, '${what}: spun on the FIN: ${used} us of CPU in 300 ms'
+	}
+	mut want := pieces * cp_piece_len
+	if released {
+		x := u8(`x`)
+		C.vanilla_write(int(stdatomic.load_i64(&c.park_w)), &x, 1)
+		assert cp_until(&c.park_runs, 1, 2000) == 1
+		want += 'resumed\n'.len + pings * 'pong\n'.len
+	}
+	assert a.take(want, 20_000), '${what}: cut after ${a.acc.len} of ${want} bytes'
+	assert a.eof(5000), '${what}: the connection did not close'
 	assert a.acc.len == want
 	assert cp_until(&c.closed, 1, 5000) == 1
 	assert stdatomic.load_i64(&c.flushes) == pieces - 1
-	cp_close_park()
+	assert stdatomic.load_i64(&c.park_runs) == if released { 1 } else { 0 }
 }
 
 // A client that leaves while its .flushed is due: .closed comes, .flushed does
@@ -3499,8 +3520,23 @@ fn test_kqueue_push_flushed_goes_on_after_a_fin() ! {
 fn test_kqueue_push_flushed_goes_on_after_a_park() ! {
 	$if macos {
 		for late in [false, true] {
-			check_push_flushed_goes_on_after_a_park(unsafe { server.IOBackend(0) }, late)!
+			check_push_flushed_goes_on_after_a_park(unsafe { server.IOBackend(0) }, late, true, 2)!
+			check_push_flushed_goes_on_after_a_park(unsafe { server.IOBackend(0) }, late, true, 40_000)!
+			check_push_flushed_goes_on_after_a_park(unsafe { server.IOBackend(0) }, late, false, 0)!
 		}
+	}
+}
+
+fn test_kqueue_parked_takeover_fin_sends_what_is_owed() ! {
+	$if macos {
+		check_parked_takeover_fin_sends_what_is_owed(unsafe { server.IOBackend(0) }, false)!
+		check_parked_takeover_fin_sends_what_is_owed(unsafe { server.IOBackend(0) }, true)!
+	}
+}
+
+fn test_kqueue_parked_takeover_fin_with_frames_unread() ! {
+	$if macos {
+		check_parked_takeover_fin_with_frames_unread(unsafe { server.IOBackend(0) })!
 	}
 }
 
