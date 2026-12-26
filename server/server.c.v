@@ -75,8 +75,9 @@ pub mut:
 	// Shared drain flag: the first drain() sets it, or listener_lost, so an
 	// io_uring worker does not arm its accept again, a kqueue or IOCP acceptor
 	// stops, and run() on IOCP does not start after it. The epoll and poll
-	// backends stop accepting once the listener reports the shutdown (EPOLLHUP)
-	// or accept() says that it is gone (socket.listener_gone).
+	// backends stop accepting once drain_fd says so (epoll), the listener
+	// reports the shutdown (EPOLLHUP) or accept() says that it is gone
+	// (socket.listener_gone).
 	draining &core.Counter = &core.Counter{}
 	// listeners are listener_fds, and which thread may close them
 	// (socket.Listeners): on epoll and kqueue the acceptor, and on io_uring and
@@ -91,9 +92,9 @@ pub mut:
 	// write end of the pipe that ends poll's, once life is life_serving, and -1
 	// once shutdown() told them to (end_workers).
 	stop_fd &core.Counter = &core.Counter{}
-	// drain_fd holds 1 + the eventfd that tells io_uring's workers to stop
-	// accepting, or 1 + the kqueue that the thread in run() waits on, once run()
-	// was called.
+	// drain_fd holds 1 + the eventfd that tells io_uring's workers, or epoll's
+	// accept thread, to stop accepting, or 1 + the kqueue that the thread in
+	// run() waits on, once run() was called.
 	drain_fd &core.Counter = &core.Counter{}
 	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
 	// (empty on the other backends), opaque here and never freed (ConnHandles
@@ -145,7 +146,7 @@ pub fn (s &Server) push_stats() PushStats {
 // and poll, whose workers accept, by requests that came before), it waits a
 // second and returns; the listener, which refuses clients by then (not on
 // kqueue: there they wait in its backlog), is closed once the acceptor is let go.
-// An epoll listener is closed by the acceptor, woken by a shutdown(2) (#163:
+// An epoll listener is closed by the acceptor, woken by an eventfd (#163:
 // closed from here, its number could go to a new listener while that thread
 // still called accept() on it), io_uring's and poll's by the last worker to
 // stop accepting, for the same reason (#433), kqueue's by the acceptor too,
@@ -237,9 +238,7 @@ fn (s Server) drain_for(grace_ms int, close_wait_ms int) {
 //     handler, and gives false;
 //   - on epoll, a connection that never sent a byte could not be found, and
 //     stays open: they are listed in /proc, which is not mounted, or the
-//     process is out of fds;
-//   - on epoll, the program closed the listener's number itself: nothing wakes
-//     the thread in run(), which never returns.
+//     process is out of fds.
 //
 // Call it from an ordinary thread, never from a signal handler (see drain),
 // and clean up after run(), not after shutdown(): the main thread leaves run()
@@ -353,6 +352,14 @@ fn (s Server) stop_listening() {
 	}
 	// The socket file outlives the process unless removed.
 	s.listeners.unlink_path()
+	// epoll's accept thread, which the listener's shutdown(2) does not wake if
+	// the program closed its number (#481). Before that shutdown(2): once the
+	// thread is awake, run() may return and close the eventfd.
+	$if linux {
+		if s.io_multiplexing == .epoll {
+			iou_signal_drain(s.drain_fd)
+		}
+	}
 	s.listeners.shut()
 }
 

@@ -23,6 +23,8 @@
 // can poll readable for good, and its accept() fails the same way. io_uring
 // stopped re-arming its accept only once Server.drain() had set the
 // draining flag: a listener shut down without it spun the worker.
+// With no client to wake the epoll acceptor, Server.shutdown() still ends the
+// server (#481).
 //
 // kqueue (macOS) has neither state. shutdown(2) on a listening socket fails
 // there with ENOTCONN and the socket goes on accepting, so Server.drain()
@@ -196,6 +198,38 @@ fn check_listener_number_lost(backend server.IOBackend, lost Lost) ! {
 	assert cpu < 60_000, '${backend}, ${lost}: spun once the listener number was lost: ${cpu} us of CPU in 300 ms'
 }
 
+// check_no_client_after_the_number_is_lost ends a server whose listener's number
+// was closed, or taken by another socket, with no client to wake its acceptor
+// (#481).
+fn check_no_client_after_the_number_is_lost(backend server.IOBackend, uds bool, taken bool) ! {
+	path := if uds { os.join_path(os.temp_dir(), 'vanilla_lg_${os.getpid()}.sock') } else { '' }
+	mut h := lg_start(backend, path)!
+	defer {
+		h.stop()
+	}
+	lg_serves(h, path)!
+	stops := stdatomic.load_i64(&lg_stops.n)
+	lfd := h.server_ref().socket_fd
+	mut sv := [i32(-1), -1]!
+	if taken {
+		assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+		assert C.dup2(sv[0], lfd) == lfd
+	} else {
+		C.close(lfd)
+	}
+	assert h.server_ref().shutdown(200), '${backend}, uds ${uds}, taken ${taken}: the server did not end'
+	assert stdatomic.load_i64(&lg_stops.n) == stops + 4
+	if uds {
+		os.rm(path)! // with the number lost, the server leaves the path alone
+	}
+	if taken {
+		assert testkit.fd_write_all(lfd, [u8(`y`)], 2000), '${backend}: the server shut down what took the number'
+		for fd in [lfd, int(sv[0]), int(sv[1])] {
+			assert C.close(fd) == 0
+		}
+	}
+}
+
 // check_listener_closed_mid_burst calls Server.drain() under an acceptor that
 // is busy accepting. On Windows that closes the listener, and its next accept()
 // then fails. Each round queues `lg_burst` connections at once and closes the
@@ -266,6 +300,15 @@ fn test_epoll_acceptor_stops_when_listener_number_is_lost() ! {
 		check_listener_number_lost(.epoll, .file)!
 		check_listener_number_lost(.epoll, .socket)!
 		check_listener_number_lost(.epoll, .fresh)!
+	}
+}
+
+fn test_epoll_server_ends_when_listener_number_is_lost() ! {
+	$if linux {
+		for uds in [false, true] {
+			check_no_client_after_the_number_is_lost(.epoll, uds, false)!
+			check_no_client_after_the_number_is_lost(.epoll, uds, true)!
+		}
 	}
 }
 
