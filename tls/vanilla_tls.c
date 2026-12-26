@@ -478,15 +478,20 @@ void vtls_set_ktls(vtls_ctx *c, int enabled) {
 // Configure ALPN from a comma-separated list (e.g. "http/1.1" or "h2,http/1.1").
 // The server offers these in order; mbedTLS picks the first the client also
 // supports. The names are copied into the ctx (the config keeps the pointers).
+// Too long a list, or one with more names than c->alpn holds, is an error that
+// leaves the config as it was.
 int vtls_set_alpn(vtls_ctx *c, const char *list) {
     if (!c || !list) return -1;
     size_t n = strlen(list);
     if (n == 0 || n >= sizeof(c->alpn_buf)) return -1;
+    size_t names = 1;
+    for (size_t i = 0; i < n; i++) names += list[i] == ',';
+    if (names > sizeof(c->alpn) / sizeof(c->alpn[0]) - 1) return -1;
     memcpy(c->alpn_buf, list, n + 1); // include the NUL
     size_t count = 0;
     char *p = c->alpn_buf;
     c->alpn[count++] = p; // first token starts at the buffer
-    for (size_t i = 0; i < n && count < (sizeof(c->alpn) / sizeof(c->alpn[0])) - 1; i++) {
+    for (size_t i = 0; i < n; i++) {
         if (c->alpn_buf[i] == ',') {
             c->alpn_buf[i] = '\0';                 // terminate this token
             c->alpn[count++] = &c->alpn_buf[i + 1]; // next token

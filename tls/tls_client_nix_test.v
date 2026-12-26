@@ -180,6 +180,44 @@ fn test_ip_host_matches_ip_sans_only() {
 	}
 }
 
+// negotiated is the protocol a client that offers only `proto` agrees on with
+// the server config, '' for none (Mbed TLS then fails the handshake).
+fn negotiated(srv_cfg &Config, proto string) string {
+	cli_cfg := new_client('', .off) or { panic(err) }
+	cli_cfg.set_alpn(proto) or { panic(err) }
+	fds := nonblocking_pair()
+	srv := srv_cfg.new_session(fds[0]) or { panic('server session') }
+	cli := cli_cfg.new_client_session(fds[1], 'localhost') or { panic('client session') }
+	handshake_both(cli, srv)
+	got := srv.alpn()
+	srv.free()
+	cli.free()
+	C.close(fds[0])
+	C.close(fds[1])
+	cli_cfg.free()
+	return got
+}
+
+// set_alpn holds 4 protocols, and each one can be agreed on. A 5th is an error
+// that leaves the list as it was: it used to be merged into the 4th (#297).
+fn test_alpn_takes_four_protocols_and_refuses_a_fifth() {
+	$if vanilla_tls ? {
+		cfg := new_self_signed() or { panic(err) }
+		defer {
+			cfg.free()
+		}
+		cfg.set_alpn('p1,p2,p3,p4') or { panic(err) }
+		for proto in ['p1', 'p2', 'p3', 'p4'] {
+			assert negotiated(cfg, proto) == proto
+		}
+		if _ := cfg.set_alpn('q1,q2,q3,q4,q5') {
+			assert false, 'a 5th protocol was accepted'
+		}
+		assert negotiated(cfg, 'p4') == 'p4'
+		assert negotiated(cfg, 'q4') == ''
+	}
+}
+
 fn C.shutdown(fd int, how int) int
 
 // ip_mismatch is handshake_error() for an IP host whose address the
