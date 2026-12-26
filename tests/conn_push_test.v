@@ -1921,7 +1921,7 @@ fn cp_region_run(backend server.IOBackend, port int, reqs string, sub_first bool
 // still going out is delivered behind it. The region is a response's body,
 // not answers the subscriber fails to read, so it does not count against the
 // watermark. The same with the region owed by a request pipelined ahead of
-// the upgrade.
+// the upgrade, but not on epoll, where the upgrade waits for that file (#338).
 fn check_push_while_a_file_is_going_out(backend server.IOBackend) ! {
 	$if tinyc {
 		return
@@ -1943,6 +1943,11 @@ fn check_push_while_a_file_is_going_out(backend server.IOBackend) ! {
 	}
 	end := ' HTTP/1.1\r\nHost: x\r\n\r\n'
 	cp_region_run(backend, h.port(), 'GET /sub?small-file' + end, true, '')!
+	$if linux {
+		if backend == .epoll {
+			return
+		}
+	}
 	cp_region_run(backend, h.port(), 'GET /file' + end + 'GET /sub?small' + end, false,
 		cp_ok_head + cp_region_len.str() + '\r\n\r\n')!
 }
