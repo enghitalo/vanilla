@@ -1475,6 +1475,25 @@ fn check_tls_uploads_wait_for_the_client(backend server.IOBackend) ! {
 	}
 }
 
+// The client ends its side in the middle of an upload: the answer before it, still
+// going out, arrives whole, and then the connection closes (vanilla#538).
+fn check_tls_cut_upload_keeps_the_answer_before_it(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_slow_dial(h.port())!
+		c.write_string('POST /much HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n')!
+		c.write_string('POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: ${ta_upload_len}\r\n\r\n')!
+		c.write([]u8{len: 10_000})!
+		C.shutdown(c.handle, C.SHUT_WR)
+		time.sleep(200 * time.millisecond)
+		got := ta_read_until_close(mut c)
+		h.stop()
+		want := ta_much_head.len + ta_much_len
+		assert got.len == want, 'ktls=${ktls}: ${got.len} of ${want} bytes before the close'
+		assert got.starts_with(ta_much_head)
+	}
+}
+
 // The client is always 7 MiB behind, less than the cap: the write buffer is
 // never empty, and the socket is full in the middle of a record.
 fn check_tls_slow_reader_gets_every_byte(backend server.IOBackend) ! {
@@ -1706,6 +1725,12 @@ fn test_kqueue_tls_close_sends_everything() ! {
 fn test_kqueue_tls_large_upload_and_expect_100() ! {
 	$if macos {
 		check_tls_large_upload_and_expect_100(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_cut_upload_keeps_the_answer_before_it() ! {
+	$if macos {
+		check_tls_cut_upload_keeps_the_answer_before_it(unsafe { server.IOBackend(0) })!
 	}
 }
 
