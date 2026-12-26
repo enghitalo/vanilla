@@ -267,7 +267,7 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // none.
 // A client's socket may be watched only by that client's own request: any other
 // watch on it (another connection's, or a clientless one) is not supported. The
-// IOCP worker refuses it, and the others do not check.
+// IOCP worker refuses it on a connection of its own; no other check is made.
 // On Windows only a socket can be watched: anything else (a pipe, a file, a C
 // runtime descriptor) arms nothing. A thread or a process is waited for
 // through a connected pair of sockets (examples/auth).
