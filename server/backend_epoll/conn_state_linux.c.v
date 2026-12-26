@@ -42,6 +42,8 @@ fn C.vanilla_write(fd int, buf voidptr, count u64) int
 // now in backend_epoll they must be declared here.
 fn C.vanilla_recv(__fd int, __buf voidptr, __n u64, __flags int) int
 fn C.vanilla_send(__fd int, __buf voidptr, __n u64, __flags int) int
+fn C.madvise(addr voidptr, len u64, advice int) int
+fn C.getpagesize() int
 fn C.vanilla_memmove(__dest voidptr, __src voidptr, __n u64) voidptr
 
 // sendfile(2): copy bytes from a file fd straight to the socket inside the
@@ -264,7 +266,10 @@ mut:
 	// retained allocator arena that grows RSS run-over-run — pooling bounds memory
 	// to the worker's peak concurrent connection count. Per-worker: no locking.
 	free_conns []&ConnState
-	parked     int
+	// grown holds the states closed in this loop iteration with a buffer that has
+	// outgrown its first size. They go to free_conns at its end (pool_grown).
+	grown  []&ConnState
+	parked int
 	// Resolved once per worker from Limits (0 = off): the accept-time read
 	// budget and the keep-alive idle budget (Limits.idle_ms()), in ns.
 	read_ns u64
@@ -321,7 +326,7 @@ mut:
 	mbox_armed     bool
 	closed_q       []ClosedNote
 	flush_q        []FlushNote // connections to look at for .flushed (notify_flushed), reused as closed_q is
-	has_notes      bool        // closed_q or flush_q has some: the one check an iteration without any pays
+	has_notes      bool        // closed_q, flush_q or grown has some: the one check an iteration without any pays
 	push_watermark int
 	shutdown_seen  bool
 	late_shutdown  []LateShutdown
@@ -595,6 +600,42 @@ fn state_create(mut st PlainState, fd int) &ConnState {
 		st.conns[fd] = cs
 	}
 	return st.conns[fd]
+}
+
+// pool_grown pools the states closed in this iteration whose buffers had grown,
+// and gives the memory past the first size of a buffer back to the system: one
+// large request or response does not stay in memory for the life of the process
+// (vanilla#296). The buffer itself stays, and the pages come back as they are
+// written. Freeing it would not do: the C library keeps most of it, and without
+// a GC a buffer that has to grow again leaks each size on the way (V's
+// ensure_cap leaves the old one alone, since a slice may point there).
+// At the end of the iteration (run_notes), not in close_conn: that one also runs
+// inside a wake fn or a ConnHandler whose watch closed the connection, and the
+// app's code may still append to the write buffer or read the bytes it got.
+@[noinline]
+fn (mut st PlainState) pool_grown() {
+	for cs in st.grown {
+		drop_pages(cs.read_buf, read_buf_cap)
+		drop_pages(cs.write_buf, write_buf_cap)
+		st.free_conns << cs
+	}
+	unsafe {
+		st.grown.len = 0
+	}
+}
+
+// drop_pages gives the whole pages of buf past its first `keep` bytes back to
+// the system: they read as zeros from here on.
+fn drop_pages(buf []u8, keep int) {
+	if buf.cap <= keep {
+		return
+	}
+	page := u64(C.getpagesize())
+	from := (u64(buf.data) + u64(keep) + page - 1) / page * page
+	end := (u64(buf.data) + u64(buf.cap)) / page * page
+	if end > from {
+		C.madvise(voidptr(from), end - from, C.MADV_DONTNEED)
+	}
 }
 
 // park_conn parks cs on the watched ext_fd (awaiting_fd), and unpark_conn
@@ -1164,7 +1205,7 @@ fn sweep_timeouts(epoll_fd int, active_conns &core.Counter, mut st PlainState) {
 }
 
 // close_conn resets the connection's state, returns it to the per-worker pool
-// (buffers kept, see PlainState.free_conns), clears its table slot and
+// (buffers kept, see PlainState.free_conns and pool_grown), clears its table slot and
 // releases the fd. NOT idempotent (release_conn always runs): every close
 // site must make sure it is the only one closing — the bool returns of
 // flush_batch / drain_requests / handle_writable_plain exist exactly for that.
@@ -1213,7 +1254,7 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			}
 			// Reuse instead of free: reset to a pristine state and return to the
 			// per-worker pool, KEEPING the read/write buffers (just length-zeroed,
-			// capacity retained). Freeing + re-allocating them per reconnect leaks
+			// capacity retained; what they grew by is dropped, see pool_grown). Freeing + re-allocating them per reconnect leaks
 			// allocator arena under -gc none — see PlainState.free_conns. Every
 			// field a fresh ConnState would have must be reset here so no stale
 			// state (deadlines, sendfile offsets, body_drain, awaiting_fd) bleeds
@@ -1249,7 +1290,12 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			cs.stranded = false
 			cs.tls_pend = 0
 			st.conns[fd] = unsafe { nil }
-			st.free_conns << cs
+			if cs.read_buf.cap > read_buf_cap || cs.write_buf.cap > write_buf_cap {
+				st.grown << cs
+				st.has_notes = true
+			} else {
+				st.free_conns << cs
+			}
 		}
 	}
 	// Later events for fd in this batch, and birth-queue entries queued before

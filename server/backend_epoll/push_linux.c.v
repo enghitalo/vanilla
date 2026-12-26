@@ -471,7 +471,8 @@ fn (mut st PlainState) queue_closed(mut cs ConnState) {
 }
 
 // run_notes ends an iteration that queued notes, before the worker waits again:
-// .flushed first, since a wake may close its connection. True when some asked to
+// .flushed first, since a wake may close its connection, and last the memory of
+// what closed, which no app code can be using any more. True when some asked to
 // be told again: the next wait does not block.
 @[noinline]
 fn run_notes(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr, stop &core.Counter) bool {
@@ -482,6 +483,9 @@ fn run_notes(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &cor
 	// Subscriptions that ended this iteration, whatever closed them.
 	if st.closed_q.len > 0 {
 		notify_closed(mut reactor, epoll_fd, mut st, state)
+	}
+	if st.grown.len > 0 {
+		st.pool_grown()
 	}
 	st.has_notes = st.flush_q.len > 0
 	return st.has_notes

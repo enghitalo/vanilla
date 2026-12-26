@@ -78,6 +78,7 @@ fn end_worker(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &co
 	if st.mbox_armed {
 		st.mbox.retire()
 	}
+	st.pool_grown()
 	unsafe {
 		for cs in st.free_conns {
 			cs.read_buf.free()
@@ -86,6 +87,7 @@ fn end_worker(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &co
 			free(cs)
 		}
 		st.free_conns.free()
+		st.grown.free()
 		st.conns.free()
 		st.closed_at.free()
 		st.timers.free()
