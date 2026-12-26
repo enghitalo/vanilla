@@ -1259,9 +1259,10 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 	cs.write_armed = false // one-shot: it is gone
 	if cs.body_drain > 0 {
 		// Drain-then-respond gate: never emit a held head-response mid-body.
-		// There is room, so the client reads, and what is still to go out waits
-		// for the body, not for the client: no write deadline until the flush
-		// behind the body. A client that reads nothing keeps the one it has.
+		// There is room, so what is still to go out waits for the body, not for
+		// the client: no write deadline until the flush behind the body. macOS
+		// often makes room for a client that reads nothing too. One that then
+		// stops its upload is Limits.read_timeout_ms's to close.
 		if cs.write_deadline != 0 {
 			cs.write_deadline = 0
 			w.parked--
