@@ -449,8 +449,14 @@ fn test_a_hang_up_runs_them_all() ! {
 		rig.fill()
 		rig.wait('w0 r1 w2')!
 		C.close(rig.peer)
-		assert sf_until(&sf.failed, 3), 'parked=${parked}: ${stdatomic.load_i64(&sf.failed)} of 3 were told'
-		assert rig.answered(2)
+		assert rig.answered(0) && rig.answered(1) && rig.answered(2), 'parked=${parked}: ${stdatomic.load_i64(&sf.failed)} of 3 were told'
+		mut told := stdatomic.load_i64(&sf.failed)
+		$if windows {
+			// The close makes room before it resets the connection: the first
+			// one may still write its byte then, and is done.
+			told += sf_runs(0)
+		}
+		assert told == 3, 'parked=${parked}'
 		mut other := [2]i32{}
 		C.pipe(&other[0]) // for rig.stop() to close
 		C.close(int(other[1]))
