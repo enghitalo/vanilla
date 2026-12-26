@@ -162,6 +162,7 @@ fn iou_drain_takeover(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 			.suspend {
 				if event_loop.last_watched < 0 {
 					// Nothing would ever resume it: send what was appended, then close.
+					iou_mark_response(mut conn)
 					conn.close_after_send = true
 					iou_end_takeover(mut env, mut conn, limits, active_conns)
 					return false
@@ -178,6 +179,7 @@ fn iou_drain_takeover(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 				return false
 			}
 			.close {
+				iou_mark_response(mut conn)
 				conn.close_after_send = true
 				iou_end_takeover(mut env, mut conn, limits, active_conns)
 				return false
@@ -196,6 +198,23 @@ fn iou_drain_takeover(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 	return true
 }
 
+// iou_takeover_eof ends a taken-over connection whose client ended its side. The
+// client is gone: a protocol says goodbye in its own way before it closes. What
+// was answered to the frames ahead of the FIN goes out. With more of it to come
+// (wake_on_flush) the connection stays for that, and has no recv any more:
+// iou_notify_flushed calls this again after each part, until none asks for
+// another.
+@[noinline]
+fn iou_takeover_eof(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
+	if conn.flush_asked {
+		conn.eof = true
+		conn.read_deadline = 0 // no rest of a frame is to come
+		return
+	}
+	conn.close_after_send = true
+	iou_end_takeover(mut env, mut conn, limits, active_conns)
+}
+
 // iou_end_takeover takes a connection that is over (close_after_send) a step
 // further: what it owes goes out, then its recv ends, then it is closed. Each
 // of the first two comes back here when it completes. While something goes out,
@@ -205,9 +224,10 @@ fn iou_drain_takeover(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 fn iou_end_takeover(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
 	conn.read_deadline = 0
 	if conn.out_buf.len == 0 && conn.response_buffer.len > 0 {
-		iou_send_parked(mut env, mut conn, limits, active_conns)
+		iou_post_output(mut env, mut conn, limits)
 	}
 	if conn.out_buf.len > 0 {
+		iou_count_output(env.worker, mut conn)
 		if !conn.recv_armed && !conn.fin {
 			conn.read_head = 0
 			unsafe {
@@ -254,11 +274,12 @@ fn handle_io_uring_takeover_read(cqe &io_uring.Cqe, mut env IouEnv, limits Limit
 			return
 		}
 	}
-	if cqe.res == 0 || conn.close_after_send {
-		// The client is gone: a protocol says goodbye in its own way before it
-		// closes. What was answered to the frames ahead of the FIN goes out.
-		conn.close_after_send = true
+	if conn.close_after_send {
 		iou_end_takeover(mut env, mut *conn, limits, active_conns)
+		return
+	}
+	if cqe.res == 0 {
+		iou_takeover_eof(mut env, mut *conn, limits, active_conns)
 		return
 	}
 	unsafe {

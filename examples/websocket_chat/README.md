@@ -21,7 +21,7 @@ v -prod run examples/websocket_chat/src
 ```
 
 It listens on `:3000` (fixed in [main.v](src/main.v)). Push and takeover run on
-the epoll (Linux), kqueue (macOS) and IOCP (Windows) workers; a build compiled
+the epoll and io_uring (Linux), kqueue (macOS) and IOCP (Windows) workers; a build compiled
 with tcc (the usual compiler without `-prod`) cannot take connections over, so
 `/chat` answers `501 Not Implemented` there. `CHAT_PING_MS` sets the keepalive interval in
 milliseconds (default `25000`).

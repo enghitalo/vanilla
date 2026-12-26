@@ -33,8 +33,8 @@ pub fn new_self_signed(opts SelfSignedOpts) !&Config {
 }
 
 // new_from_pem builds a server config from a PEM certificate (chain) and its
-// PEM private key, copying both. Errors when either does not parse; a key
-// that does not match the certificate is not detected (#284). The stub
+// PEM private key, copying both. Errors when either does not parse, and when the
+// key is not the certificate's (the first one's, in a chain). The stub
 // errors: built without `-d vanilla_tls`.
 pub fn new_from_pem(cert []u8, key []u8) !&Config {
 	return error(not_built)

@@ -96,7 +96,7 @@ pub mut:
 	// accept thread, to stop accepting, or 1 + the kqueue that the thread in
 	// run() waits on, once run() was called.
 	drain_fd &core.Counter = &core.Counter{}
-	// Server push (vanilla#230): one mailbox per epoll, kqueue or IOCP worker
+	// Server push (vanilla#230): one mailbox per epoll, io_uring, kqueue or IOCP worker
 	// (empty on the other backends), opaque here and never freed (ConnHandles
 	// may outlive the server). Its ring exists when
 	// ServerConfig.push_mailbox_slots > 0; drain() signals .shutdown through it
@@ -423,13 +423,13 @@ pub:
 	// to log readiness, register in service discovery, write a PID/ready file,
 	// notify a supervisor, or signal a channel in tests. See core.AfterStartFn.
 	after_server_start core.AfterStartFn = unsafe { nil }
-	// push_mailbox_slots > 0 gives every epoll, kqueue or IOCP worker a mailbox
+	// push_mailbox_slots > 0 gives every epoll, io_uring, kqueue or IOCP worker a mailbox
 	// of that many slots (rounded up to a power of two; ~280 B each: 4096 slots
 	// are ~1.1 MiB per worker), through which any thread can post to a subscribed
 	// connection (core.ConnHandle.post_wake / post_bytes, vanilla#230). 0 (the
 	// default) = off: posts report .unsupported; subscriptions, wake_after,
 	// .shutdown and .closed still work. The epoll, kqueue and IOCP backends,
-	// with or without TLS.
+	// with or without TLS, and io_uring.
 	push_mailbox_slots int
 	// push_watermark_bytes bounds what a subscribed connection may have
 	// waiting to be sent after its wake fn ran: past it the connection is
@@ -592,7 +592,7 @@ pub fn new_server(config ServerConfig) !Server {
 		}
 	}
 
-	// Server push mailboxes (vanilla#230): one per epoll, kqueue or IOCP worker,
+	// Server push mailboxes (vanilla#230): one per epoll, io_uring, kqueue or IOCP worker,
 	// built once the listeners are open, here so drain() can reach them;
 	// never freed. With push_mailbox_slots = 0 one has no ring and no wake
 	// (eventfd; EVFILT_USER on kqueue; a message to its port on IOCP) until its
@@ -600,7 +600,7 @@ pub fn new_server(config ServerConfig) !Server {
 	// .shutdown.
 	mut mailboxes := []voidptr{}
 	$if linux {
-		if io_multiplexing == .epoll {
+		if io_multiplexing in [.epoll, .io_uring] {
 			mailboxes = new_push_mailboxes(n_workers, config.push_mailbox_slots)
 		}
 	}

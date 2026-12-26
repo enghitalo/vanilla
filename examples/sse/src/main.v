@@ -28,9 +28,9 @@ module main
 // backpressure as every response. A subscriber costs a hub entry and its
 // connection; nothing is allocated per event or per heartbeat.
 //
-// Takeover and push run on the epoll (Linux), kqueue (macOS) and IOCP
-// (Windows) workers, built with gcc or clang (`v -prod`). Elsewhere (io_uring, a
-// tcc build) `GET /events` answers 501 Not Implemented.
+// Takeover and push run on the epoll and io_uring (Linux), kqueue (macOS) and
+// IOCP (Windows) workers, built with gcc or clang (`v -prod`). Elsewhere (a tcc
+// build) `GET /events` answers 501 Not Implemented.
 import core
 import http1_1.request_parser
 import server
