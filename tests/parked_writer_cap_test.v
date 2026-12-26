@@ -1,0 +1,296 @@
+// vtest build: linux
+// A request that goes on writing while it is parked, to a client that does not
+// read (vanilla#471): the connection is closed once more than
+// core.max_pending_write_bytes wait to be sent, wherever the request parks:
+//   - on a fd that it has alone (/own);
+//   - on one that another request waits on behind it (/head), which gets its
+//     answer all the same;
+//   - on another fd, stepping away from the one it shared (/step);
+//   - in a connection that was taken over, whose ConnHandler parks (/up).
+// A client that reads is not cut, whatever the length of the response: a request
+// that waits for room on its client's own socket is woken once all it wrote
+// before is out (/room).
+// Takeover is inert under tcc (#173): run with gcc or clang.
+import core
+import server
+import sync.stdatomic
+import testkit
+import time
+import transport
+import vtest
+
+#include <unistd.h>
+#include <sys/socket.h>
+#include "@VMODROOT/core/libc_shim.h"
+
+fn C.pipe(fds &i32) int
+fn C.close(fd int) int
+fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
+fn C.vanilla_read(fd int, buf voidptr, count u64) int
+fn C.vanilla_write(fd int, buf voidptr, count u64) int
+
+const pw_mib = 1024 * 1024
+const pw_big = 16 * pw_mib // more than the cap and what the two sockets hold
+const pw_piece = 4 * pw_mib // of /room
+const pw_pieces = 40
+const pw_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
+
+struct PwState {
+mut:
+	pool   i64 // read end of the pipe that the requests share, the application's
+	other  i64 // of a second one
+	parked i64
+	steps  i64
+	orphan i64
+}
+
+const pw = &PwState{}
+
+fn pw_append(mut out []u8, n int) {
+	unsafe { out.grow_len(n) }
+}
+
+fn pw_byte(fd int) {
+	mut b := u8(0)
+	C.vanilla_read(fd, &b, 1)
+}
+
+// pw_more writes 1 MiB per byte it reads, and never ends.
+fn pw_more(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut el core.EventLoop) core.Step {
+	mut s := unsafe { pw }
+	pw_byte(fd)
+	if el.orphaned() {
+		stdatomic.add_i64(&s.orphan, 1)
+		return .done
+	}
+	pw_append(mut out, pw_mib)
+	el.watch_fd_persistent(fd, .readable, pw_more, unsafe { nil })
+	stdatomic.add_i64(&s.steps, 1)
+	return .suspend
+}
+
+// pw_room writes a piece each time there is room on the client's own socket.
+fn pw_room(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut el core.EventLoop) core.Step {
+	mut s := unsafe { pw }
+	pw_append(mut out, pw_piece)
+	stdatomic.add_i64(&s.steps, 1)
+	if stdatomic.load_i64(&s.steps) == pw_pieces {
+		return .done
+	}
+	el.watch_fd(fd, .writable, pw_room, unsafe { nil })
+	return .suspend
+}
+
+fn pw_step(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut el core.EventLoop) core.Step {
+	mut s := unsafe { pw }
+	pw_byte(fd)
+	pw_append(mut out, pw_big)
+	el.watch_fd_persistent(int(stdatomic.load_i64(&s.other)), .readable, pw_more, unsafe { nil })
+	return .suspend
+}
+
+fn pw_answer(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut _el core.EventLoop) core.Step {
+	pw_byte(fd)
+	core.append_str(mut out, pw_ok)
+	return .done
+}
+
+fn pw_lines(buf []u8, mut out []u8, _fd int, _takeover voidptr, _state voidptr, mut el core.EventLoop) (int, core.Step) {
+	mut s := unsafe { pw }
+	pw_append(mut out, pw_big)
+	el.watch_fd_persistent(int(stdatomic.load_i64(&s.pool)), .readable, pw_more, unsafe { nil })
+	stdatomic.add_i64(&s.parked, 1)
+	return buf.len, core.Step.suspend
+}
+
+fn pw_handler(req []u8, mut out []u8, fd int, _state voidptr, mut el core.EventLoop) core.Step {
+	mut s := unsafe { pw }
+	mut cont := core.WakeFn(pw_more)
+	match req[5] {
+		`u` {
+			if !core.queue_takeover(pw_lines, unsafe { nil }) {
+				return .close
+			}
+			core.append_str(mut out, pw_ok)
+			return .done
+		}
+		`s` { cont = pw_step }
+		`b` { cont = pw_answer }
+		`r` {
+			el.watch_fd(fd, .writable, pw_room, unsafe { nil })
+			stdatomic.add_i64(&s.parked, 1)
+			return .suspend
+		}
+		else {}
+	}
+	el.watch_fd_persistent(int(stdatomic.load_i64(&s.pool)), .readable, cont, unsafe { nil })
+	stdatomic.add_i64(&s.parked, 1)
+	return .suspend
+}
+
+struct PwRig {
+mut:
+	h     &vtest.Harness = unsafe { nil }
+	pool  int // the write ends
+	other int
+	slow  int // the client that does not read
+	next  int = -1 // the one behind it
+}
+
+fn pw_dial(h &vtest.Harness, path string) !int {
+	fd := transport.dial_tcp('127.0.0.1', h.port())!
+	bytes := i32(128 * 1024) // set, so it does not grow
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &bytes, 4)
+	assert testkit.fd_wait_writable(fd, 5000)
+	assert testkit.fd_write_all(fd, 'GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+	return fd
+}
+
+fn pw_start(path string, behind bool) !PwRig {
+	mut s := unsafe { pw }
+	mut a := [2]i32{}
+	mut b := [2]i32{}
+	C.pipe(&a[0])
+	C.pipe(&b[0])
+	stdatomic.store_i64(&s.pool, i64(a[0]))
+	stdatomic.store_i64(&s.other, i64(b[0]))
+	for p in [&s.parked, &s.steps, &s.orphan] {
+		stdatomic.store_i64(p, 0)
+	}
+	mut rig := PwRig{
+		pool:  int(a[1])
+		other: int(b[1])
+		h:     vtest.start(server.ServerConfig{
+			io_multiplexing: .epoll
+			workers:         1
+			handler:         pw_handler
+		})!
+	}
+	rig.slow = pw_dial(rig.h, path)!
+	if path == '/up' {
+		assert testkit.fd_read_until(rig.slow, 'ok', 5000).ends_with('ok')
+		assert testkit.fd_write_all(rig.slow, 'x'.bytes(), 5000)
+	}
+	assert pw_until(&s.parked, 1)
+	if behind {
+		rig.next = pw_dial(rig.h, '/behind')!
+		assert pw_until(&s.parked, 2)
+	}
+	return rig
+}
+
+// cut reports whether the slow client's connection is closed: it is the first.
+fn (mut rig PwRig) cut(wait_ms int) bool {
+	left := if rig.next < 0 { i64(0) } else { i64(1) }
+	mut srv := rig.h.server_ref()
+	for _ in 0 .. wait_ms {
+		if stdatomic.load_i64(&srv.active_conns.n) == left {
+			return true
+		}
+		time.sleep(time.millisecond)
+	}
+	return false
+}
+
+fn (mut rig PwRig) stop() ! {
+	// The server goes on, and nothing stays in flight.
+	mut srv := rig.h.server_ref()
+	if rig.next >= 0 {
+		assert testkit.fd_read_until(rig.next, 'ok', 5000).ends_with('ok'), 'the one behind got no answer'
+		C.close(rig.next)
+	}
+	assert srv.shutdown(2000)
+	rig.h.stop()
+	C.close(rig.slow)
+	for fd in [rig.pool, rig.other, int(stdatomic.load_i64(&pw.pool)),
+		int(stdatomic.load_i64(&pw.other))] {
+		C.close(fd)
+	}
+}
+
+fn pw_feed(fd int) {
+	b := u8(`x`)
+	C.vanilla_write(fd, &b, 1)
+}
+
+fn pw_until(n &i64, want i64) bool {
+	for _ in 0 .. 5000 {
+		if stdatomic.load_i64(n) >= want {
+			return true
+		}
+		time.sleep(time.millisecond)
+	}
+	return false
+}
+
+// pw_feed_until_cut has the request write until its connection is closed, and
+// returns how many MiB that took.
+fn pw_feed_until_cut(mut rig PwRig) int {
+	for i in 1 .. 40 {
+		pw_feed(rig.pool)
+		for _ in 0 .. 5000 {
+			if rig.cut(1) || stdatomic.load_i64(&pw.steps) >= i {
+				break
+			}
+		}
+		if rig.cut(5) {
+			return i
+		}
+	}
+	return 40
+}
+
+fn test_on_its_own_fd() ! {
+	mut rig := pw_start('/own', false)!
+	n := pw_feed_until_cut(mut rig)
+	assert n > 8 && n < 40, '${n} MiB'
+	rig.stop()!
+}
+
+fn test_ahead_of_another_request() ! {
+	mut rig := pw_start('/head', true)!
+	n := pw_feed_until_cut(mut rig)
+	assert n > 8 && n < 40, '${n} MiB'
+	if stdatomic.load_i64(&pw.orphan) == 0 {
+		pw_feed(rig.pool) // for the one that is gone
+	}
+	assert pw_until(&pw.orphan, 1)
+	pw_feed(rig.pool)
+	rig.stop()!
+}
+
+fn test_stepping_to_another_fd() ! {
+	mut rig := pw_start('/step', true)!
+	pw_feed(rig.pool)
+	assert rig.cut(3000)
+	pw_feed(rig.pool)
+	rig.stop()!
+}
+
+fn test_a_client_that_reads_is_not_cut() ! {
+	mut rig := pw_start('/room', false)!
+	mut buf := []u8{len: 256 * 1024}
+	mut got := 0
+	mut idle := 0
+	for got < pw_pieces * pw_piece {
+		n := C.vanilla_read(rig.slow, buf.data, u64(buf.len))
+		if n < 0 && C.errno == C.EAGAIN && idle < 5000 {
+			idle++
+			time.sleep(time.millisecond)
+			continue
+		}
+		idle = 0
+		assert n > 0, 'cut after ${got} of ${pw_pieces * pw_piece} bytes'
+		got += n
+	}
+	rig.stop()!
+}
+
+fn test_in_a_taken_over_connection() ! {
+	$if tinyc {
+		return
+	}
+	mut rig := pw_start('/up', false)!
+	assert rig.cut(3000)
+	rig.stop()!
+}
