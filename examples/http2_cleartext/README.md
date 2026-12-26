@@ -206,11 +206,21 @@ from a handler that takes the preface over, as this one does.
   HTTP/1.1: a larger one closes the connection. Above 8 MiB of bodies together
   on one connection, only the stream with the most of its body here gets its
   flow-control window back, until its request ends; then the next one does.
-  The client waits with the others and is refused nothing, but if it pauses
-  that one upload, the others wait as long. What counts is the bodies still
+  The client waits with the others and is refused nothing. What counts is the bodies still
   arriving and those of requests not answered yet. Each stream may still send
   what is left of its window, so 8 MiB is where the waiting starts, not a
   ceiling: a client that tries can bring it to about 32 MiB.
+- **An upload that pauses is reset.** A request whose body has not gone on for
+  `limits.read_timeout_ms` (10 s here, as for a whole HTTP/1.1 request) gets
+  `RST_STREAM` (`CANCEL`), its memory is freed, and the connection goes on
+  (`ServerConn.limit_body_wait` and `end_stalled`, on the connection's
+  `event_loop.wake_after` timer: one for all its uploads, armed only while there
+  is one). The time of an upload that waits for its window does not run. The one
+  the others wait for has to send 16 KiB each time, not a byte. What counts is
+  whole frames, so 16 KiB in that time is the least that is always enough. The
+  time does run while the window that lets an upload go on is on its way: a
+  client that takes longer than that to read the responses ahead of it loses the
+  upload.
 - **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
   naming the last stream the server will answer (RFC 9113 §6.8). The open
   streams finish, those that wait included, and the connection closes after

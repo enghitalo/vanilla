@@ -1522,11 +1522,44 @@ fn upload_byte(id u32, at int) u8 {
 	return u8((int(id) * 31 + at) % 251)
 }
 
+// upload_wait is the limit_body_wait of an Uploader's connection, in ms: long,
+// for a test makes the time pass.
+const upload_wait = 1_000_000
+
+// pass makes `ms` go by for the requests that are arriving.
+fn (mut c ServerConn) pass(ms int) {
+	for i in 0 .. stream_slots {
+		if c.streams.ids[i] != 0 {
+			mut s := c.streams.vals[i]
+			s.body_at -= u64(ms) * 1_000_000
+		}
+	}
+}
+
+// end_stalled takes in the streams that the server ended for their pause, and
+// returns their ids.
+fn (mut u Uploader) end_stalled() []u32 {
+	next := u.conn.end_stalled(mut u.out)
+	assert next >= 0 && next <= upload_wait
+	assert (next > 0) == u.conn.awaits_body
+	mut ended := []u32{}
+	for f in frames_of(u.out) {
+		if f.fh.type_ == .rst_stream {
+			assert read_u32(f.payload, 0) == u32(ErrorCode.cancel)
+			ended << f.fh.stream_id
+			u.streams[int(f.fh.stream_id - 1) / 2].ended = true
+		}
+	}
+	u.read_windows()
+	return ended
+}
+
 // new_uploader opens a stream for each size, in one burst.
 fn new_uploader(sizes []int) &Uploader {
 	mut u := &Uploader{
 		conn: new_server_conn()
 	}
+	u.conn.limit_body_wait(upload_wait)
 	mut input := []u8{}
 	input << preface_tail
 	write_settings(mut input, [])
@@ -1756,6 +1789,162 @@ fn stalled(most int) &Uploader {
 	}
 	assert empty > 30
 	return u
+}
+
+// An upload that pauses with the turn (#447) is reset when its time is up, and
+// the others, whose time did not run meanwhile, all end.
+fn test_a_paused_upload_gives_its_turn_up() {
+	mut u := stalled(6 * 1024 * 1024)
+	u.conn.pass(upload_wait - 1000)
+	assert u.end_stalled() == []
+	u.conn.pass(1000)
+	assert u.end_stalled() == [u32(1)]
+	assert u.conn.goes_on != 1
+	// What was on its way when the client read the reset is dropped, and is no
+	// error.
+	mut late := []u8{}
+	write_data_header(mut late, 1, 1, true)
+	late << `x`
+	u.window--
+	u.feed(late)
+	assert !u.conn.streams.has(1)
+	for u.waiting() > 0 {
+		u.send_all(0)
+		assert u.answer() > 0
+	}
+	assert u.refused == 1
+	assert u.end_stalled() == [] && u.conn.body_wait_ms() == 0
+
+	// Still above the bound without it: the turn is the next one's, whose time
+	// starts then.
+	u = new_uploader([]int{len: 100, init: 200_000})
+	u.send_all(1)
+	first := u.conn.goes_on
+	assert first > 0
+	u.conn.pass(upload_wait)
+	assert u.end_stalled() == [first]
+	second := u.conn.goes_on
+	assert second !in [u32(0), first] && u.conn.above_bound
+	assert u.end_stalled() == []
+	for u.waiting() > 0 {
+		u.send_all(0)
+		assert u.answer() > 0
+	}
+	assert u.refused == 1
+}
+
+// The time runs from the last byte of the body, or from the header block. Above
+// max_held_bytes a few bytes are not enough for the stream that the others wait
+// for.
+fn test_the_time_of_an_upload() {
+	mut u := new_uploader([100_000, 100_000, 0x100000])
+	assert u.conn.body_wait_ms() == upload_wait
+	u.conn.pass(upload_wait - 1000)
+	assert u.send(0, 0)
+	u.conn.pass(1000)
+	assert u.end_stalled() == [u32(3), 5], 'or the one that went on was ended'
+	u.conn.pass(upload_wait - 1000)
+	mut one := []u8{}
+	write_data_header(mut one, 1, 1, false)
+	one << upload_byte(1, u.streams[0].sent)
+	u.streams[0].sent++
+	u.streams[0].window--
+	u.window--
+	u.feed(one)
+	u.conn.pass(1000)
+	assert u.end_stalled() == []
+
+	u = new_uploader([6 * 1024 * 1024, 4 * 1024 * 1024])
+	for u.streams[0].sent < 5 * 1024 * 1024 {
+		assert u.send(0, 0)
+	}
+	for !u.conn.above_bound {
+		assert u.send(1, 0)
+	}
+	assert u.conn.goes_on == 1
+	for _ in 0 .. 5 { // a frame each time does
+		u.conn.pass(upload_wait - 1000)
+		assert u.send(0, 0)
+		assert u.end_stalled() == []
+	}
+	for i in 0 .. 4 {
+		u.conn.pass(upload_wait / 4)
+		assert u.end_stalled() == if i < 3 { []u32{} } else { [u32(1)] }
+		if i < 3 {
+			mut byte_ := []u8{}
+			write_data_header(mut byte_, 1, 1, false)
+			byte_ << `x`
+			u.streams[0].sent++
+			u.streams[0].window--
+			u.window--
+			u.feed(byte_)
+		}
+	}
+}
+
+// A stream that was reset stays in the table, so that what its client still
+// sends of it, however late, is dropped. It leaves when a new stream needs its
+// place, the oldest first: or the pauses of a long connection would use up every
+// stream it may have.
+fn test_ended_uploads_make_room() {
+	mut u := new_uploader([]int{len: max_concurrent_streams, init: 10})
+	assert u.send(2, 0)
+	u.conn.pass(upload_wait)
+	assert u.end_stalled().len == max_concurrent_streams - 1 // all but 5, complete
+	assert u.conn.open_streams() == 1 && u.conn.body_wait_ms() == 0
+	u.conn.pass(10 * upload_wait)
+	assert u.end_stalled() == []
+	mut late := []u8{}
+	write_data_header(mut late, 1, 1, false)
+	late << `x`
+	u.window--
+	u.feed(late) // fails on a GOAWAY
+	id := u32(2 * max_concurrent_streams + 1)
+	block := get_request_block()
+	for i in 0 .. max_concurrent_streams {
+		mut input := []u8{}
+		write_frame_header(mut input, .headers, flag_end_headers | flag_end_stream, id + 2 * u32(i),
+			block.len)
+		input << block
+		mut out := []u8{}
+		mut reqs := []Http2Request{}
+		_, closing := u.conn.consume(input, mut out, mut reqs)
+		assert !closing
+		if i < max_concurrent_streams - 1 {
+			assert reqs.len == 1 && out.len == 0, 'stream ${id + 2 * u32(i)}'
+			assert u.conn.is_open(5)
+			assert !u.conn.is_open(if i < 2 { u32(1 + 2 * i) } else { u32(3 + 2 * i) })
+		} else {
+			// The other 127 and 5 wait for their answers.
+			assert reqs.len == 0
+			assert read_u32(frames_of(out)[0].payload, 0) == u32(ErrorCode.refused_stream)
+		}
+	}
+	// Without a limit nothing is ended, and nobody has to ask.
+	mut c := new_server_conn()
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	mut open := []u8{}
+	open << preface_tail
+	write_settings(mut open, [])
+	write_frame_header(mut open, .headers, flag_end_headers, 1, block.len)
+	open << block
+	c.consume(open, mut out, mut reqs)
+	assert c.streams.len == 1 && c.body_wait_ms() == 0
+	assert c.end_stalled(mut out) == 0 && c.streams.len == 1
+}
+
+// An answer may give an upload its window back long after the last consume: its
+// time starts then, not at that consume.
+fn test_the_time_starts_when_the_window_comes_back() {
+	mut u := stalled(6 * 1024 * 1024)
+	assert u.send(0, 0) // complete, and still held
+	assert u.conn.above_bound
+	u.conn.clock -= u64(upload_wait) * 1_000_000 // the consume was that long ago
+	u.conn.pass(upload_wait)
+	u.answer()
+	assert !u.conn.above_bound
+	assert u.end_stalled() == []
 }
 
 // The windows come back when room does, whichever way: the upload that had the

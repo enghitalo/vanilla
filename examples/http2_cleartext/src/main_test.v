@@ -212,13 +212,21 @@ mut:
 	payload   voidptr
 	opts      core.StreamWatch
 	cancelled voidptr
+	timer     int // the last wake_after
 	refuses   bool
 	flush     bool // the bridge asked for a .flushed
 }
 
 const engine_hooks = core.ConnHooks{
-	watch:    engine_watch
-	on_flush: engine_on_flush
+	watch:      engine_watch
+	on_flush:   engine_on_flush
+	wake_after: engine_wake_after
+}
+
+fn engine_wake_after(mut el core.EventLoop, ms int) bool {
+	mut engine := unsafe { &Engine(el.reactor) }
+	engine.timer = ms
+	return true
 }
 
 fn engine_on_flush(mut el core.EventLoop) bool {
@@ -898,4 +906,103 @@ fn test_http2_uploads_that_end_together() ! {
 	assert !c.unmet, 'cut after ${c.raw.len} bytes'
 	assert_echoed(split_frames(c.raw), streams, size)
 	assert out.inflight_after == 0 && out.active_after == 0
+}
+
+// An upload that pauses is reset after Worker.upload_wait_ms, and only it: what
+// its client still sends of it does no harm, and the connection goes on (#447).
+fn test_http2_a_paused_upload_ends() ! {
+	$if tinyc {
+		eprintln('[test] takeover is inert under tcc; skipping')
+		return
+	}
+	mut opening := []u8{}
+	opening << http2.preface
+	opening << upload_opening(2, 16384, false)
+	mut rest := []u8{}
+	http2.write_data_header(mut rest, 1, 5, true)
+	rest << 'late!'.bytes()
+	rest << get_frame(5, get_block(4))
+	out := vtest.drive(server.ServerConfig{
+		handler:    handle
+		make_state: fn () voidptr {
+			return &Worker{
+				upload_wait_ms: 300
+			}
+		}
+	}, [
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  opening
+					until: fn (acc []u8) bool {
+						return split_whole(acc).filter(it.fh.type_ == .rst_stream).len == 2
+					}
+				},
+				vtest.Round{
+					send:  rest
+					until: fn (acc []u8) bool {
+						return split_whole(acc).any(it.fh.stream_id == 5
+							&& it.fh.flags & http2.flag_end_stream != 0)
+					}
+				},
+			]
+		},
+	])!
+	c := out.conns[0]
+	assert c.connect_err == '', c.connect_err
+	assert !c.unmet, c.raw.hex()
+	frames := split_frames(c.raw)
+	assert !frames.any(it.fh.type_ == .goaway)
+	for f in frames.filter(it.fh.type_ == .rst_stream) {
+		assert f.payload == [u8(0), 0, 0, u8(http2.ErrorCode.cancel)]
+	}
+	assert out.inflight_after == 0 && out.active_after == 0
+}
+
+// The bridge arms one timer for the uploads of a connection, and none for the
+// requests that came whole.
+fn test_one_timer_for_the_uploads() {
+	mut engine := Engine{}
+	mut w := &Worker{
+		upload_wait_ms: 5000
+	}
+	mut bridge := opened_bridge(voidptr(w))
+	bridge.conn.limit_body_wait(w.upload_wait_ms)
+	mut out := []u8{}
+	mut el := engine.loop(.ready)
+	http2_takeover_conn(get_frame(1, get_block(4)), mut out, 99, voidptr(bridge), voidptr(w), mut
+		el)
+	assert engine.timer == 0 && !bridge.timed
+	mut block := []u8{}
+	http2.encode_indexed(mut block, 3)
+	http2.encode_indexed(mut block, 6)
+	http2.encode_literal_name_idx(mut block, 4, '/echo')
+	mut opening := []u8{}
+	http2.write_frame_header(mut opening, .headers, http2.flag_end_headers, 3, block.len)
+	opening << block
+	http2_takeover_conn(opening, mut out, 99, voidptr(bridge), voidptr(w), mut el)
+	assert engine.timer == 5000 && bridge.timed
+	engine.timer = 0
+	mut end := []u8{}
+	http2.write_data_header(mut end, 3, 2, true)
+	end << 'ok'.bytes()
+	http2_takeover_conn(end, mut out, 99, voidptr(bridge), voidptr(w), mut el)
+	assert engine.timer == 0, 'data armed the timer again'
+	el.reason = .timeout
+	assert bridge_event(mut out, 99, false, voidptr(bridge), voidptr(w), mut el) == .done
+	assert engine.timer == 0 && !bridge.timed
+	assert !split_frames(out).any(it.fh.type_ == .rst_stream)
+}
+
+// split_whole is split_frames for bytes that may end within a frame.
+fn split_whole(acc []u8) []TestFrame {
+	mut end := 0
+	for end + 9 <= acc.len {
+		fh := http2.parse_frame_header(acc[end..]) or { break }
+		if end + 9 + int(fh.length) > acc.len {
+			break
+		}
+		end += 9 + int(fh.length)
+	}
+	return split_frames(acc[..end])
 }

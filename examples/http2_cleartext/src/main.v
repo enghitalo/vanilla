@@ -152,6 +152,7 @@ fn take_over(mut res []u8, worker_state voidptr, mut event_loop core.EventLoop) 
 		return .close
 	}
 	bridge.conn.limit_output(output_limit)
+	bridge.conn.limit_body_wait(upload_wait_ms(worker_state))
 	bridge.conn.write_server_preface(mut res)
 	return .done
 }
@@ -213,6 +214,17 @@ fn https_config() !&tls.Config {
 	return cfg
 }
 
+// limits are the server's deadlines. read_timeout_ms is what a whole HTTP/1.1
+// request may take. On an HTTP/2 connection it is what a frame may take, or the
+// worker closes the connection, and what an upload may pause for between two of
+// them (Worker.upload_wait_ms). There is no write_timeout_ms: it does not start
+// again as the client reads, so it would cut the connection of a client that is
+// slow to read a large response, with all its streams.
+const limits = server.Limits{
+	read_timeout_ms: 10_000
+	idle_timeout_ms: 60_000
+}
+
 // listener_config is what the example's two listeners share.
 fn listener_config(backend server.IOBackend) server.ServerConfig {
 	return server.ServerConfig{
@@ -220,6 +232,7 @@ fn listener_config(backend server.IOBackend) server.ServerConfig {
 		io_multiplexing:      backend
 		handler:              handle
 		make_state:           make_worker
+		limits:               limits
 		// A subscribed connection that has this much unsent is closed when its
 		// wake fn runs (bridge_event). An h2 connection's unsent bytes are
 		// responses, not pushes: the bound every connection has.
