@@ -926,7 +926,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 // (drain_requests) and keeps the per-request state in step; a taken-over
 // connection's bytes go to its ConnHandler instead (drain_takeover). Returns false
 // when nothing more is served now: the connection is closing (begin_close), for a
-// framing error, a .close, a flood, or a request past Limits.max_request_bytes;
+// framing error, a .close, or a request past Limits.max_request_bytes;
 // or it is held (out_first).
 @[direct_array_access]
 fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
@@ -975,9 +975,9 @@ fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 // drain_requests answers every complete buffered request into write_buf, in
 // order, until one parks: the requests behind a parked one wait for its
 // continuation. Returns false if the connection must close once what was
-// appended is out (a framing error, .close, a flood, or a .suspend that armed
-// no watch, which nothing would ever resume), or if the next request waits for a
-// file region (KqConn.held).
+// appended is out (a framing error, .close, or a .suspend that armed no watch,
+// which nothing would ever resume), or if the next request waits for what the
+// client is owed (KqConn.held).
 @[direct_array_access]
 fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 	mut pos := 0
@@ -996,6 +996,14 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		// from here on: this request's response, or the error that ends the batch.
 		// A large one goes out first, and the batch waits for it (#410).
 		if cs.file_remaining > 0 && w.file_ahead(fd, mut cs) <= 0 {
+			alive = false // held, or closing
+			break
+		}
+		// A client that sends more requests than it reads answers would grow
+		// write_buf without bound. It may well be reading, so it is not cut: the
+		// batch waits until all of that is out (#512).
+		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes
+			&& w.out_first(fd, mut cs) <= 0 {
 			alive = false // held, or closing
 			break
 		}
@@ -1045,10 +1053,6 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 			alive = kq_takeover_file(mut cs)
 			break
 		}
-		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
-			alive = false // peer pipelines without reading responses
-			break
-		}
 	}
 	file_gate_end(cs)
 	if pos > 0 {
@@ -1078,9 +1082,8 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 	content_length := total - head_len
 	// A client that uploads and does not read would pile up an answer per upload
 	// (#506). With a file region, or more than the pending-write cap, still to go
-	// out, the upload waits for all of it, unread and unanswered. The client is
-	// not closed for it (as drain_requests does): one that reads at full speed gets
-	// here too, because an answer is held while the body arrives.
+	// out, the upload waits for all of it, unread and unanswered, as any request
+	// does (drain_requests).
 	if cs.file_remaining > 0 || cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
 		out := w.out_first(fd, mut cs)
 		if out <= 0 {
@@ -1765,7 +1768,7 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	if step == .suspend && armed >= 0 {
 		w.park(mut cs, armed)
 		// A parked request that keeps appending to a client that does not
-		// read is cut off like a pipelining flood.
+		// read is cut off: nothing holds it, as a next request is held.
 		if w.end_burst(fd, mut cs) && kq_pending_own(cs) > core.max_pending_write_bytes {
 			w.close_conn(fd, mut cs)
 		}

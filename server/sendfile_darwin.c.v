@@ -190,8 +190,8 @@ fn (mut w KqWorker) file_ahead(fd int, mut cs KqConn) int {
 //   • a file region an earlier response still owes, and what is buffered ahead
 //     of it: a response, an error or an interim 100 Continue may not land inside
 //     that body, and read into write_buf the region would have no cap (#410);
-//   • more than core.max_pending_write_bytes, before an upload is answered
-//     (start_body_drain).
+//   • more than core.max_pending_write_bytes, before the next request is
+//     answered (drain_requests, start_body_drain).
 // Returns:
 //   1  no file is left, and at most that cap waits
 //   0  the socket did not take enough: the connection is held (KqConn.held). It
