@@ -254,7 +254,7 @@ fn test_kqueue_staged_close_late_bytes() ! {
 			assert c.send(sc_get.repeat(100)), what
 			assert c.read_to(max_int, 3000), '${what}: ${c.got} of ${want} bytes and no end'
 			assert !c.reset && c.got == want, '${what}: ${c.got} of ${want} bytes, reset ${c.reset}'
-			assert sc_active(mut h) == 1, what
+			assert sc_wait_active(mut h, 1, 1000) == 1, what
 			c.close()
 			left := sc_wait_active(mut h, 0, 1000)
 			assert left == 0, '${what}: ${left} open after the client closed'
@@ -302,7 +302,8 @@ fn test_kqueue_staged_close_ends_the_drain_wait() ! {
 		assert drained >= 150, 'the drain did not wait for the wake fn: ${drained} ms'
 		assert drained < 1500, 'the drain waited for the client: ${drained} ms'
 		assert c.read_to(max_int, 3000) && !c.reset && c.got == sc_101.len + sc_big_head.len + sc_body_len
-		assert sc_active(mut h) == 1 && stdatomic.load_i64(&unsafe { sc }.closed) == 0
+		assert sc_wait_active(mut h, 1, 1000) == 1
+		assert stdatomic.load_i64(&unsafe { sc }.closed) == 0
 		h.stop()
 		assert stdatomic.load_i64(&unsafe { sc }.closed) == 1
 	}

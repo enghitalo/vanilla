@@ -5,6 +5,7 @@ module server
 // time: what the end-to-end checks cannot order.
 import core
 import kqueue
+import time
 
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.fcntl(fd int, cmd int, arg int) int
@@ -61,7 +62,56 @@ fn test_a_late_write_event_changes_nothing() {
 	C.close(w.kq)
 }
 
-// One event drops a bounded part of what a client that never stops sending sent.
+// What a response made the buffers grow to goes back when the staged close begins,
+// not at its end.
+fn test_grown_buffers_go_back_at_the_shutdown() {
+	mut w := sc_worker()
+	fd, peer, mut cs := sc_pair(mut w)
+	unsafe {
+		cs.read_buf.grow_len(40 * 1024)
+		cs.write_buf.grow_len(400 * 1024)
+	}
+	w.begin_close(fd, mut cs)
+	w.end_burst(fd, mut cs)
+	assert cs.fin_sent, 'the response did not fit in the socket'
+	assert cs.read_buf.cap == kq_read_buf_cap && cs.write_buf.cap == kq_write_buf_cap, 'kept ${cs.read_buf.cap} and ${cs.write_buf.cap} bytes'
+	C.close(peer)
+	w.discard_while_closing(fd, mut cs)
+	assert w.active.n == 0
+	C.close(w.kq)
+}
+
+fn sc_too_much(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker_state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
+	unsafe { out.grow_len(core.max_pending_write_bytes + 1) }
+	return 1, core.Step.done
+}
+
+// A taken-over connection whose client reads nothing gets one flush. The write
+// deadline of what is dropped then goes too, and does not cut the staged close.
+fn test_no_write_deadline_is_left_on_a_staged_close() {
+	mut w := sc_worker()
+	w.limits = Limits{
+		write_timeout_ms: 300
+	}
+	w.now = time.sys_mono_now()
+	fd, peer, mut cs := sc_pair(mut w)
+	cs.takeover = sc_too_much
+	cs.read_buf << [u8(1), 2]
+	w.dispatch(fd, mut cs)
+	w.end_burst(fd, mut cs)
+	assert cs.fin_sent && w.active.n == 1
+	assert cs.write_deadline == 0 && w.parked == 0, 'deadline ${cs.write_deadline}, parked ${w.parked}'
+	w.now = time.sys_mono_now() + 400 * 1_000_000
+	w.sweep_timeouts()
+	assert w.active.n == 1, 'cut at the write timeout'
+	C.close(peer)
+	w.discard_while_closing(fd, mut cs)
+	assert w.active.n == 0 && w.parked == 0
+	C.close(w.kq)
+}
+
+// One event drops a bounded part of what a client that never stops sending sent,
+// also with a buffer that a large request grew.
 fn test_one_event_drops_a_bounded_part() {
 	mut w := sc_worker()
 	fd, peer, mut cs := sc_pair(mut w)
@@ -76,8 +126,9 @@ fn test_one_event_drops_a_bounded_part() {
 		}
 		sent += n
 	}
-	most := kq_discard_most + cs.read_buf.cap
+	most := kq_discard_most
 	assert sent > most, 'the sockets hold too little for this check: ${sent}'
+	cs.read_buf = []u8{cap: 4 * most}
 	w.discard_while_closing(fd, mut cs)
 	assert w.active.n == 1
 	mut left := 0
@@ -89,7 +140,7 @@ fn test_one_event_drops_a_bounded_part() {
 		}
 		left += n
 	}
-	assert left >= sent - most && left < sent, '${left} left of ${sent}'
+	assert left == sent - most, '${left} left of ${sent}'
 	C.close(peer)
 	w.discard_while_closing(fd, mut cs)
 	assert w.active.n == 0

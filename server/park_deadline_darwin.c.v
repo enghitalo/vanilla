@@ -159,9 +159,10 @@ fn (w &KqWorker) park_wait_ms() int {
 }
 
 // fire_timers times out every park whose deadline is due by the batch clock,
-// earliest first (on_park_timeout), and every wait that did not park
-// (on_wait_timeout). Whatever they re-arm is due later than
-// w.now, so the loop ends. It ends early once Server.shutdown() stopped the
+// earliest first (on_park_timeout), every wait that did not park
+// (on_wait_timeout), and every staged close, which ends the connection
+// (close_drained). Whatever they re-arm is due later than w.now, so the loop
+// ends. It ends early once Server.shutdown() stopped the
 // workers, as the batch of events does: with many due at once, each slow, it
 // would run long past the grace. What is left ends with the worker (stop).
 @[direct_array_access]

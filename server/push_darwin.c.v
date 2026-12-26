@@ -289,8 +289,9 @@ fn (mut w KqWorker) notify_flushed() {
 //   .close  — what it appended goes out, then the connection closes, as for
 //             any other .close. A watch the connection was parked on ends
 //             here: nothing would resume a closing connection;
-//   .suspend, to .shutdown — the connection counts as in flight until it closes
-//             (KqConn.drain_waits), and the rest as for .done;
+//   .suspend, to .shutdown — the connection counts as in flight until its last
+//             bytes are out and it closes (KqConn.drain_waits), and the rest as
+//             for .done;
 //   else    — over the push watermark the connection is closed (a subscriber
 //             that does not read); otherwise what was appended is flushed,
 //             unless a flush is already waiting on EVFILT_WRITE, which sends it.

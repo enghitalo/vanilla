@@ -81,11 +81,11 @@ const kq_write_buf_keep = 1024 * 1024
 // from its head while its body is read and dropped (start_body_drain).
 const kq_stream_body_above = 1024 * 1024
 // How much one event may drop of what a closing connection's client sends
-// (kq_discard, the last read may pass it): one that never stops sending gets no
-// more of the worker than another. EVFILT_READ reports the rest again.
+// (kq_discard): one that never stops sending gets no more of the worker than
+// another. EVFILT_READ reports the rest again.
 const kq_discard_most = 64 * 1024
 // The same right before the fd is closed: no event follows, and what is left unread
-// makes a reset. What a socket holds at most (kern.ipc.maxsockbuf).
+// makes a reset. A socket holds no more, unless kern.ipc.maxsockbuf was raised.
 const kq_discard_last = 8 * 1024 * 1024
 // First length of the fd-indexed tables (KqWorker.conns, KqWorker.watches);
 // they double as needed.
@@ -146,7 +146,8 @@ mut:
 	wake_gen   u32
 	wake_armed bool
 	// drain_waits: its wake fn answered .shutdown with .suspend, so it holds a
-	// count of the worker's in-flight counter until it closes (deliver_wake).
+	// count of the worker's in-flight counter until its last bytes are out and it
+	// closes (deliver_wake, close_drained).
 	drain_waits bool
 	// flush_asked: its wake fn is due .flushed once nothing waits to go out
 	// (kq_wake_on_flush_conn). flush_queued: it has its note in flush_q, one at
@@ -679,9 +680,10 @@ fn (mut w KqWorker) close_drained(fd int, mut cs KqConn) {
 	if cs.read_off {
 		w.read_filter(fd, mut cs, true) // a full buffer behind a park had it off
 	}
-	// The response is out: what it made the buffers grow to is not kept meanwhile.
-	kq_trim_buf(mut cs.read_buf, kq_read_buf_keep, w.read_buf_cap())
-	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, w.write_buf_cap())
+	// The response is out: what it made the buffers grow to is not kept meanwhile,
+	// not even what the pool may keep (close_conn).
+	kq_trim_buf(mut cs.read_buf, w.read_buf_cap(), w.read_buf_cap())
+	kq_trim_buf(mut cs.write_buf, w.write_buf_cap(), w.write_buf_cap())
 }
 
 // end_drain_wait gives back the in-flight count of a connection whose wake fn has
@@ -699,7 +701,8 @@ fn (mut w KqWorker) end_drain_wait(mut cs KqConn) {
 fn kq_discard(fd int, mut cs KqConn, most int) int {
 	mut dropped := 0
 	for dropped < most {
-		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
+		n := C.vanilla_recv(fd, cs.read_buf.data, u64(int_min(cs.read_buf.cap, most - dropped)),
+			0)
 		if n <= 0 {
 			return if n == 0 {
 				0

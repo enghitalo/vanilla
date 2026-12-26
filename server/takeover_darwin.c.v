@@ -297,12 +297,17 @@ fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
 	if flood {
 		// One flush, then the close: a flush that waited for room would let a
 		// peer that reads nothing hold the connection, and its 8 MiB, open.
-		// What the one flush could not send is dropped, so the caller's
-		// end_burst finds nothing owed and closes.
+		// What the one flush could not send is dropped, and its deadline with
+		// it, so the caller's end_burst finds nothing owed and closes
+		// (close_drained).
 		w.begin_close(fd, mut cs)
 		if w.flush(fd, mut cs) != 1 {
 			unsafe {
 				cs.write_buf.len = cs.write_off
+			}
+			if cs.write_deadline != 0 {
+				cs.write_deadline = 0
+				w.parked--
 			}
 		}
 		return false
