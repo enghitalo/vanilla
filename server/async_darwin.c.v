@@ -861,15 +861,10 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				}
 				continue
 			}
-			if dn < want && plain {
-				if fin {
-					// The FIN is next: the body can never complete.
-					w.close_conn(fd, mut cs)
-					return
-				}
-				break
+			if dn < want && plain && !fin {
+				break // the socket is empty
 			}
-			continue
+			continue // or the FIN is next, and is read as 0 above
 		}
 		if cs.takeover != unsafe { nil } && cs.read_buf.len == cs.read_buf.cap
 			&& !w.grow_takeover_buf(fd, mut cs) {

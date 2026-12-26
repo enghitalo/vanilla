@@ -29,6 +29,11 @@ mut:
 const cu = &Cu{}
 
 fn cu_handler(req []u8, mut out []u8, _fd int, _state voidptr, mut _el core.EventLoop) core.Step {
+	if req[5] == `n` { // GET /nap: the worker is busy
+		time.sleep(300 * time.millisecond)
+		core.append_str(mut out, 'HTTP/1.1 204 No Content\r\n\r\n')
+		return .done
+	}
 	if req[0] == `G` {
 		core.append_str(mut out, cu_head)
 		start := out.len
@@ -72,10 +77,15 @@ fn cu_read_to_end(fd int) []u8 {
 	return got
 }
 
-// check_cut_upload: file has the upload's answer hand its body off, together has
-// the client send everything at once, not the upload once the sockets are full.
-fn check_cut_upload(backend server.IOBackend, file bool, together bool) ! {
-	what := '${backend}, file ${file}, together ${together}'
+enum Arrives {
+	apart    // once the sockets are full, and its end after it
+	together // with the requests, and its end after it
+	with_end // while the worker is busy, which then finds it and its end at once
+}
+
+// check_cut_upload: file has the upload's answer hand its body off.
+fn check_cut_upload(backend server.IOBackend, file bool, arrives Arrives) ! {
+	what := '${backend}, file ${file}, ${arrives}'
 	path := os.join_path(os.vtmp_dir(), 'cut_upload_${os.getpid()}')
 	os.write_file(path, 'u'.repeat(1000))!
 	mut f := os.open(path)!
@@ -102,17 +112,28 @@ fn check_cut_upload(backend server.IOBackend, file bool, together bool) ! {
 	mut first := 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(gets).bytes()
 	mut upload := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1500000\r\n\r\n'.bytes()
 	upload << []u8{len: 100_000}
-	if together {
+	if arrives == .together {
 		first << upload
 	}
 	assert testkit.fd_write_all(fd, first, 5000)
-	if !together {
-		time.sleep(200 * time.millisecond)
+	time.sleep(200 * time.millisecond)
+	if arrives == .with_end {
+		busy := transport.dial_tcp('127.0.0.1', h.port())!
+		defer {
+			transport.close_fd(busy)
+		}
+		assert testkit.fd_wait_writable(busy, 5000)
+		assert testkit.fd_write_all(busy, 'GET /nap HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+		time.sleep(100 * time.millisecond)
+	}
+	if arrives != .together {
 		assert testkit.fd_write_all(fd, upload, 5000)
 	}
-	time.sleep(100 * time.millisecond)
+	if arrives == .apart {
+		time.sleep(100 * time.millisecond)
+	}
 	C.shutdown(fd, C.SHUT_WR)
-	time.sleep(50 * time.millisecond)
+	time.sleep(300 * time.millisecond)
 	cpu0 := C.clock()
 	time.sleep(200 * time.millisecond)
 	cpu_us := C.clock() - cpu0
@@ -127,8 +148,8 @@ fn check_cut_upload(backend server.IOBackend, file bool, together bool) ! {
 fn test_kqueue_answers_before_a_cut_upload() ! {
 	$if macos {
 		for file in [false, true] {
-			for together in [false, true] {
-				check_cut_upload(unsafe { server.IOBackend(0) }, file, together)!
+			for arrives in [Arrives.apart, .together, .with_end] {
+				check_cut_upload(unsafe { server.IOBackend(0) }, file, arrives)!
 			}
 		}
 	}
