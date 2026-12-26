@@ -99,9 +99,16 @@ fn win_pending_own(cs &WinConn) int {
 // takeover_eof ends a taken-over connection whose peer sent its EOF: the
 // protocol has its own close, so a bare EOF is a peer that is gone. What is
 // already appended still goes out first, on the open write half, as for an
-// HTTP connection (RFC 9112 section 9.6). Returns false when the connection
-// was closed, true when it is closing (the caller's end_pass flushes it).
+// HTTP connection (RFC 9112 section 9.6). With more of it to come
+// (wake_on_flush), the connection stays for that: notify_flushed calls this
+// again after each part, until none asks for another. Returns false when the
+// connection was closed, true when it is closing or stays (the caller's
+// end_pass flushes it).
 fn (mut w WinWorker) takeover_eof(fd int, mut cs WinConn) bool {
+	if cs.flush_asked {
+		cs.eof = true
+		return true
+	}
 	if cs.write_off == cs.write_buf.len {
 		w.close_conn(fd, mut cs)
 		return false

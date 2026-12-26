@@ -51,6 +51,7 @@ struct LateShutdown {
 const conn_hooks = core.ConnHooks{
 	subscribe:  subscribe_conn
 	wake_after: wake_after_conn
+	on_flush:   wake_on_flush_conn
 	watch:      watch_stream
 }
 
@@ -150,8 +151,85 @@ fn wake_after_conn(mut el core.EventLoop, ms int) bool {
 	return true
 }
 
+// FlushNote is a connection that may be due .flushed (notify_flushed).
+struct FlushNote {
+	fd      int
+	conn_id u64
+}
+
+// wake_on_flush_conn is core.EventLoop.wake_on_flush on this worker.
+fn wake_on_flush_conn(mut el core.EventLoop) bool {
+	mut r := unsafe { &Reactor(el.reactor) }
+	fd := el.client_fd
+	if r.st == unsafe { nil } || fd < 0 || fd >= r.st.conns.len {
+		return false
+	}
+	mut st := r.st
+	mut cs := st.conns[fd]
+	if unsafe { cs == nil } || cs.wake_fn == unsafe { nil } {
+		return false
+	}
+	if cs.flush_fd < 0 {
+		cs.flush_fd = fd
+		st.queue_flushed(mut cs)
+	}
+	return true
+}
+
+fn (mut st PlainState) queue_flushed(mut cs ConnState) {
+	if cs.flush_queued {
+		return
+	}
+	cs.flush_queued = true
+	st.has_notes = true
+	st.flush_q << FlushNote{
+		fd:      cs.flush_fd
+		conn_id: cs.conn_id
+	}
+}
+
+// notify_flushed delivers .flushed to the connections queued so far that asked
+// for it (flush_fd) and have nothing left to send. One that has leaves the
+// queue, and is back in it when its last byte went out (end_write_wait). One
+// that asks again in its wake is looked at in the next iteration, after a wait
+// that does not block: a connection with much to send takes turns with the
+// others. Once Server.shutdown() stopped the workers the rest is told nothing:
+// their connections close with the worker.
+@[direct_array_access]
+fn notify_flushed(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr, stop &core.Counter) {
+	n := st.flush_q.len
+	for i in 0 .. n {
+		if stdatomic.load_i64(&stop.n) < 0 {
+			break
+		}
+		note := st.flush_q[i]
+		mut cs := st.conns[note.fd]
+		if unsafe { cs == nil } || cs.conn_id != note.conn_id {
+			continue
+		}
+		cs.flush_queued = false
+		if cs.flush_fd < 0 || cs.write_off < cs.write_buf.len || cs.file_remaining > 0 {
+			continue
+		}
+		cs.flush_fd = -1
+		deliver_wake(mut reactor, epoll_fd, note.fd, .flushed, 0, unsafe { nil }, 0, limits,
+			counter, active_conns, mut st, mut cs, state)
+		if cs.eof && cs.conn_id == note.conn_id && !cs.close_after_flush {
+			takeover_eof(epoll_fd, note.fd, limits, active_conns, mut st, mut cs)
+		}
+	}
+	// The ones queued meanwhile move up: the queue keeps its buffer.
+	rest := st.flush_q.len - n
+	for i in 0 .. rest {
+		st.flush_q[i] = st.flush_q[n + i]
+	}
+	unsafe {
+		st.flush_q.len = rest
+	}
+}
+
 // deliver_wake runs connection fd's wake fn for `reason` (.posted with the
-// post's tag and data view, .timeout, .shutdown) and carries out its step:
+// post's tag and data view, .timeout, .flushed, .shutdown) and carries out its step:
 //   .close  — what it appended goes out, then the connection closes
 //             (flush_then_close, as for any other .close);
 //   .suspend, to .shutdown — the connection counts as in flight until it closes
@@ -374,6 +452,7 @@ fn (mut st PlainState) queue_closed(mut cs ConnState) {
 	if cs.wake_timer >= 0 {
 		st.cancel_wake_timer(mut cs)
 	}
+	st.has_notes = true
 	st.closed_q << ClosedNote{
 		wake_fn:   cs.wake_fn
 		sub_state: cs.sub_state
@@ -381,6 +460,25 @@ fn (mut st PlainState) queue_closed(mut cs ConnState) {
 	}
 	cs.wake_fn = unsafe { nil }
 	cs.sub_state = unsafe { nil }
+	cs.flush_fd = -1
+	cs.flush_queued = false
+}
+
+// run_notes ends an iteration that queued notes, before the worker waits again:
+// .flushed first, since a wake may close its connection. True when some asked to
+// be told again: the next wait does not block.
+@[noinline]
+fn run_notes(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr, stop &core.Counter) bool {
+	if st.flush_q.len > 0 {
+		notify_flushed(mut reactor, epoll_fd, limits, counter, active_conns, mut st, state,
+			stop)
+	}
+	// Subscriptions that ended this iteration, whatever closed them.
+	if st.closed_q.len > 0 {
+		notify_closed(mut reactor, epoll_fd, mut st, state)
+	}
+	st.has_notes = st.flush_q.len > 0
+	return st.has_notes
 }
 
 // notify_closed runs the .closed notifications queued this iteration, after
