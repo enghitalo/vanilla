@@ -956,8 +956,11 @@ fn client_left(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, ac
 // appended goes out first). A subscription gets .closed.
 // The peer is gone: a WebSocket peer that closes cleanly sends a close frame
 // first, and a bare FIN is an abnormal closure (1006) whose last frames nobody
-// could answer. Buffering stops at the request-size ceiling: the rest waits
-// in the socket until the park ends, and a FIN behind it is seen then.
+// could answer. Buffering stops at the request-size ceiling: the rest waits in
+// the socket until the park ends, or until the FIN that EPOLLRDHUP announces
+// (ConnState.fin), which has it all read and dropped. The bytes consumed before
+// the park (ConnState.read_off) give their room back once they are half of a
+// full buffer: what moves then is no more than was consumed.
 fn read_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
 	req_cap := if limits.max_request_bytes > 0 {
 		limits.max_request_bytes
@@ -965,9 +968,21 @@ fn read_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limi
 		core.default_max_request_bytes
 	}
 	for {
+		if cs.read_buf.len == cs.read_buf.cap && cs.read_off >= cs.read_buf.len - cs.read_off {
+			compact_read_buf(mut cs, cs.read_off)
+			cs.read_off = 0
+		}
 		if cs.read_buf.len == cs.read_buf.cap {
 			if cs.read_buf.cap >= req_cap {
-				return
+				if !cs.fin {
+					return
+				}
+				// What is here will not be served: make room to read up to the FIN.
+				unsafe {
+					cs.read_buf.len = 0
+				}
+				cs.read_off = 0
+				continue
 			}
 			growth := if cs.read_buf.cap > req_cap - cs.read_buf.cap {
 				req_cap - cs.read_buf.cap
@@ -1422,7 +1437,10 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 	mut event_loop := conn_loop(mut reactor, epoll_fd, fd, cs.conn_id)
 	// Where the unconsumed bytes start. They move to the front once, on the way
 	// out: after each frame, a burst of small ones would cost its square (#485).
-	mut pos := 0
+	// And not on the way into a park, which keeps the place: with a burst of
+	// frames that each park, that would be once per frame again (#498).
+	mut pos := cs.read_off
+	cs.read_off = 0
 	for pos < cs.read_buf.len {
 		rest := cs.read_buf.len - pos
 		event_loop.last_watched = -1
@@ -1467,7 +1485,6 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 				// consumed > 0: more complete frames may still be buffered — loop.
 			}
 			.suspend {
-				compact_read_buf(mut cs, pos)
 				// The ConnHandler parked on a watch (the issue #136 follow-up):
 				// the registered continuation resumes the connection when the fd
 				// fires — the same park/resume machinery h1 requests use. Until
@@ -1481,6 +1498,13 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 					// this connection — send what was appended, then close.
 					flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 					return false
+				}
+				if pos < cs.read_buf.len {
+					cs.read_off = pos
+				} else {
+					unsafe {
+						cs.read_buf.len = 0
+					}
 				}
 				park_conn(mut st, mut cs, fd, event_loop.last_watched, event_loop.timeout_ms)
 				update_read_deadline(limits, mut st, mut cs) // parked ⇒ clears any armed deadline
