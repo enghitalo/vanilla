@@ -13,6 +13,13 @@
 // and a read timeout set, still gets everything, from a worker that sleeps
 // until that client reads.
 //
+// The staged close (core.staged_close_ms, vanilla#272), on the backends that have
+// it: the client's bytes that come after the close do not cost it the response;
+// a client that never closes is cut at the limit, and gives its place in
+// max_connections back; drain() does not wait for it; one that sends without a
+// pause neither delays another connection nor passes the limit; and a connection
+// that a Limits timeout ends is closed at once.
+//
 // The responses that must survive backpressure are 512 KiB (the first flush
 // gets at most ~80 KiB out on main), sent through a client socket whose
 // SO_SNDBUF is pinned to 4 KiB, so the first send() returns EAGAIN long before
@@ -732,6 +739,270 @@ fn check_takeover_close_backpressure(backend server.IOBackend) ! {
 
 // --- epoll -------------------------------------------------------------------------
 
+// --- the staged close (vanilla#272) -------------------------------------------
+
+// cf_dial opens a blocking connection with a small receive buffer: most of a
+// large response then waits in the server's socket.
+fn cf_dial(port int, rcvbuf int) !int {
+	fd := transport.dial_tcp('127.0.0.1', port)!
+	if !testkit.fd_wait_writable(fd, 5000) {
+		transport.close_fd(fd)
+		return error('no connection')
+	}
+	socket.set_blocking(fd, true)
+	sz := i32(rcvbuf)
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &sz, u32(sizeof(i32)))
+	return fd
+}
+
+// cf_read reads until it has `want` bytes, or to the end. It returns how many
+// came, and whether the end was a reset.
+fn cf_read(fd int, want int) (int, bool) {
+	mut buf := [8192]u8{}
+	mut got := 0
+	for got < want {
+		n := C.vanilla_recv(fd, &buf[0], u64(int_min(want - got, 8192)), 0)
+		if n <= 0 {
+			return got, n < 0
+		}
+		got += n
+	}
+	return got, false
+}
+
+// cf_keep_or_close answers `ok`, and closes on any path but /second.
+fn cf_keep_or_close(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	if req.len > 6 && req[5] == `s` {
+		res << cf_second
+		return .done
+	}
+	res << cf_ok_close
+	return .close
+}
+
+fn cf_conns(h &vtest.Harness) i64 {
+	return stdatomic.load_i64(&h.server_ref().active_conns.n)
+}
+
+// cf_conns_until waits up to ms until n connections are open, and returns how
+// long that took, or -1.
+fn cf_conns_until(h &vtest.Harness, n i64, ms int) i64 {
+	sw := time.new_stopwatch()
+	for sw.elapsed().milliseconds() < ms {
+		if cf_conns(h) == n {
+			return sw.elapsed().milliseconds()
+		}
+		time.sleep(time.millisecond)
+	}
+	return -1
+}
+
+// What the client sends after the server's last byte must not cost it the part
+// of the response it has not read. The answer to another connection of the one
+// worker shows that the close ran before that.
+fn check_staged_close_late_bytes(backend server.IOBackend) ! {
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         cf_big_or_second
+		workers:         1
+	})!
+	defer {
+		h.stop()
+	}
+	other := cf_dial(h.port(), 4096)!
+	defer {
+		transport.close_fd(other)
+	}
+	want := cf_big_close_head.len + cf_big_len
+	for left in [300_000, 40_000, 1] {
+		fd := cf_dial(h.port(), 64 * 1024)!
+		defer {
+			transport.close_fd(fd)
+		}
+		assert testkit.fd_write_all(fd, cf_req, 5000)
+		got, _ := cf_read(fd, want - left)
+		assert got == want - left
+		for _ in 0 .. 2 {
+			assert testkit.fd_write_all(other, cf_second_req, 5000)
+			n, _ := cf_read(other, cf_second.len)
+			assert n == cf_second.len
+		}
+		testkit.fd_write_all(fd, cf_second_req, 5000)
+		time.sleep(20 * time.millisecond)
+		rest, reset := cf_read(fd, want)
+		assert rest == left && !reset, '${backend}: ${rest} of the last ${left} bytes, reset=${reset}'
+	}
+}
+
+fn cf_big_or_second(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	if req.len > 6 && req[5] == `s` {
+		res << cf_second
+		return .done
+	}
+	cf_append_big(mut res, cf_big_close_head)
+	return .close
+}
+
+// A client that sees the end and keeps its side open is cut at the limit, with
+// no Limits timeout set, and counts in max_connections until then.
+fn check_staged_close_ends_at_the_limit(backend server.IOBackend) ! {
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         cf_keep_or_close
+		workers:         1
+		limits:          server.Limits{
+			max_connections: 1
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	fd := cf_dial(h.port(), 4096)!
+	defer {
+		transport.close_fd(fd)
+	}
+	assert testkit.fd_write_all(fd, cf_req, 5000)
+	got, reset := cf_read(fd, 4096)
+	assert got == cf_ok_close.len && !reset
+	sw := time.new_stopwatch()
+	assert cf_conns(h) == 1, '${backend}: closed before its client was'
+	refused := cf_dial(h.port(), 4096)!
+	testkit.fd_write_all(refused, cf_second_req, 1000)
+	n, _ := cf_read(refused, 1)
+	transport.close_fd(refused)
+	assert n == 0, '${backend}: its place was given away'
+	assert cf_conns_until(h, 0, core.staged_close_ms + 2000) >= 0, '${backend}: still open after the limit'
+	ms := sw.elapsed().milliseconds()
+	assert ms > core.staged_close_ms - 500, '${backend}: cut after ${ms} ms'
+	next := cf_dial(h.port(), 4096)!
+	defer {
+		transport.close_fd(next)
+	}
+	assert testkit.fd_write_all(next, cf_second_req, 5000)
+	m, _ := cf_read(next, cf_second.len)
+	assert m == cf_second.len, '${backend}: its place was not given back'
+}
+
+// Neither drain() nor shutdown() waits for such a client, and a client that has
+// closed its side is gone at once.
+fn check_staged_close_is_no_work_in_progress(backend server.IOBackend) ! {
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         cf_keep_or_close
+		workers:         1
+	})!
+	defer {
+		h.stop()
+	}
+	leaves := cf_dial(h.port(), 4096)!
+	assert testkit.fd_write_all(leaves, cf_req, 5000)
+	cf_read(leaves, 4096)
+	assert cf_conns(h) == 1
+	transport.close_fd(leaves)
+	assert cf_conns_until(h, 0, 1000) >= 0, '${backend}: open after its client closed'
+	fd := cf_dial(h.port(), 4096)!
+	defer {
+		transport.close_fd(fd)
+	}
+	assert testkit.fd_write_all(fd, cf_req, 5000)
+	cf_read(fd, 4096)
+	assert cf_conns(h) == 1
+	srv := h.server_ref()
+	sw := time.new_stopwatch()
+	srv.drain(4000)
+	assert sw.elapsed().milliseconds() < 1500, '${backend}: drain() waited'
+	assert cf_conns(h) == 1
+	assert srv.shutdown(4000)
+	assert sw.elapsed().milliseconds() < 3000, '${backend}: shutdown() waited'
+	assert cf_conns(h) == 0
+}
+
+// CfBlast is a client that sends without a pause until it is cut.
+struct CfBlast {
+	fd int
+mut:
+	cut_ms i64 // 0: not yet
+}
+
+fn (mut b CfBlast) run() {
+	data := []u8{len: 64 * 1024, init: `x`}
+	sw := time.new_stopwatch()
+	for C.vanilla_send(b.fd, data.data, u64(data.len), cf_msg_nosignal) > 0 {
+	}
+	stdatomic.store_i64(&b.cut_ms, int_max(int(sw.elapsed().milliseconds()), 1))
+}
+
+// A client that never stops sending is cut at the limit all the same, and what
+// it sends does not keep the worker from another connection.
+fn check_staged_close_of_a_client_that_goes_on(backend server.IOBackend) ! {
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         cf_keep_or_close
+		workers:         1
+	})!
+	defer {
+		h.stop()
+	}
+	other := cf_dial(h.port(), 4096)!
+	defer {
+		transport.close_fd(other)
+	}
+	fd := cf_dial(h.port(), 4096)!
+	defer {
+		transport.close_fd(fd)
+	}
+	assert testkit.fd_write_all(fd, cf_req, 5000)
+	mut b := &CfBlast{
+		fd: fd
+	}
+	t := spawn b.run()
+	mut worst := i64(0)
+	sw := time.new_stopwatch()
+	for stdatomic.load_i64(&b.cut_ms) == 0 && sw.elapsed().milliseconds() < core.staged_close_ms + 3000 {
+		one := time.new_stopwatch()
+		assert testkit.fd_write_all(other, cf_second_req, 5000)
+		n, _ := cf_read(other, cf_second.len)
+		assert n == cf_second.len
+		worst = i64_max(worst, one.elapsed().milliseconds())
+		time.sleep(5 * time.millisecond)
+	}
+	cut := stdatomic.load_i64(&b.cut_ms)
+	if cut == 0 {
+		socket.shutdown_write(fd) // ends the thread
+	}
+	t.wait()
+	assert cut > core.staged_close_ms - 500, '${backend}: cut after ${cut} ms (0: never)'
+	assert worst < 1000, '${backend}: another connection waited ${worst} ms'
+}
+
+fn i64_max(a i64, b i64) i64 {
+	return if a > b { a } else { b }
+}
+
+// A connection cut by a deadline has used up its time: it closes at once, also
+// behind the 408.
+fn check_a_deadline_closes_at_once(backend server.IOBackend) ! {
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         cf_keep_or_close
+		workers:         1
+		limits:          server.Limits{
+			read_timeout_ms: 300
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	fd := cf_dial(h.port(), 4096)!
+	defer {
+		transport.close_fd(fd)
+	}
+	assert testkit.fd_write_all(fd, 'GET / HT'.bytes(), 5000)
+	got, _ := cf_read(fd, 4096)
+	assert got > 0, 'no 408'
+	assert cf_conns_until(h, 0, 1000) >= 0, '${backend}: open after the 408'
+}
+
 fn test_epoll_resume_close() ! {
 	$if linux {
 		check_resume_close(.epoll)!
@@ -988,6 +1259,46 @@ fn test_poll_half_closed_peer_sleeps_while_parked() ! {
 	}
 }
 
+fn test_poll_staged_close_late_bytes() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_staged_close_late_bytes(.poll)!
+		}
+	}
+}
+
+fn test_poll_staged_close_ends_at_the_limit() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_staged_close_ends_at_the_limit(.poll)!
+		}
+	}
+}
+
+fn test_poll_staged_close_is_no_work_in_progress() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_staged_close_is_no_work_in_progress(.poll)!
+		}
+	}
+}
+
+fn test_poll_staged_close_of_a_client_that_goes_on() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_staged_close_of_a_client_that_goes_on(.poll)!
+		}
+	}
+}
+
+fn test_poll_a_deadline_closes_at_once() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_a_deadline_closes_at_once(.poll)!
+		}
+	}
+}
+
 // --- kqueue (macOS) ----------------------------------------------------------------
 // On macOS `IOBackend` has the single member `kqueue` (= 0), so the casts keep
 // this file compiling on every OS. The takeover check runs with clang
@@ -1204,5 +1515,35 @@ fn test_iocp_pipelined_resume_close() ! {
 fn test_iocp_pipelined_resume_close_backpressure() ! {
 	$if windows {
 		check_pipelined_resume_close_backpressure(.iocp)!
+	}
+}
+
+fn test_iocp_staged_close_late_bytes() ! {
+	$if windows {
+		check_staged_close_late_bytes(.iocp)!
+	}
+}
+
+fn test_iocp_staged_close_ends_at_the_limit() ! {
+	$if windows {
+		check_staged_close_ends_at_the_limit(.iocp)!
+	}
+}
+
+fn test_iocp_staged_close_is_no_work_in_progress() ! {
+	$if windows {
+		check_staged_close_is_no_work_in_progress(.iocp)!
+	}
+}
+
+fn test_iocp_staged_close_of_a_client_that_goes_on() ! {
+	$if windows {
+		check_staged_close_of_a_client_that_goes_on(.iocp)!
+	}
+}
+
+fn test_iocp_a_deadline_closes_at_once() ! {
+	$if windows {
+		check_a_deadline_closes_at_once(.iocp)!
 	}
 }

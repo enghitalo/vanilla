@@ -3,6 +3,7 @@ module server
 
 import core
 import iocp
+import socket
 import testkit
 import time
 
@@ -593,8 +594,10 @@ fn test_no_fd_alone_is_a_refused_step() {
 	assert qt_queue(w, r) == []
 	assert qt_runs.order == [1, 2]
 	assert w.queued_slot(r, x) == -1
-	// X ends: it appended nothing, so its connection is closed already.
-	assert !w.is_conn(x) && !qt_open(x), 'the head whose step was refused is still a connection'
+	// X ends: it appended nothing, so its connection waits for its client's end
+	// only (staged_close).
+	cs := w.conns[win_slot(x)]
+	assert cs.close_after_flush && cs.close_timer >= 0 && cs.awaiting_fd < 0, 'the head whose step was refused goes on'
 }
 
 // Nor is anything but an open socket a fd that can be watched.
@@ -1081,4 +1084,41 @@ fn test_tombstone_run_watches() {
 	w.orphan_fd = other
 	w.close_orphan_fd()
 	assert qt_open(other)
+}
+
+// One event drops no more than win_discard_most of what a closing connection's
+// client sent (vanilla#272): the rest waits for the next notice, behind the other
+// connections.
+fn test_one_event_drops_so_much_and_no_more() {
+	mut w := qt_worker()
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	fd, client := int(sv[0]), int(sv[1])
+	socket.set_blocking(fd, false)
+	data := []u8{len: win_discard_most + 10 * 1024}
+	room := i32(4 * win_discard_most)
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &room, u32(sizeof(i32)))
+	mut sent := 0
+	for sent < data.len {
+		n := C.vanilla_send(client, unsafe { &data[sent] }, u64(data.len - sent), 0)
+		assert n > 0
+		sent += n
+	}
+	C.Sleep(50) // all of it has arrived
+	mut cs := w.conn_for(fd)
+	assert win_discard_input(fd, mut cs) == 1
+	mut left := 0
+	for {
+		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
+		if n <= 0 {
+			break
+		}
+		left += n
+	}
+	assert left == sent - win_discard_most, '${left} of ${sent} bytes left'
+	assert win_discard_input(fd, mut cs) == 1 // nothing there: the connection goes on
+	C.close(client)
+	C.Sleep(50)
+	assert win_discard_input(fd, mut cs) == 0 // the client's end
+	C.close(fd)
 }

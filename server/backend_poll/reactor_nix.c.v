@@ -37,6 +37,9 @@ fn C.vanilla_memmove(__dest voidptr, __src voidptr, __n u64) voidptr
 const pl_stream_body_above = 1024 * 1024
 const pl_read_buf_cap = 8 * 1024
 const pl_write_buf_cap = 16 * 1024
+// The most one event reads of what a closing connection's client sends, to drop
+// it: one that sends without a pause must not keep the worker from the others.
+const pl_discard_most = 64 * 1024
 
 // MSG_NOSIGNAL doesn't exist on the BSDs/macOS (SIGPIPE is suppressed per
 // socket via SO_NOSIGPIPE in socket.accept_client instead).
@@ -60,6 +63,7 @@ mut:
 	sent_100          bool
 	idle              bool // read_deadline is an idle deadline (nothing of a request has arrived yet): the first byte clears it, expiry closes silently
 	held              bool // a request waits until all that is unsent to its client is out (hold_past_cap): nothing is read or served meanwhile, and POLLIN is not asked for
+	close_at          u64  // monotonic ns; >0 once the server's side is shut down (staged_close): the client has until then to close too
 	eof               bool // closing, and the peer's EOF was read: POLLIN is no longer asked for (level-triggered, it would report that EOF on every poll)
 }
 
@@ -90,6 +94,8 @@ mut:
 	// fds (socket.accept_starved, #256): the listener stays polled, without POLLIN
 	accept_resume u64
 	accept_log    u64 // socket.note_accept_pause's rate limit
+	closing       int // connections whose server side is shut down (PollConn.close_at)
+	next_close    u64 // while there are any: monotonic ns, no later than the first of them is due
 }
 
 fn (mut w WorkerState) conn_for(fd int) &PollConn {
@@ -150,6 +156,9 @@ fn (mut w WorkerState) close_conn_at(i int, active_conns &core.Counter) {
 	if cs.write_deadline != 0 {
 		w.parked--
 	}
+	if cs.close_at != 0 {
+		w.closing--
+	}
 	stdatomic.add_i64(&active_conns.n, -1)
 	socket.close_socket(cs.fd)
 	unsafe {
@@ -162,6 +171,7 @@ fn (mut w WorkerState) close_conn_at(i int, active_conns &core.Counter) {
 	cs.write_off = 0
 	cs.read_deadline = 0
 	cs.write_deadline = 0
+	cs.close_at = 0
 	cs.body_drain = 0
 	cs.close_after_flush = false
 	cs.sent_100 = false
@@ -195,15 +205,81 @@ fn conn_buf(size int) []u8 {
 	return buf
 }
 
-// close_drained closes a closing connection once its last response has been
-// handed to the kernel. It first reads and drops what the client sent that
-// nothing will serve: closing with unread input makes the kernel answer with a
-// reset, which can discard the response's untransmitted tail (RFC 9112 §9.6).
-fn (mut w WorkerState) close_drained(i int, active_conns &core.Counter) {
-	cs := w.conns[i]
-	for C.vanilla_recv(cs.fd, cs.read_buf.data, u64(cs.read_buf.cap), 0) > 0 {
+// staged_close ends the server's side of a closing connection once its last
+// response has been handed to the kernel. The connection stays open until the
+// client ends its side too, for core.staged_close_ms at most, and what comes
+// meanwhile is read and dropped (discard_while_closing): a byte that nobody reads
+// makes the kernel answer with a reset, which costs the client what it has not
+// read of the response yet (RFC 9112 §9.6, vanilla#272). A client that has ended
+// its side already is closed at once. Nothing more is served, so buffers that
+// grew go back now.
+fn (mut w WorkerState) staged_close(i int, active_conns &core.Counter) {
+	mut cs := w.conns[i]
+	if discard_input(mut cs) <= 0 {
+		w.close_conn_at(i, active_conns)
+		return
 	}
-	w.close_conn_at(i, active_conns)
+	socket.shutdown_write(cs.fd)
+	trim_buf(mut cs.read_buf, pl_read_buf_cap)
+	trim_buf(mut cs.write_buf, pl_write_buf_cap)
+	// Its own clock: the batch clock only runs while a Limits timeout is set.
+	cs.close_at = time.sys_mono_now() + u64(core.staged_close_ms) * 1_000_000
+	if w.closing == 0 {
+		w.next_close = cs.close_at // all get the same time, so none is due before
+	}
+	w.closing++
+}
+
+// close_wait is the poll timeout, capped at what the first staged close has
+// left.
+@[noinline]
+fn (w &WorkerState) close_wait(wait_ms int) int {
+	now := time.sys_mono_now()
+	left := if now >= w.next_close { 0 } else { int((w.next_close - now + 999_999) / 1_000_000) }
+	return if wait_ms < 0 || left < wait_ms { left } else { wait_ms }
+}
+
+// end_staged_closes closes the connections whose client did not end its side in
+// time (staged_close). One scan of the table when one may be due.
+@[noinline]
+fn (mut w WorkerState) end_staged_closes(active_conns &core.Counter) {
+	now := time.sys_mono_now()
+	if now < w.next_close {
+		return
+	}
+	mut next := u64(0)
+	mut i := 0
+	for i < w.conns.len {
+		at := w.conns[i].close_at
+		if at != 0 && at <= now {
+			w.close_conn_at(i, active_conns)
+			continue // swap-remove: re-check index i
+		}
+		if at != 0 && (next == 0 || at < next) {
+			next = at
+		}
+		i++
+	}
+	w.next_close = next
+}
+
+// discard_input reads and drops what a closing connection's client sent, up to
+// pl_discard_most. Returns 1 if the connection goes on (poll reports what is left
+// again), 0 at the client's EOF, -1 on an error.
+fn discard_input(mut cs PollConn) int {
+	mut left := pl_discard_most
+	for left > 0 {
+		n := C.vanilla_recv(cs.fd, cs.read_buf.data, u64(int_min(cs.read_buf.cap, left)),
+			0)
+		if n == 0 {
+			return 0
+		}
+		if n < 0 {
+			return if C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK { 1 } else { -1 }
+		}
+		left -= n
+	}
+	return 1
 }
 
 // buf_view — the same non-owning window as the epoll backend's (see the
@@ -333,30 +409,26 @@ fn begin_close(mut w WorkerState, mut cs PollConn) {
 	cs.close_after_flush = true
 }
 
-// discard_while_closing reads and drops what a closing connection receives
-// (close_after_flush: its last bytes still going out): nothing more is
-// served, and unread bytes would turn the close into a reset that can cut
-// those last bytes off. Closes on error, and on EOF once nothing is left to
-// send. With bytes owed, a peer that half-closed still reads (RFC 9112 §9.6):
-// handle_writable sends them, then closes, and meanwhile the connection asks
-// for POLLOUT only (eof). Returns false if the connection was closed.
+// discard_while_closing reads and drops what a closing connection receives,
+// while its last bytes go out (close_after_flush), and then until the client ends
+// its side (staged_close): nothing more is served, and unread bytes would turn
+// the close into a reset that can cut those last bytes off. Closes on error, and
+// on EOF once nothing is left to send. With bytes owed, a peer that half-closed
+// still reads (RFC 9112 §9.6): handle_writable sends them, then closes, and
+// meanwhile the connection asks for POLLOUT only (eof). Returns false if the
+// connection was closed.
 fn discard_while_closing(mut w WorkerState, i int, active_conns &core.Counter) bool {
 	mut cs := w.conns[i]
-	for {
-		n := C.vanilla_recv(cs.fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
-		if n > 0 {
-			continue
-		}
-		if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
-			return true
-		}
-		if n == 0 && cs.write_off < cs.write_buf.len {
-			cs.eof = true
-			return true
-		}
-		w.close_conn_at(i, active_conns)
-		return false
+	got := discard_input(mut cs)
+	if got > 0 {
+		return true
 	}
+	if got == 0 && cs.write_off < cs.write_buf.len {
+		cs.eof = true
+		return true
+	}
+	w.close_conn_at(i, active_conns)
+	return false
 }
 
 // arm_idle starts the keep-alive idle clock at a request boundary: the
@@ -551,7 +623,7 @@ fn answer_buffered(h core.Handler, mut w WorkerState, mut cs PollConn, limits co
 // serve_readable drains the socket, answers complete requests (pipelining),
 // and flushes the batch at the end; what the socket cannot take waits for
 // POLLOUT (handle_writable). resumed: the connection was held. Returns false if
-// the connection was closed.
+// the connection was closed, or the server's side of it (staged_close).
 @[direct_array_access]
 fn serve_readable(h core.Handler, mut w WorkerState, i int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, state voidptr, resumed bool) bool {
 	stdatomic.add_i64(&counter.n, 1)
@@ -679,7 +751,7 @@ fn serve_readable(h core.Handler, mut w WorkerState, i int, limits core.Limits, 
 		}
 	}
 	if cs.close_after_flush {
-		w.close_drained(i, active_conns)
+		w.staged_close(i, active_conns)
 		return false
 	}
 	// Keep-alive: everything answered is flushed (a parked batch returned
@@ -689,7 +761,7 @@ fn serve_readable(h core.Handler, mut w WorkerState, i int, limits core.Limits, 
 }
 
 // handle_writable resumes a parked batch. Returns false if the connection
-// was closed.
+// was closed, or the server's side of it (staged_close).
 @[direct_array_access]
 fn handle_writable(mut w WorkerState, i int, limits core.Limits, active_conns &core.Counter) bool {
 	mut cs := w.conns[i]
@@ -709,7 +781,7 @@ fn handle_writable(mut w WorkerState, i int, limits core.Limits, active_conns &c
 	}
 
 	if cs.close_after_flush {
-		w.close_drained(i, active_conns)
+		w.staged_close(i, active_conns)
 		return false
 	}
 	// The parked batch drained: back to waiting for the next request.
@@ -818,6 +890,9 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 		}
 		if w.accept_resume != 0 {
 			wait_ms = w.accept_pause_wait(wait_ms)
+		}
+		if w.closing > 0 {
+			wait_ms = w.close_wait(wait_ms)
 		}
 		num := poll.wait(&w.pfds[0], u64(w.pfds.len), wait_ms)
 		if num < 0 {
@@ -955,6 +1030,9 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 		if sweep_on && w.parked > 0 && (num == 0 || w.now >= w.next_sweep) {
 			w.next_sweep = w.now + sweep_ns
 			sweep_timeouts(mut w, active_conns)
+		}
+		if w.closing > 0 {
+			w.end_staged_closes(active_conns)
 		}
 	}
 	w.stop_accepting(mut listener)

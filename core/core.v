@@ -49,7 +49,8 @@ fn worker_count() int {
 //              DROPS the connection (see reject_register).
 //   .close   — finish this connection: whatever is in `res` is flushed, then
 //              the connection is closed — from a handler or a continuation
-//              alike. Append an error response
+//              alike (how it waits for its client: staged_close_ms). Append an
+//              error response
 //              (e.g. response.tiny_bad_request_response) before returning
 //              .close if the client should see one.
 pub enum Step {
@@ -601,6 +602,19 @@ pub const default_max_request_bytes = 8 * 1024 * 1024
 // server push.
 // Fixed, not a Limits field; it also caps ServerConfig.push_watermark_bytes.
 pub const max_pending_write_bytes = 8 * 1024 * 1024
+
+// staged_close_ms is how long a connection that the server closes stays open for
+// its client to close too (RFC 9112 §9.6). Once the last byte of the response is
+// handed to the kernel, the server ends its own side only, and reads and drops
+// what still comes, until the client's end or for this long, whatever arrives.
+// Closed at once instead, one more byte from the client would reset the
+// connection, and cost it the part of the response it has not read yet.
+// Such a connection counts in Limits.max_connections until it is closed, and is
+// no work in progress: Server.drain() does not wait for it, and
+// Server.shutdown() closes it. One that a Limits timeout ends is closed at once.
+// Fixed, not a Limits field, and in force without any. The poll and IOCP workers
+// do so, over plain HTTP; the others, and HTTPS, close at once (vanilla#272).
+pub const staged_close_ms = 5000
 
 // idle_ms resolves the keep-alive idle budget: idle_timeout_ms when > 0,
 // read_timeout_ms when idle_timeout_ms is 0, and 0 (off) when idle_timeout_ms

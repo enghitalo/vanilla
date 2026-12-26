@@ -2,8 +2,11 @@
 module backend_poll
 
 import core
+import socket
 
 fn C.socket(domain int, typ int, protocol int) int
+fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
+fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
 
 // A closed connection leaves the pool buffers of their first size, whatever it
 // needed (vanilla#296). Buffers free the block they outgrow: without a garbage
@@ -38,4 +41,40 @@ fn test_a_copy_of_the_request_can_grow() {
 	mut req := buf_view(buf, 4, 1)
 	req << `x`
 	assert req.bytestr() == '/x' && buf.bytestr() == 'GET / HTTP/1.1'
+}
+
+// One event drops no more than pl_discard_most of what a closing connection's
+// client sent (vanilla#272): the rest waits for the next poll, behind the other
+// connections.
+fn test_one_event_drops_so_much_and_no_more() {
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	fd, client := int(sv[0]), int(sv[1])
+	socket.set_blocking(fd, false)
+	socket.set_blocking(client, false)
+	room := i32(4 * pl_discard_most)
+	C.setsockopt(client, C.SOL_SOCKET, C.SO_SNDBUF, &room, u32(sizeof(i32)))
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &room, u32(sizeof(i32)))
+	piece := []u8{len: 1024}
+	mut sent := 0
+	for sent < pl_discard_most + 10 * piece.len {
+		assert C.vanilla_send(client, piece.data, u64(piece.len), 0) == piece.len
+		sent += piece.len
+	}
+	mut w := WorkerState{}
+	mut cs := w.conn_for(fd)
+	assert discard_input(mut cs) == 1
+	mut left := 0
+	for {
+		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
+		if n <= 0 {
+			break
+		}
+		left += n
+	}
+	assert left == sent - pl_discard_most, '${left} of ${sent} bytes left'
+	assert discard_input(mut cs) == 1 // nothing there: the connection goes on
+	socket.close_socket(client)
+	assert discard_input(mut cs) == 0 // the client's end
+	w.close_conn_at(0, &core.Counter{ n: 1 })
 }
