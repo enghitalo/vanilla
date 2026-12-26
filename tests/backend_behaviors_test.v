@@ -508,7 +508,7 @@ const bb_much_head = 'HTTP/1.1 200 OK\r\nContent-Length: ${bb_much_len}\r\n\r\n'
 
 // bb_uploads_start is a server that answers with bb_much_len bytes, or for a GET
 // with the bb_long_file_len bytes of file_fd.
-fn bb_uploads_start(backend server.IOBackend, served &core.Counter, most &core.Counter, file_fd int) !&vtest.Harness {
+fn bb_uploads_start(backend server.IOBackend, served &core.Counter, most &core.Counter, file_fd int, limits core.Limits) !&vtest.Harness {
 	return vtest.start(server.ServerConfig{
 		io_multiplexing: backend
 		workers:         1
@@ -529,6 +529,7 @@ fn bb_uploads_start(backend server.IOBackend, served &core.Counter, most &core.C
 			stdatomic.add_i64(&served.n, 1)
 			return .done
 		}
+		limits:          limits
 	})
 }
 
@@ -552,7 +553,7 @@ fn bb_send_uploads(fd int, n int) int {
 fn check_uploads_wait_for_their_client(backend server.IOBackend) ! {
 	served := &core.Counter{}
 	most := &core.Counter{} // bytes that the handler found in the write buffer
-	mut h := bb_uploads_start(backend, served, most, -1)!
+	mut h := bb_uploads_start(backend, served, most, -1, core.Limits{})!
 	defer {
 		h.stop()
 	}
@@ -586,7 +587,7 @@ fn check_uploads_wait_for_their_client(backend server.IOBackend) ! {
 // check_uploads_of_a_reader_are_all_answered: a client that sends and reads at
 // the same time gets every answer, though the worker gets ahead of it.
 fn check_uploads_of_a_reader_are_all_answered(backend server.IOBackend) ! {
-	mut h := bb_uploads_start(backend, &core.Counter{}, &core.Counter{}, -1)!
+	mut h := bb_uploads_start(backend, &core.Counter{}, &core.Counter{}, -1, core.Limits{})!
 	defer {
 		h.stop()
 	}
@@ -604,6 +605,42 @@ fn check_uploads_of_a_reader_are_all_answered(backend server.IOBackend) ! {
 	assert sender.wait() == uploads
 }
 
+// check_write_timeout_spares_a_slow_upload: answers are still going out when
+// the next upload comes. From then on the server sends nothing until that
+// body is in, so the time it takes does not count against write_timeout_ms.
+fn check_write_timeout_spares_a_slow_upload(backend server.IOBackend) ! {
+	served := &core.Counter{}
+	mut h := bb_uploads_start(backend, served, &core.Counter{}, -1, core.Limits{
+		write_timeout_ms: 1500
+	})!
+	defer {
+		h.stop()
+	}
+	fd := bb_slow_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	before := 2 // more than the kernel takes, less than the cap
+	assert bb_send_uploads(fd, before) == before
+	time.sleep(150 * time.millisecond) // for what the kernel takes to be out
+	head := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${bb_upload_body_len}\r\n\r\n'
+	first := 64 * 1024 // fills the read buffer, which starts the drain
+	assert testkit.fd_write_all(fd, head.bytes(), 5000)
+	assert testkit.fd_write_all(fd, []u8{len: first}, 5000)
+	for _ in 0 .. 5000 {
+		if stdatomic.load_i64(&served.n) == before + 1 {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	assert stdatomic.load_i64(&served.n) == before + 1
+	time.sleep(2500 * time.millisecond)
+	assert testkit.fd_write_all(fd, []u8{len: bb_upload_body_len - first}, 5000), '${backend}: closed while it uploads'
+	want := i64(before + 1) * (bb_much_head.len + bb_much_len)
+	total := bb_read_total(fd, want)
+	assert total == want, '${backend}: cut after ${total} of ${want} bytes'
+}
+
 // check_uploads_behind_a_file: the first one has the worker read the rest of the
 // file into the write buffer, which is more than the cap for the second one.
 fn check_uploads_behind_a_file(backend server.IOBackend) ! {
@@ -614,7 +651,7 @@ fn check_uploads_behind_a_file(backend server.IOBackend) ! {
 		file.close()
 		os.rm(path) or {}
 	}
-	mut h := bb_uploads_start(backend, &core.Counter{}, &core.Counter{}, file.fd)!
+	mut h := bb_uploads_start(backend, &core.Counter{}, &core.Counter{}, file.fd, core.Limits{})!
 	defer {
 		h.stop()
 	}
@@ -1915,6 +1952,12 @@ fn test_iocp_uploads_wait_for_their_client() ! {
 	}
 }
 
+fn test_iocp_write_timeout_spares_a_slow_upload() ! {
+	$if windows {
+		check_write_timeout_spares_a_slow_upload(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_iocp_uploads_of_a_reader_are_all_answered() ! {
 	$if windows {
 		check_uploads_of_a_reader_are_all_answered(unsafe { server.IOBackend(0) })!
@@ -2276,6 +2319,14 @@ fn test_poll_uploads_wait_for_their_client() ! {
 	$if linux {
 		$if vanilla_poll ? {
 			check_uploads_wait_for_their_client(.poll)!
+		}
+	}
+}
+
+fn test_poll_write_timeout_spares_a_slow_upload() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_write_timeout_spares_a_slow_upload(.poll)!
 		}
 	}
 }

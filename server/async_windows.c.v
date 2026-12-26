@@ -1315,6 +1315,12 @@ fn (mut w WinWorker) start_body_drain(fd int, mut cs WinConn, total int) int {
 	if cs.body_drain <= 0 {
 		cs.body_drain = 0
 		cs.sent_100 = false // the whole body was buffered: complete
+	} else if cs.write_deadline != 0 {
+		// An earlier response is still going out. Nothing is sent until the body
+		// is in, so it is not the client that is late; the flush after it starts a
+		// new deadline, and the read deadline bounds the body.
+		cs.write_deadline = 0
+		w.parked--
 	}
 	unsafe {
 		cs.read_buf.len = 0
