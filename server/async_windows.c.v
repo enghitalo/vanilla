@@ -897,10 +897,12 @@ fn (mut w WinWorker) park(mut cs WinConn, ext_fd int) {
 // request is re-armed here with a fresh budget. A parked request has none:
 // its wait is its watch's, and what is buffered behind it is not being served.
 // A taken-over connection has one only while part of a frame is buffered: it
-// goes whenever its buffer is empty (between messages).
+// goes whenever its buffer is empty (between messages), and once its peer has
+// ended its side: the rest of the frame cannot come, and what the connection
+// still sends (takeover_eof) would be cut in the middle (#500).
 @[inline]
 fn (mut w WinWorker) update_read_deadline(mut cs WinConn) {
-	if cs.awaiting_fd < 0 && (cs.read_buf.len > 0 || cs.body_drain > 0) {
+	if cs.awaiting_fd < 0 && !cs.eof && (cs.read_buf.len > 0 || cs.body_drain > 0) {
 		if w.limits.read_timeout_ms > 0 && cs.read_deadline == 0 {
 			cs.read_deadline = w.now + u64(w.limits.read_timeout_ms) * 1_000_000
 			w.parked++
@@ -1372,6 +1374,10 @@ fn (mut w WinWorker) flush(fd int, mut cs WinConn) int {
 		cs.write_deadline = 0
 		w.parked--
 	}
+	if cs.flush_asked {
+		// Whichever pass sent it: with the deadline gone, no other sign may come.
+		w.queue_flushed(fd, mut cs)
+	}
 	return 1
 }
 
@@ -1487,9 +1493,6 @@ fn (mut w WinWorker) on_writable(fd int, mut cs WinConn, failed bool) {
 		if sent == 0 {
 			return // still waiting for room
 		}
-	}
-	if cs.flush_asked {
-		w.queue_flushed(fd, mut cs)
 	}
 	if cs.held {
 		// What held the connection is out (file_first): serve what

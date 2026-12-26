@@ -166,7 +166,7 @@ fn (mut w WinWorker) queue_flushed(fd int, mut cs WinConn) {
 
 // notify_flushed delivers .flushed to the connections queued so far that asked
 // for it (flush_asked) and have nothing left to send. One that has leaves the
-// queue, and is back in it when its last byte went out (on_writable). One that
+// queue, and is back in it when its last byte went out (flush). One that
 // asks again in its wake is looked at in the next iteration, after a wait that
 // does not block: a connection with much to send takes turns with the others.
 // Once Server.shutdown() stopped the workers the rest is told nothing: their
