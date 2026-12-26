@@ -288,8 +288,8 @@ Buffers grow past that size when a request or a response needs it:
   sends preloaded assets straight from memory, and IOCP reads the file from disk
   a piece at a time.
 - **Retention differs by backend.** io_uring, IOCP and poll free a grown buffer
-  when its connection closes. The epoll worker keeps it in the pool (kqueue
-  keeps the read buffer, and up to 1 MiB of the write buffer), so on epoll
+  when its connection closes. kqueue frees a read buffer above 64 KiB and a write
+  buffer above 1 MiB. The epoll worker keeps both in the pool, so on epoll
   every pooled connection keeps the largest size it ever needed. Measured
   with 200 connections fetching a 1 MiB response, 2 workers: once they had
   closed, epoll stayed at 209 MiB RSS (4.8 MiB idle), while io_uring was
