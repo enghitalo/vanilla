@@ -751,6 +751,7 @@ fn (mut w KqWorker) begin_close(fd int, mut cs KqConn) {
 	unsafe {
 		cs.read_buf.len = 0
 	}
+	cs.read_at = 0
 	if cs.read_deadline != 0 {
 		cs.read_deadline = 0
 		cs.idle = false
@@ -1299,6 +1300,11 @@ fn (mut w KqWorker) on_readable_parked(fd int, mut cs KqConn, peer_eof bool) {
 		w.resume(fd, mut cs, fd, peer_eof)
 		return
 	}
+	if peer_eof && cs.tls != kq_tls_plain {
+		// The session answers "drained" after a short read, whatever is behind
+		// it, and an event of read_arrivals does not come again.
+		cs.sess.mark_fin()
+	}
 	for {
 		if cs.read_buf.len == cs.read_buf.cap && cs.read_at >= cs.read_buf.len - cs.read_at {
 			kq_drop_consumed(mut cs, cs.read_at)
@@ -1703,6 +1709,7 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	w.run_src = -1
 	core.set_queue_file_allowed(true)
 	mut armed := event_loop.last_watched
+	http := cs.takeover == unsafe { nil }
 	w.take_takeover(mut cs, step) // an upgrade whose handler parked first
 	if armed < 0 && step == .suspend && !w.watch_tried
 		&& w.stays_head(ext_fd, fd, timed_out, ready_err) {
@@ -1748,6 +1755,10 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 			// A full buffer had EVFILT_READ switched off (on_readable_parked).
 			w.read_filter(fd, mut cs, true)
 		}
+	} else if http && cs.takeover != unsafe { nil } && cs.read_off && !cs.eof {
+		// Switched off for HTTP, and its first frame parked: it is read on, as
+		// a taken-over connection is.
+		w.read_filter(fd, mut cs, true)
 	}
 	if cs.tls != kq_tls_plain && cs.awaiting_fd < 0 && !cs.close_after_flush {
 		// Reading resumes: what the session took in before the park raises no

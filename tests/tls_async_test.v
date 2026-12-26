@@ -468,8 +468,8 @@ fn ta_hang_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 
 // ta_lines is the taken-over protocol: `ping` -> `pong`, `close` closes,
 // `wait` waits on a pipe that the test writes (ta.wait_w) without parking the
-// connection, `more` gets the next ta_more_len bytes of a pattern, anything
-// else is echoed.
+// connection, `hold` parks it on one, `more` gets the next ta_more_len bytes of
+// a pattern, anything else is echoed.
 fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker_state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
 	mut consumed := 0
 	for {
@@ -494,6 +494,13 @@ fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 			stdatomic.store_i64(&s.wait_w, i64(fds[1]))
 			ok := event_loop.watch_fd_stream(int(fds[0]), .readable, ta_stream_done, voidptr(ta))
 			core.append_str(mut out, if ok { 'waiting\n' } else { 'refused\n' })
+		} else if line.len == 4 && ta_prefix(line, 'hold') {
+			mut fds := [2]i32{}
+			C.pipe(&fds[0])
+			mut s := unsafe { ta }
+			stdatomic.store_i64(&s.wait_w, i64(fds[1]))
+			event_loop.watch_fd(int(fds[0]), .readable, ta_held, unsafe { nil })
+			return consumed, core.Step.suspend
 		} else if line.len == 4 && ta_prefix(line, 'more') {
 			small := 64 * 1024 // what waits does so in the write buffer
 			C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &small, 4)
@@ -508,6 +515,13 @@ fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 		}
 	}
 	return consumed, core.Step.done
+}
+
+// ta_held ends a `hold`.
+fn ta_held(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	C.close(ready_fd)
+	core.append_str(mut out, 'held\n')
+	return .done
 }
 
 // ta_stream_done answers a `wait`, with more than one TLS record.
@@ -1215,6 +1229,35 @@ fn check_tls_taken_over_client_close_is_noticed(backend server.IOBackend) ! {
 	}
 }
 
+// A taken-over client dies (a FIN, no close_notify) while its connection is
+// parked behind a full buffer, with more in the socket: the connection ends then,
+// not with the park, and nothing of what it had sent is served.
+fn check_tls_client_dies_behind_a_full_buffer(backend server.IOBackend) ! {
+	limit := 8192
+	for ktls in ta_ktls_runs() {
+		for more in [100, 3000, 12_000, 40_000] {
+			mut h := ta_start(backend, ktls, 1, server.Limits{ max_request_bytes: limit })!
+			mut s := unsafe { ta }
+			stdatomic.store_i64(&s.wait_w, -1)
+			mut c := ta_dial(h.port())!
+			c.write_string('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+			greet := ta_read_n(mut c, ta_101.len + 'sub\n'.len)
+			c.write_string('hold\n' + 'line\n'.repeat((limit + more) / 5))!
+			time.sleep(100 * time.millisecond) // the buffer is full
+			C.shutdown(c.handle, C.SHUT_WR)
+			left := ta_until_none(mut h)
+			one := u8(1)
+			C.vanilla_write(int(stdatomic.load_i64(&s.wait_w)), &one, 1)
+			got := ta_read_until_close(mut c)
+			h.stop()
+			C.close(int(stdatomic.load_i64(&s.wait_w)))
+			assert greet == ta_101 + 'sub\n', 'ktls=${ktls}: got ${greet}'
+			assert left == 0, 'ktls=${ktls}, ${more} more: the connection outlived its client'
+			assert got == '', 'ktls=${ktls}, ${more} more: served after its client died: ${got.len} bytes'
+		}
+	}
+}
+
 // ta_with_end sends `reqs` and then the end of the stream (a close_notify,
 // or with `bare` a FIN and no close_notify) while the one worker naps in
 // another client's request, so it reads both in one pass. Returns what came
@@ -1540,6 +1583,12 @@ fn test_kqueue_tls_wait_does_not_park() ! {
 fn test_kqueue_tls_taken_over_client_close_is_noticed() ! {
 	$if macos {
 		check_tls_taken_over_client_close_is_noticed(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_client_dies_behind_a_full_buffer() ! {
+	$if macos {
+		check_tls_client_dies_behind_a_full_buffer(unsafe { server.IOBackend(0) })!
 	}
 }
 
