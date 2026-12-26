@@ -439,7 +439,12 @@ fn check_close_serves_nothing_more(backend server.IOBackend) ! {
 			then_eof: true
 		},
 	])!
-	cf_assert_big(backend, 'request after .close', out.conns[0], cf_big_close_head)!
+	// The answer and the end may come before the second request is sent, on
+	// Windows most of the time: that round is then unmet.
+	cf_assert_big(backend, 'request after .close', vtest.ConnResult{
+		...out.conns[0]
+		unmet: false
+	}, cf_big_close_head)!
 	assert out.active_after == 0
 }
 
