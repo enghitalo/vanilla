@@ -41,8 +41,9 @@ pub fn new_from_pem(cert []u8, key []u8) !&Config {
 }
 
 // set_alpn replaces the advertised ALPN list (default_alpn until then),
-// comma-separated in preference order: at most 63 bytes and 4 protocols
-// (#297). Not atomic: call it before serving. The stub errors: built without
+// comma-separated in preference order. At most 63 bytes and 4 protocols: past
+// either, and with an empty name, it errors and the list stays as it was. Not
+// atomic: call it before serving. The stub errors: built without
 // `-d vanilla_tls`.
 pub fn (c &Config) set_alpn(protos string) ! {
 	return error(not_built)

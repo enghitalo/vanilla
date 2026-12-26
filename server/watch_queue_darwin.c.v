@@ -8,9 +8,18 @@
 // fd with one waiter (a timer, an SSE stream, one query) costs what it did
 // before: no queue, no allocation. Whoever watches the fd while it has a head
 // queues behind it (KqWatch.queue, in arrival order). The fd has ONE kqueue
-// registration, whoever waits: when it reports, on_watch_event runs the head,
-// and for as long as heads finish, the next one too (one readiness may carry
-// several replies), until one watches the fd again or nobody is left.
+// registration, whoever waits, for what the head waits for (vanilla#445): the
+// interest of a waiter behind it is kept in its slot, and counts once its turn
+// comes. When the registration reports, on_watch_event runs the head, and for as
+// long as heads finish, the next one too (one readiness may carry several
+// replies), until one watches the fd again, one waits for something else, or
+// nobody is left.
+//
+// A registration reports once and then stays in the kqueue, disabled
+// (EV_DISPATCH), until close(2) takes it out. So a fd with waiters is armed again
+// by enabling what is there (arm_kept), which fails when the app closed the file
+// under them and the number is another's: they are retired (retire_stale), and
+// none takes a reply of the new file (vanilla#461).
 //
 // A waiter whose client goes away while it waits is not removed: its reply is
 // still due, in its place, and taking the slot out would hand that reply to
@@ -28,22 +37,37 @@ import core
 struct KqSlot {
 mut:
 	client_fd int = kq_watch_free // the parked connection, or one of the kq_watch_ constants
-	conn      int // kq_watch_wait: the connection it is a wait of
+	conn      int  // kq_watch_wait: the connection it is a wait of
+	writable  bool // waits for EVFILT_WRITE (else EVFILT_READ)
 	cont      core.WakeFn = unsafe { nil }
 	udata     voidptr     = unsafe { nil }
 }
 
-// KqJoin is what join_watch made of a watch on a fd that has a head.
+// KqJoin is what became of a watch on a fd that has waiters, or of arming one
+// for them (arm_kept).
 enum KqJoin {
-	queued  // recorded behind the head
-	refused // kqueue did not take the fd: nothing recorded
-	fresh   // the head waited on a file that is gone: the fd is free again
+	queued  // recorded, or armed
+	refused // kqueue did not take the fd: nothing changed
+	fresh   // they waited on a file that is gone: the fd is free, or to be freed (retire_stale)
+}
+
+// kq_filter is the filter of a watch's interest.
+@[inline]
+fn kq_filter(writable bool) i16 {
+	return if writable { kqueue.evfilt_write } else { kqueue.evfilt_read }
+}
+
+// head_differs reports whether the head of ext_fd's queue waits for something
+// else than what the fd's registration is for: it is new there.
+@[direct_array_access; inline]
+fn (w &KqWorker) head_differs(ext_fd int) bool {
+	return kq_filter(w.watches[ext_fd].writable) != w.watches[ext_fd].filter
 }
 
 // next_head ends the head of ext_fd's queue: the waiter behind it becomes the
-// head, or the fd is free. The registration is left as it is: gone if it
-// reported (on_watch_event then runs the new head), still there otherwise,
-// and then the new head's.
+// head, or the fd is free. The registration is left as it is if it reported:
+// on_watch_event runs the new head, or arms the fd for it. One that is armed is
+// the new head's, for what that waits for.
 @[direct_array_access]
 fn (mut w KqWorker) next_head(ext_fd int) {
 	if w.watches[ext_fd].queue.len == 0 {
@@ -55,24 +79,25 @@ fn (mut w KqWorker) next_head(ext_fd int) {
 	// moves the rest down in a buffer no slice shares, and nothing slices
 	// this one (kqueue_watch_queue_test.v holds it to that).
 	w.watches[ext_fd].queue.delete(0)
+	if w.watches[ext_fd].armed && w.head_differs(ext_fd)
+		&& w.arm_kept(ext_fd, w.watches[ext_fd].writable) != .queued {
+		w.watches[ext_fd].armed = false // on_watch_event sees to it
+	}
 }
 
 // gave_up reports whether the head of ext_fd's queue, whose continuation is
 // running (run_src), is done with that fd, now that the continuation watches
 // the number for another caller (watch_fd_background, or a watch_fd_stream
-// wait). It is when the head's
-// registration is gone (it reported, or a park deadline took it out) and
-// nobody waits behind it: the continuation closed the fd and the number is a
-// new file's (a cancel connection, a re-dial), or it hands the fd over. Either
-// way the new watch is a watch of its own. Queued behind the head it ran on
-// the head's event, with nothing to read, or waited behind a tombstone that
-// took its readiness. The head then loses the slot, and the run its fd: a
-// later watch on the number from that run is another caller's too.
-// Not when the registration is still in the kqueue (the head watched the fd
-// again, or a pooled fd's park timed out): join_watch probes it, and a closed
-// file fails the probe. Not when others wait behind the head either: after a
-// readiness nothing can tell a new file from the old one there, and the
-// newcomer queues (the epoll worker's MOD tells, and retires the waiters).
+// wait). It is when the head's registration is not armed (it reported, or a park
+// deadline took it out) and nobody waits behind it: the continuation closed the
+// fd and the number is a new file's (a cancel connection, a re-dial), or it hands
+// the fd over. Either way the new watch is a watch of its own. Queued behind the
+// head it ran on the head's event, with nothing to read, or waited behind a
+// tombstone that took its readiness. The head then loses the slot, and the run
+// its fd: a later watch on the number from that run is another caller's too.
+// Not when the registration is armed (the head watched the fd again, or a pooled
+// fd's park timed out), nor when others wait behind the head: join_watch asks
+// the kqueue whether the file is still theirs.
 @[direct_array_access; inline]
 fn (mut w KqWorker) gave_up(ext_fd int) bool {
 	if w.watches[ext_fd].armed || w.watches[ext_fd].queue.len > 0 {
@@ -82,29 +107,88 @@ fn (mut w KqWorker) gave_up(ext_fd int) bool {
 	return true
 }
 
-// rearm_head puts ext_fd back in the kqueue for the head it has, with the
-// interest it had: the head's event was served and it waits on without having
-// watched the fd again (a tombstone, run_orphan). False when kqueue refuses.
+// rearm_head arms ext_fd for the head it has, with the interest it had: the
+// head's event was served and it waits on without having watched the fd again (a
+// tombstone, run_orphan). False when it cannot.
 @[direct_array_access]
 fn (mut w KqWorker) rearm_head(ext_fd int) bool {
-	return w.arm_fd(ext_fd, w.watches[ext_fd].writable)
+	return w.arm_kept(ext_fd, w.watches[ext_fd].writable) == .queued
 }
 
-// arm_fd puts ext_fd in the kqueue, one-shot, as a new generation. False when
-// kqueue does not take it: the slot is then as it was.
+// arm_fd arms ext_fd as a new generation, whatever file has the number now: for
+// a watch that is alone there, or one that keeps its place at the head. False
+// when kqueue does not take it: the slot is then as it was.
 @[direct_array_access]
 fn (mut w KqWorker) arm_fd(ext_fd int, writable bool) bool {
 	w.watch_gen++
-	if kqueue.change_fd_in_kqueue(w.kq, ext_fd, if writable {
-		kqueue.evfilt_write
-	} else {
-		kqueue.evfilt_read
-	}, kqueue.ev_add | kqueue.ev_oneshot, unsafe { voidptr(w.watch_gen) }) < 0 {
+	if kqueue.change_fd_in_kqueue(w.kq, ext_fd, kq_filter(writable), kqueue.ev_add | kqueue.ev_enable | kqueue.ev_dispatch, unsafe {
+		voidptr(w.watch_gen)
+	}) < 0 {
 		return false
 	}
+	w.set_armed(ext_fd, writable)
+	return true
+}
+
+// arm_kept arms ext_fd as a new generation, for the waiters it has, by the
+// registration it has: with another interest, that is turned off, and the other
+// filter on. One kevent. .fresh: theirs is gone, the app closed the file. That a
+// connection which the accept thread registered under the number meanwhile is
+// not theirs, the caller must know (is_unseen). .refused: kqueue does not take
+// the fd for that interest, and the registration is as it was.
+@[direct_array_access]
+fn (mut w KqWorker) arm_kept(ext_fd int, writable bool) KqJoin {
+	held := w.watches[ext_fd].filter
+	want := kq_filter(writable)
+	w.watch_gen++
+	gen := unsafe { voidptr(w.watch_gen) }
+	res := if want == held {
+		kqueue.change_fd_in_kqueue(w.kq, ext_fd, want, kqueue.ev_enable, gen)
+	} else {
+		kqueue.move_fd_in_kqueue(w.kq, ext_fd, held, want, kqueue.ev_add | kqueue.ev_enable | kqueue.ev_dispatch,
+			gen)
+	}
+	if res < 0 {
+		if want == held || C.errno == C.ENOENT || C.errno == C.EBADF {
+			return .fresh
+		}
+		if w.watches[ext_fd].armed {
+			kqueue.change_fd_in_kqueue(w.kq, ext_fd, held, kqueue.ev_enable, unsafe { voidptr(w.watches[ext_fd].gen) })
+		}
+		return .refused
+	}
+	w.set_armed(ext_fd, writable)
+	return .queued
+}
+
+@[direct_array_access; inline]
+fn (mut w KqWorker) set_armed(ext_fd int, writable bool) {
 	w.watches[ext_fd].gen = w.watch_gen
-	w.watches[ext_fd].writable = writable
+	w.watches[ext_fd].filter = kq_filter(writable)
 	w.watches[ext_fd].armed = true
+}
+
+// arm_again arms ext_fd for a watch that its head's run makes there, and that
+// is a new one: a wait's (it gave its place up, run_wait), or a clientless one's.
+// With `others` on the fd, their registration tells whether it is still the file
+// they wait on. If it is not, and the number is a new file's, that run closed it
+// under them and the new file is the watch's alone: they are retired
+// (vanilla#461).
+@[direct_array_access]
+fn (mut w KqWorker) arm_again(ext_fd int, writable bool, others bool) bool {
+	if others {
+		armed := w.arm_kept(ext_fd, writable)
+		if armed != .fresh {
+			return armed == .queued
+		}
+	}
+	if !w.arm_fd(ext_fd, writable) {
+		return false
+	}
+	if others {
+		w.retire_stale(ext_fd)
+		w.watches[ext_fd].armed = true
+	}
 	return true
 }
 
@@ -156,31 +240,13 @@ fn (mut w KqWorker) orphan_queued(ext_fd int, client_fd int) {
 	}
 }
 
-// event_pending reports whether the batch being served holds the event of
-// ext_fd's registration `gen`: it reported, so it is out of the kqueue, and
-// its waiters are served when the loop gets to it. A served event never
-// matches: serving one clears KqWatch.armed, and the callers ask for an armed
-// watch only.
-@[direct_array_access]
-fn (w &KqWorker) event_pending(ext_fd int, gen u64) bool {
-	for i in 0 .. w.batch_len {
-		ev := unsafe { &w.batch[i] }
-		// A wake_after timer's or the mailbox's event (push_darwin.c.v) is no
-		// watch's: its ident is not an fd.
-		if int(ev.ident) == ext_fd && u64(ev.udata) == gen && ev.filter > kqueue.evfilt_timer {
-			return true
-		}
-	}
-	return false
-}
-
 // join_watch records a watch for slot_client on ext_fd, which has a head
 // already: the newcomer waits behind it, on the registration the fd has
 // (join_fd). A connection that is queued already (its park timed out behind the
 // head, and its continuation keeps waiting) keeps its place.
 @[direct_array_access]
 fn (mut w KqWorker) join_watch(ext_fd int, slot_client int, writable bool, cont core.WakeFn, udata voidptr) KqJoin {
-	joined := w.join_fd(ext_fd, writable)
+	joined := w.join_fd(ext_fd, writable, false)
 	if joined != .queued {
 		if joined == .fresh {
 			w.retire_stale(ext_fd)
@@ -192,12 +258,14 @@ fn (mut w KqWorker) join_watch(ext_fd int, slot_client int, writable bool, cont 
 		if i >= 0 {
 			w.watches[ext_fd].queue[i].cont = cont
 			w.watches[ext_fd].queue[i].udata = udata
+			w.watches[ext_fd].queue[i].writable = writable
 			return .queued
 		}
 	}
 	// Grows to the deepest pipeline the fd has carried, then reused.
 	w.watches[ext_fd].queue << KqSlot{
 		client_fd: slot_client
+		writable:  writable
 		cont:      cont
 		udata:     udata
 	}
@@ -205,67 +273,39 @@ fn (mut w KqWorker) join_watch(ext_fd int, slot_client int, writable bool, cont 
 }
 
 // closed_under reports whether the app closed ext_fd under its waiters: its
-// registration, which is armed, is out of the kqueue (close(2) took it) and
-// nothing reported. The probe carries the registration's own udata: kevent
-// stores the udata of every change, EV_ENABLE included.
+// registration, armed, or disabled while on_watch_event runs them, is out of the
+// kqueue (close(2) took it). The probe carries the registration's own udata:
+// kevent stores the udata of every change, one that changes nothing included.
 @[direct_array_access]
 fn (w &KqWorker) closed_under(ext_fd int) bool {
-	return w.watches[ext_fd].armed
-		&& kqueue.change_fd_in_kqueue(w.kq, ext_fd, if w.watches[ext_fd].writable {
-			kqueue.evfilt_write
-		} else {
-			kqueue.evfilt_read
-		}, kqueue.ev_enable, unsafe { voidptr(w.watches[ext_fd].gen) }) < 0
-		&& !w.event_pending(ext_fd, w.watches[ext_fd].gen)
+	return (w.watches[ext_fd].armed || w.drain_fd == ext_fd)
+		&& kqueue.change_fd_in_kqueue(w.kq, ext_fd, w.watches[ext_fd].filter, 0, unsafe { voidptr(w.watches[ext_fd].gen) }) < 0
 }
 
-// join_fd makes ext_fd's registration serve one more waiter. It is probed
-// first (one kevent, as epoll's MOD):
-//   • it answers: the newcomer is queued. An interest other than the one
-//     armed replaces it (switch_interest);
-//   • it is gone and its event is in the batch being served: queued too, the
-//     loop serves the queue when it gets there;
-//   • it is gone and nothing reported: the app closed the fd under its
-//     waiters, and ext_fd is a new file under the number (.fresh; the caller
-//     retires them, retire_stale).
-// A fd whose registration has reported and whose queue is being served
-// (drain_fd) is not armed at all: the loop runs the newcomer when its turn
-// comes, and it arms the fd if its reply is not there yet.
+// join_fd makes ext_fd's registration serve one more watch, of the head
+// (`leads`) or of one behind it. It is probed first (one kevent, as epoll's MOD):
+//   • it is gone: the app closed the fd under its waiters, and ext_fd is a new
+//     file under the number (.fresh; the caller retires them, retire_stale);
+//   • the watch is behind the head: the registration is the head's, and stays as
+//     it is. The caller keeps the interest in the slot;
+//   • it is the head's: the fd is armed for its interest.
+// While on_watch_event runs the fd's waiters (drain_fd) none is armed: the loop
+// runs each when its turn comes, or arms the fd for it.
 @[direct_array_access]
-fn (mut w KqWorker) join_fd(ext_fd int, writable bool) KqJoin {
-	if !w.watches[ext_fd].armed {
-		// With no loop about to run its waiters, it is armed.
-		return if w.drain_fd == ext_fd || w.arm_fd(ext_fd, writable) { .queued } else { .refused }
-	}
+fn (mut w KqWorker) join_fd(ext_fd int, writable bool, leads bool) KqJoin {
 	if w.closed_under(ext_fd) {
 		return .fresh
 	}
-	if w.watches[ext_fd].writable != writable && !w.event_pending(ext_fd, w.watches[ext_fd].gen)
-		&& !w.switch_interest(ext_fd, writable) {
-		return .refused
+	want := if leads { writable } else { w.watches[ext_fd].writable }
+	if !w.watches[ext_fd].armed {
+		// With no loop about to run its waiters, it is armed.
+		return if w.drain_fd == ext_fd || w.arm_fd(ext_fd, want) { .queued } else { .refused }
 	}
-	return .queued
-}
-
-// switch_interest moves ext_fd's registration, which is in the kqueue, to the
-// other interest: the last one asked for wins, as on epoll (one fd has one
-// registration, whoever waits on it). False when kqueue does not take the fd
-// for that interest: the waiters then keep the registration they had.
-@[direct_array_access]
-fn (mut w KqWorker) switch_interest(ext_fd int, writable bool) bool {
-	held := if writable { kqueue.evfilt_read } else { kqueue.evfilt_write }
-	want := if writable { kqueue.evfilt_write } else { kqueue.evfilt_read }
-	kqueue.change_fd_in_kqueue(w.kq, ext_fd, held, kqueue.ev_delete, unsafe { nil })
-	w.watch_gen++
-	if kqueue.change_fd_in_kqueue(w.kq, ext_fd, want, kqueue.ev_add | kqueue.ev_oneshot,
-		unsafe { voidptr(w.watch_gen) }) < 0 {
-		kqueue.change_fd_in_kqueue(w.kq, ext_fd, held, kqueue.ev_add | kqueue.ev_oneshot,
-			unsafe { voidptr(w.watches[ext_fd].gen) })
-		return false
+	return if kq_filter(want) == w.watches[ext_fd].filter {
+		.queued
+	} else {
+		w.arm_kept(ext_fd, want)
 	}
-	w.watches[ext_fd].gen = w.watch_gen
-	w.watches[ext_fd].writable = writable
-	return true
 }
 
 // retire_stale frees fd's watch slot, whose file the app closed under its
@@ -350,18 +390,16 @@ fn (mut w KqWorker) register_orphan_watch(mut ev core.EventLoop, ext_fd int, wri
 	if ext_fd != w.run_src && ext_fd == w.orphan_step {
 		// The tombstone this run left there: the last in line, or the head
 		// when nobody was ahead.
-		if w.watches[ext_fd].armed && w.watches[ext_fd].writable != writable
-			&& !w.switch_interest(ext_fd, writable) {
+		last := w.watches[ext_fd].queue.len - 1
+		if w.join_fd(ext_fd, writable, last < 0) != .queued {
 			return
 		}
-		last := w.watches[ext_fd].queue.len - 1
-		if last >= 0 {
-			w.watches[ext_fd].queue[last].cont = cont
-			w.watches[ext_fd].queue[last].udata = udata
-		} else {
-			w.watches[ext_fd].cont = cont
-			w.watches[ext_fd].udata = udata
+		mut slot := unsafe {
+			if last < 0 { &w.watches[ext_fd].KqSlot } else { &w.watches[ext_fd].queue[last] }
 		}
+		slot.cont = cont
+		slot.udata = udata
+		slot.writable = writable
 		ev.last_watched = ext_fd
 		return
 	}
@@ -379,20 +417,13 @@ fn (mut w KqWorker) register_orphan_watch(mut ev core.EventLoop, ext_fd int, wri
 			.fresh {}
 		}
 	}
-	w.watch_gen++
-	if kqueue.change_fd_in_kqueue(w.kq, ext_fd, if writable {
-		kqueue.evfilt_write
-	} else {
-		kqueue.evfilt_read
-	}, kqueue.ev_add | kqueue.ev_oneshot, unsafe { voidptr(w.watch_gen) }) < 0 {
+	if !w.arm_fd(ext_fd, writable) {
 		return
 	}
 	w.watches[ext_fd].client_fd = kq_watch_orphaned
-	w.watches[ext_fd].gen = w.watch_gen
 	w.watches[ext_fd].cont = cont
 	w.watches[ext_fd].udata = udata
 	w.watches[ext_fd].writable = writable
-	w.watches[ext_fd].armed = true
 	if ext_fd != w.run_src {
 		w.watches[ext_fd].persistent = true
 		w.orphan_step = ext_fd

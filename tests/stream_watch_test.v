@@ -37,7 +37,9 @@
 // N+1; `e`: it closes its pipe, and makes the wait N+1 on one that takes the
 // number; `w`: it tries to park its connection; `q`: it closes the connection;
 // `g`: it closes the pipe of the wait N+1 under it, makes the wait N+2 on one
-// that takes the number, and waits on; `f`: on its own pipe, it gives it to the
+// that takes the number, and waits on; `n`: on the shared fd, it closes it, and
+// waits on, on the new shared fd, which takes the number; `N`: the same, but it
+// is the wait N+2 that is made there; `f`: on its own pipe, it gives it to the
 // wait N+1 and tries to stay on it too; on the shared fd, it tries to keep it as
 // its own, and waits on), or `N!` when its deadline passed.
 //
@@ -263,6 +265,30 @@ fn sw_wake(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload voidp
 			persistent: w.shared
 		) {
 			stdatomic.add_i64(&s.bad, 1)
+		}
+		return .done
+	}
+	if b == `n` || b == `N` {
+		// The shared connection is made anew, by the number of the old one: the
+		// waits behind this one are still on that. It goes on there, or (`N`) the
+		// second after it does.
+		mut fds := [2]i32{}
+		assert C.pipe(&fds[0]) == 0
+		C.fcntl(int(fds[0]), C.F_SETFL, C.O_NONBLOCK)
+		assert C.dup2(int(fds[0]), ready_fd) == ready_fd
+		C.close(int(fds[0]))
+		C.close(int(stdatomic.load_i64(&s.pool_w)))
+		stdatomic.store_i64(&s.pool_w, i64(fds[1]))
+		mut next := unsafe { if b == `n` { w } else { &s.waits[w.n + 2] } }
+		next.shared = true
+		if !event_loop.watch_fd_stream(ready_fd, .readable, sw_wake, voidptr(next),
+			persistent: true
+		) {
+			stdatomic.add_i64(&s.bad, 1)
+		}
+		if b == `N` {
+			stdatomic.add_i64(&s.accepted, 1)
+			sw_last(mut w, &s.ready)
 		}
 		return .done
 	}
@@ -1329,6 +1355,30 @@ fn check_half_a_reply_of_a_connection_on_a_closed_fd(backend server.IOBackend) !
 	sw_balanced(backend)
 }
 
+// The shared connection is closed and made anew in the continuation of its first
+// wait, and the new one gets the number (vanilla#461). The waits behind it were
+// owed replies of the old one, which cannot come: they end, and what the new one
+// sends is for the wait made on it.
+fn check_a_shared_fd_made_anew(backend server.IOBackend, how u8) ! {
+	mut h := sw_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { sw }
+	g := sw_open(mut h, 's0\ns1\nc1\n', 2)!
+	other := sw_open(mut h, 's5\n', 1)!
+	assert sw_reply(how)
+	assert sw_until(&s.cancelled, 2), '${backend}: ${stdatomic.load_i64(&s.cancelled)} of 2 .cancelled'
+	h.wait(other, fn (_ []u8) bool {
+		return false // until the server closes: its wait cannot be answered
+	})!
+	assert sw_reply(`a`)
+	n := if how == `n` { 0 } else { 2 }
+	h.wait(g, vtest.count('${n}:a\n', 1))!
+	assert stdatomic.load_i64(&s.orphaned) == 0, '${backend}: a wait of the old connection took a reply of the new one'
+	sw_balanced(backend)
+}
+
 fn test_epoll_a_connection_on_a_closed_fd() ! {
 	$if linux && !tinyc {
 		check_a_connection_on_a_closed_fd(.epoll)!
@@ -1345,6 +1395,14 @@ fn test_epoll_stream_watches() ! {
 fn test_kqueue_a_connection_on_a_closed_fd() ! {
 	$if macos && !tinyc {
 		check_a_connection_on_a_closed_fd(.kqueue)!
+		check_half_a_reply_of_a_connection_on_a_closed_fd(.kqueue)!
+	}
+}
+
+fn test_kqueue_a_shared_fd_made_anew() ! {
+	$if macos && !tinyc {
+		check_a_shared_fd_made_anew(.kqueue, `n`)!
+		check_a_shared_fd_made_anew(.kqueue, `N`)!
 	}
 }
 
