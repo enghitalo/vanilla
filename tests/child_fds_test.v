@@ -90,6 +90,9 @@ fn cf_path(name string) string {
 }
 
 fn cf_check(case CfCase) ! {
+	$if windows {
+		socket.init_winsock()! // or no socket is told from another handle yet
+	}
 	before := cf_child_fds()
 	// A listener of the test, for the handler to dial: its backlog takes it.
 	path := if case.uds { cf_path('upstream') } else { '' }

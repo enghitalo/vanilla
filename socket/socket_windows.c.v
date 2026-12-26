@@ -41,10 +41,11 @@ fn C.closesocket(s int) int
 fn C.ioctlsocket(s int, cmd int, argptr &u32) int
 fn C.htonl(hostlong u32) u32
 
-// no_inherit keeps a new socket out of the processes this one starts, as
-// SOCK_CLOEXEC does elsewhere: Winsock makes it inheritable. One that inherited
-// it would hold the connection, or the listener's port, after the server closed
-// it (vanilla#315).
+// no_inherit keeps a new socket out of the processes this one starts: Winsock
+// makes it inheritable. One that inherited it would hold the connection, or the
+// listener's port, after the server closed it (vanilla#315). Unlike SOCK_CLOEXEC
+// it comes after the socket: one started in between still inherits it, and
+// accept() has no way around that.
 fn no_inherit(fd int) {
 	C.SetHandleInformation(voidptr(u64(fd)), u32(C.HANDLE_FLAG_INHERIT), 0)
 }
