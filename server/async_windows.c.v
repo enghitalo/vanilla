@@ -162,7 +162,7 @@ mut:
 	sent_100          bool
 	idle              bool // read_deadline is an idle deadline (nothing of a request has arrived yet): the first byte clears it, expiry closes silently
 	eof               bool // the peer's EOF was read, and the connection stays open for what is still owed
-	held              bool // what is buffered in read_buf waits for the file region to be out (file_first): nothing is read or served meanwhile
+	held              bool // what is buffered in read_buf waits for all that is unsent to be out (file_first): nothing is read or served meanwhile
 	// The conn-mode seam (takeover_windows.c.v): nil, HTTP/1.1 serves the
 	// connection; set by a handler's core.queue_takeover, every burst goes to
 	// this ConnHandler instead, with the caller's per-connection state.
@@ -191,8 +191,8 @@ mut:
 // WinWatch is the watch on one fd (WinWorker.watches, by win_slot): the
 // request parked on it, and how to resume it. With several parked on the fd
 // these fields are the first one's, the head of the line, and queue holds the
-// others in order (watch_queue_windows.c.v); poll, writable, persistent and
-// gone are the fd's.
+// others in order (watch_queue_windows.c.v); poll, persistent and gone are the
+// fd's.
 struct WinWatch {
 mut:
 	client_fd  int         = win_watch_free // the parked connection, win_watch_free, win_watch_orphaned or win_watch_background
@@ -1252,8 +1252,8 @@ fn win_consume(mut cs WinConn, pos int) {
 // start_body_drain is the streamed large-body path (drain-then-respond),
 // mirroring the other backends: answer from the complete HEAD, hold the
 // response, discard the body as it arrives. Returns 1 drained/started,
-// 2 must-close, 0 head incomplete (grow + recv more), or held behind an earlier
-// response's file (WinConn.held): it is called again. A streamed head cannot
+// 2 must-close, 0 head incomplete (grow + recv more), or held behind what waits
+// for the client (WinConn.held): it is called again. A streamed head cannot
 // park or hand its connection over: a handler that does not answer .done, or
 // that queued a takeover, gets a 400, and its watch goes.
 fn (mut w WinWorker) start_body_drain(fd int, mut cs WinConn, total int) int {
@@ -1264,8 +1264,11 @@ fn (mut w WinWorker) start_body_drain(fd int, mut cs WinConn, total int) int {
 	content_length := total - head_len
 	// A file region an earlier response still owes goes ahead of anything
 	// appended below (as in drain_requests), which also keeps drain_off the
-	// start of this request's own output.
-	if cs.file_remaining > 0 {
+	// start of this request's own output. And answered before its body is read,
+	// an upload would add its answer to all that a client which sends more of
+	// them than it reads has waiting (#506): past the cap it is held until that
+	// is out. The client may well be reading, so it is not cut.
+	if cs.file_remaining > 0 || cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
 		sent := w.file_first(fd, mut cs, core.max_pending_write_bytes)
 		if sent <= 0 {
 			return if sent < 0 { 2 } else { 0 }
@@ -1312,6 +1315,12 @@ fn (mut w WinWorker) start_body_drain(fd int, mut cs WinConn, total int) int {
 	if cs.body_drain <= 0 {
 		cs.body_drain = 0
 		cs.sent_100 = false // the whole body was buffered: complete
+	} else if cs.write_deadline != 0 {
+		// An earlier response is still going out. Nothing is sent until the body
+		// is in, so it is not the client that is late; the flush after it starts a
+		// new deadline, and the read deadline bounds the body.
+		cs.write_deadline = 0
+		w.parked--
 	}
 	unsafe {
 		cs.read_buf.len = 0
@@ -1349,6 +1358,7 @@ fn (mut w WinWorker) flush(fd int, mut cs WinConn) int {
 					cs.write_deadline = w.now + u64(w.limits.write_timeout_ms) * 1_000_000
 					w.parked++
 				}
+				win_drop_sent(mut cs)
 				return 0
 			}
 			return -1
@@ -1367,13 +1377,43 @@ fn (mut w WinWorker) flush(fd int, mut cs WinConn) int {
 	return 1
 }
 
+// win_drop_sent moves the bytes that wait in write_buf to its front, over the
+// sent ones (flush, at a full socket): the epoll worker's drop_sent, which has
+// the reasons (#479). Only past core.max_pending_write_bytes, with at least as
+// much sent as waits, and no more than that cap waiting: a larger rest has the next
+// upload wait for it, and most else that adds to it cut. No send is in the kernel meanwhile
+// (they are not overlapped), and one that TLS has to retry may come from another
+// address (tls.Session.write_from).
+@[inline]
+fn win_drop_sent(mut cs WinConn) {
+	waits := cs.write_buf.len - cs.write_off
+	if cs.write_buf.len > core.max_pending_write_bytes && cs.write_off >= waits
+		&& waits <= core.max_pending_write_bytes {
+		win_move_unsent(mut cs)
+	}
+}
+
+// win_move_unsent is win_drop_sent's move. Every place in write_buf that WinConn
+// keeps moves too; one among the sent bytes becomes the start.
+@[noinline]
+fn win_move_unsent(mut cs WinConn) {
+	sent := cs.write_off
+	unsafe {
+		C.vanilla_memmove(cs.write_buf.data, &u8(cs.write_buf.data) + sent, u64(cs.write_buf.len - sent))
+		cs.write_buf.len -= sent
+	}
+	cs.write_off = 0
+	cs.drain_off = int_max(cs.drain_off - sent, 0)
+	cs.http_end = int_max(cs.http_end - sent, 0)
+}
+
 // end_pass ends a pass that may have left part of a request buffered: that
 // request gets the interim 100 Continue its client waits for (exactly once),
 // then the burst ends (end_burst). Returns false if the connection was closed.
 @[direct_array_access]
 fn (mut w WinWorker) end_pass(fd int, mut cs WinConn) bool {
 	if cs.held {
-		return true // on_writable goes on once the file is out
+		return true // on_writable goes on once what it waits for is out
 	}
 	if cs.awaiting_fd < 0 && !cs.close_after_flush && cs.body_drain == 0
 		&& cs.takeover == unsafe { nil } {
@@ -1454,7 +1494,7 @@ fn (mut w WinWorker) on_writable(fd int, mut cs WinConn, failed bool) {
 		w.queue_flushed(fd, mut cs)
 	}
 	if cs.held {
-		// The file that held the connection is out (file_first): serve what
+		// What held the connection is out (file_first): serve what
 		// waited behind it.
 		cs.held = false
 		stdatomic.add_i64(&w.inflight.n, 1) // as in serve

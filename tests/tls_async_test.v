@@ -1844,6 +1844,12 @@ fn test_iocp_tls_close_sends_everything() ! {
 	}
 }
 
+fn test_iocp_tls_slow_reader_gets_every_byte() ! {
+	$if windows {
+		check_tls_slow_reader_gets_every_byte(.iocp)!
+	}
+}
+
 fn test_iocp_tls_large_upload_and_expect_100() ! {
 	$if windows {
 		check_tls_large_upload_and_expect_100(.iocp)!
