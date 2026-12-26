@@ -1202,6 +1202,7 @@ fn (c &ServerConn) parked_bytes() int {
 			n += c.streams.vals[i].pending.len
 		}
 	}
+	assert n == c.parked
 	return n
 }
 
@@ -2108,4 +2109,305 @@ fn test_refuse_incomplete_header_block() {
 	assert rst.len == 1 && rst[0].fh.stream_id == 3
 	assert read_u32(rst[0].payload, 0) == u32(ErrorCode.refused_stream)
 	assert c.open_streams() == 1
+}
+
+// large_windows opens the client's windows as wide as they go, and gives the
+// largest frame it may take.
+fn large_windows(mut c ServerConn) {
+	mut input := []u8{}
+	write_settings(mut input, [
+		Setting{
+			id:  setting_initial_window_size
+			val: u32(max_window)
+		},
+		Setting{
+			id:  setting_max_frame_size
+			val: 16777215
+		},
+	])
+	write_window_update(mut input, 0, u32(max_window - default_window_size))
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	_, closing := c.consume(input, mut out, mut reqs)
+	assert !closing
+}
+
+// limit_output: `out` takes response DATA up to the bound, whatever the
+// client's windows and frame size allow, and resume_output goes on with the
+// rest, up to the bound each time, until every response is whole.
+fn test_limited_output_goes_on_in_parts() {
+	limit := 1000
+	mut c := open_request_stream(1)
+	open_more_streams(mut c, 1, 4)
+	large_windows(mut c)
+	c.limit_output(limit)
+	mut block := []u8{}
+	encode_status(mut block, 200)
+	mut bodies := map[u32][]u8{}
+	mut got := map[u32][]u8{}
+	mut ended := []u32{}
+	mut out := []u8{}
+	for i, size in [600, 2500, 100, 0, 400] {
+		id := u32(1 + 2 * i)
+		bodies[id] = []u8{len: size, init: u8((index + i) % 251)}
+		c.write_response_headers(mut out, id, block, false)
+		c.write_response_data(mut out, id, bodies[id])
+		if i == 0 {
+			assert !c.holds_output(), 'a response within the bound was held'
+		}
+	}
+	assert c.holds_output()
+	mut parts := 0
+	for {
+		for f in frames_of(out) {
+			if f.fh.type_ == .data {
+				assert f.fh.stream_id !in ended
+				got[f.fh.stream_id] << f.payload
+				if f.fh.flags & flag_end_stream != 0 {
+					ended << f.fh.stream_id
+				}
+			}
+		}
+		if !c.holds_output() {
+			break
+		}
+		parts++
+		assert parts < 10
+		out.clear()
+		c.resume_output(mut out)
+		assert out.len > 0 && out.len <= limit + frame_header_len, '${out.len} bytes in one part'
+	}
+	assert ended.len == 5 && c.streams.len == 0
+	for id, body in bodies {
+		assert got[id] == body, 'stream ${id}'
+	}
+	assert parts == 3
+	c.resume_output(mut out) // nothing is held: nothing to do
+}
+
+// A large response held back does not keep the small ones waiting until its
+// end: the streams take turns, those that had none first.
+fn test_limited_output_takes_turns() {
+	limit := 8 * min_output_share
+	mut c := open_request_stream(1)
+	open_more_streams(mut c, 1, 100)
+	large_windows(mut c)
+	c.limit_output(limit)
+	mut out := []u8{}
+	c.write_response_data(mut out, 1, []u8{len: 20 * limit, init: `x`})
+	for i in 1 .. 100 {
+		c.write_response_data(mut out, u32(1 + 2 * i), []u8{len: limit / 16, init: `y`})
+	}
+	mut large := 0
+	mut parts := 0
+	for c.streams.len > 2 { // the large one, and the one never answered
+		assert c.holds_output()
+		out.clear()
+		c.resume_output(mut out)
+		large += frames_of(out).filter(it.fh.stream_id == 1).len
+		assert c.parked_bytes() > 0
+		parts++
+	}
+	// 99 sixteenths, and what the large one took beside them.
+	assert parts <= 8, '${parts} parts'
+	assert large > 0 && c.streams.has(1)
+	// It has all the room once it is alone, and 0 lifts the bound.
+	out.clear()
+	c.resume_output(mut out)
+	assert out.len >= limit
+	c.limit_output(0)
+	c.resume_output(mut out)
+	assert !c.holds_output() && !c.streams.has(1) && c.parked_bytes() == 0
+}
+
+// The turns go round though the streams' places in the table do not follow
+// their ids: those 512 apart share one, and lie past it.
+fn test_limited_output_turns_with_shared_slots() {
+	limit := 8 * min_output_share
+	mut c := open_request_stream(1)
+	open_more_streams(mut c, 1, 9)
+	open_more_streams(mut c, 511, 30)
+	large_windows(mut c)
+	c.limit_output(limit)
+	mut out := []u8{}
+	mut last := map[u32]int{}
+	c.streams.ids_into(mut c.iter_ids)
+	ids := c.iter_ids.clone()
+	assert ids.len == 40
+	for id in ids {
+		c.write_response_data(mut out, id, []u8{len: 200_000, init: `x`})
+	}
+	for part in 1 .. 70 {
+		out.clear()
+		c.resume_output(mut out)
+		for f in frames_of(out) {
+			last[f.fh.stream_id] = part
+		}
+		for id in ids {
+			// a round is 5 parts, and a stream that moves back misses one
+			assert !c.streams.has(id) || part - last[id] <= 11, 'stream ${id} is left out'
+		}
+		if c.streams.len == 0 {
+			break
+		}
+	}
+	assert c.streams.len == 0
+}
+
+// backed_up: so much waits beside the largest response, for the client's
+// connection window or for room in the output.
+fn test_backed_up() {
+	mut c := open_request_stream(u32(max_window))
+	open_more_streams(mut c, 1, 2)
+	mut out := []u8{}
+	c.write_response_data(mut out, 1, []u8{len: int(default_window_size) + 5000})
+	assert !c.backed_up(1000), 'the largest response counted'
+	c.write_response_data(mut out, 3, []u8{len: 1000})
+	assert c.backed_up(1000) && !c.backed_up(1001)
+	assert c.parked_bytes() == 6000
+	mut reqs := []Http2Request{}
+	for how in ['open', 'reset'] {
+		mut input := []u8{}
+		if how == 'open' {
+			write_window_update(mut input, 0, 5500) // all of one, half of the other
+		} else {
+			c.write_response_data(mut out, 5, []u8{len: 3000})
+			assert c.backed_up(500), how
+			write_rst_stream(mut input, 5, .cancel)
+		}
+		c.consume(input, mut out, mut reqs)
+		assert !c.backed_up(501), how
+		c.parked_bytes()
+	}
+	c.reset()
+	assert c.parked_bytes() == 0 && !c.backed_up(1)
+	// For room, though the windows are open.
+	c = open_request_stream(1)
+	open_more_streams(mut c, 1, 2)
+	large_windows(mut c)
+	c.limit_output(1000)
+	out.clear()
+	c.write_response_data(mut out, 1, []u8{len: 2000})
+	c.write_response_data(mut out, 3, []u8{len: 600})
+	assert c.backed_up(600) && !c.backed_up(601)
+	mut shut := c.streams.get(3) or { panic('') }
+	shut.send_window = 0
+	assert !c.backed_up(600), 'what waits for its own window counted'
+	shut.send_window = 1000
+	out.clear()
+	c.limit_output(0)
+	c.resume_output(mut out)
+	assert !c.backed_up(1) && c.parked_bytes() == 0
+}
+
+// What a stream holds back goes before what is written to it afterwards: the
+// next piece of an open body, its trailers, its end, though `out` has room
+// again.
+fn test_limited_output_keeps_the_order_of_a_stream() {
+	for how in ['trailers', 'end'] {
+		mut c := open_request_stream(1)
+		large_windows(mut c)
+		c.limit_output(100)
+		mut sent := []u8{}
+		mut out := []u8{}
+		mut got := []u8{}
+		mut last := FrameType.data
+		mut ended := false
+		for i in 0 .. 4 {
+			piece := []u8{len: 80, init: u8(i * 80 + index)}
+			sent << piece
+			c.write_response_body(mut out, 1, piece, false)
+			if i != 1 {
+				continue // the second one overflows, and `out` is sent after it
+			}
+			for f in frames_of(out) {
+				got << f.payload
+			}
+			out.clear()
+		}
+		if how == 'trailers' {
+			c.write_response_trailers(mut out, 1, trailers_block())
+		} else {
+			c.write_response_data(mut out, 1, []u8{})
+		}
+		for _ in 0 .. 5 {
+			for f in frames_of(out) {
+				last = f.fh.type_
+				ended = f.fh.flags & flag_end_stream != 0
+				if last == .data {
+					got << f.payload
+				}
+			}
+			out.clear()
+			c.resume_output(mut out)
+		}
+		assert got == sent, how
+		assert ended && (last == .headers) == (how == 'trailers')
+		assert c.streams.len == 0 && !c.holds_output()
+	}
+}
+
+// A window that opens while `out` is full sends nothing, and forgets nothing.
+fn test_a_window_that_opens_on_a_full_output() {
+	mut c := open_request_stream(10)
+	c.limit_output(50)
+	mut out := []u8{}
+	c.write_response_data(mut out, 1, []u8{len: 40, init: `x`})
+	assert frames_of(out).len == 1 && !c.holds_output() // the window holds it, not the bound
+	out << []u8{len: 40}
+	before := out.len
+	mut wu := []u8{}
+	write_window_update(mut wu, 1, 100)
+	mut reqs := []Http2Request{}
+	c.consume(wu, mut out, mut reqs)
+	assert out.len == before && c.holds_output()
+	out.clear()
+	c.resume_output(mut out)
+	frames := frames_of(out)
+	assert frames.len == 1 && frames[0].payload.len == 30
+	assert frames[0].fh.flags & flag_end_stream != 0
+	assert !c.holds_output()
+}
+
+// request gives a complete request again, after other consumes, until its
+// stream ends.
+fn test_a_request_is_kept_until_it_is_answered() {
+	mut c := open_request_stream(100)
+	mut input := []u8{}
+	mut block := []u8{}
+	encode_indexed(mut block, 3)
+	encode_indexed(mut block, 6)
+	encode_literal_name_idx(mut block, 4, '/upload')
+	encode_literal_name_idx(mut block, 1, 'x.test')
+	write_frame_header(mut input, .headers, flag_end_headers, 3, block.len)
+	input << block
+	write_data_header(mut input, 3, 5, false)
+	input << 'hello'.bytes()
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	c.consume(input, mut out, mut reqs)
+	assert reqs.len == 0
+	if _ := c.request(3) {
+		assert false, 'its body is still arriving'
+	}
+	input.clear()
+	write_data_header(mut input, 3, 6, true)
+	input << ' world'.bytes()
+	c.consume(input, mut out, mut reqs)
+	assert reqs.len == 1
+	open_more_streams(mut c, 3, 20)
+	req := c.request(3) or { panic('stream 3 waits for its answer') }
+	assert req.stream_id == 3 && req.body.bytestr() == 'hello world'
+	assert req.headers == [hf(':method', 'POST'), hf(':scheme', 'http'), hf(':path', '/upload'),
+		hf(':authority', 'x.test')]
+	c.write_response_data(mut out, 3, 'ok'.bytes())
+	if _ := c.request(3) {
+		assert false, 'it is answered'
+	}
+	input.clear()
+	write_rst_stream(mut input, 5, .cancel)
+	c.consume(input, mut out, mut reqs)
+	if _ := c.request(5) {
+		assert false, 'the client has reset it'
+	}
 }

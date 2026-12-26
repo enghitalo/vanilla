@@ -175,6 +175,11 @@ mut:
 	// and state.
 	wake_fn   core.WakeFn = unsafe { nil }
 	sub_state voidptr
+	// flush_asked: its wake fn is due .flushed once nothing waits to go out
+	// (win_wake_on_flush_conn). flush_queued: it has its note in flush_q, one at
+	// most.
+	flush_asked  bool
+	flush_queued bool
 	// TLS only (tls_windows.c.v). tls: how the connection's bytes move
 	// (win_tls_plain for plain HTTP). tls_pend: the length a write that stopped
 	// midway must be retried with (win_tls_send). sess: the Mbed TLS session.
@@ -253,6 +258,7 @@ mut:
 	shutdown_seen  bool
 	late_shutdown  []WinLateShutdown
 	closed_q       []WinClosedNote
+	flush_q        []WinFlushNote // connections to look at for .flushed (notify_flushed), reused as closed_q is
 	// Several waiters on one fd (watch_queue_windows.c.v). run_src is the fd
 	// whose head's continuation is running (resume, run_orphan,
 	// run_background), -1 once that head gave the fd up (gave_up): a watch on
@@ -367,7 +373,9 @@ fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_s
 			// most one interval), as the kqueue worker does; rounding up lands
 			// the wake at or after it. Windows ends a wait on a tick of its own
 			// clock, up to about 16 ms after the time asked for.
-			mut wait_ms := if !(sweep_on && w.parked > 0) {
+			mut wait_ms := if w.flush_q.len > 0 {
+				0 // a connection asked again to be told when all it wrote is out (notify_flushed)
+			} else if !(sweep_on && w.parked > 0) {
 				-1
 			} else if w.now >= w.next_sweep {
 				0
@@ -486,9 +494,13 @@ fn process_iocp_worker(worker_id int, port voidptr, handler core.Handler, make_s
 		}
 		// Rate-limited: a busy worker scans its table at most once per
 		// interval (a timeout wake always scans).
-		if sweep_on && w.parked > 0 && (taken == 0 || w.now >= w.next_sweep) {
+		if sweep_on && w.parked > 0 && ((taken == 0 && w.flush_q.len == 0) || w.now >= w.next_sweep) {
 			w.next_sweep = w.now + sweep_ns
 			w.sweep_timeouts()
+		}
+		// Connections that asked to be told when all they wrote is out.
+		if w.flush_q.len > 0 {
+			w.notify_flushed()
 		}
 		// Subscriptions that ended this iteration, whatever closed them, get
 		// their .closed now, before the next wait.
@@ -1437,6 +1449,9 @@ fn (mut w WinWorker) on_writable(fd int, mut cs WinConn, failed bool) {
 		if sent == 0 {
 			return // still waiting for room
 		}
+	}
+	if cs.flush_asked {
+		w.queue_flushed(fd, mut cs)
 	}
 	if cs.held {
 		// The file that held the connection is out (file_first): serve what

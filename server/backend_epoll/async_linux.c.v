@@ -1242,6 +1242,32 @@ fn update_read_deadline(limits core.Limits, mut st PlainState, mut cs ConnState)
 	}
 }
 
+// takeover_eof ends a taken-over connection whose peer sent its EOF. The
+// protocol has its own close choreography (the ConnHandler answers close frames
+// with .close); a bare EOF means the peer is gone. What the ConnHandler already
+// appended for the frames that came ahead of the FIN goes out first, on the open
+// write half, and so does the upgrade response's file region, in the buffer too
+// (install_takeover). With more of it to come (wake_on_flush), the connection
+// stays for that: notify_flushed calls this again after each part, until none
+// asks for another.
+@[noinline]
+fn takeover_eof(epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
+	waiting := cs.write_buf.len > cs.write_off
+	if cs.flush_fd >= 0 {
+		cs.eof = true
+		// Not once it waits for the socket to have room: park_write's
+		// EPOLL_CTL_MOD would report the FIN again at once, for as long as the
+		// client reads nothing.
+		if waiting && cs.write_deadline == 0 {
+			flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+		}
+	} else if waiting {
+		flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+	} else {
+		close_conn(epoll_fd, fd, active_conns, mut st)
+	}
+}
+
 // serve_takeover_conn drives a taken-over connection (issue #136): drain any
 // buffered bytes through the ConnHandler, then recv to EAGAIN (edge-triggered
 // contract), draining as bytes arrive, and flush the batch at the end. The
@@ -1294,17 +1320,7 @@ fn serve_takeover_conn(mut reactor Reactor, epoll_fd int, fd int, limits core.Li
 			return
 		}
 		if n == 0 {
-			// Peer EOF. A taken-over protocol has its own close choreography (the
-			// ConnHandler answers close frames with .close); a bare EOF means the
-			// peer is gone. What the ConnHandler already appended for the frames
-			// that came ahead of the FIN goes out first, on the open write half,
-			// and so does the upgrade response's file region, in the buffer too
-			// (install_takeover).
-			if cs.write_buf.len > cs.write_off {
-				flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
-			} else {
-				close_conn(epoll_fd, fd, active_conns, mut st)
-			}
+			takeover_eof(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 			return
 		}
 		unsafe {

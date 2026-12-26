@@ -121,13 +121,20 @@ fn (mut t StreamTable) remove(id u32) {
 // walks whose body may remove entries.
 @[direct_array_access]
 fn (t &StreamTable) ids_into(mut out []u32) {
+	t.ids_from(0, mut out)
+}
+
+// ids_from is ids_into with the walk started at slot `first`, and gone round.
+@[direct_array_access]
+fn (t &StreamTable) ids_from(first int, mut out []u32) {
 	out.clear()
 	if t.len == 0 {
 		return
 	}
 	for i in 0 .. stream_slots {
-		if t.ids[i] != 0 {
-			out << t.ids[i]
+		id := t.ids[(first + i) & stream_slot_mask]
+		if id != 0 {
+			out << id
 		}
 	}
 }

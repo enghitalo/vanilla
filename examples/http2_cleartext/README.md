@@ -188,12 +188,20 @@ from a handler that takes the preface over, as this one does.
   keeps for a client whose flow-control window is shut is capped at 8 MiB
   (`core.max_pending_write_bytes`) beside its largest response, which is kept
   whole: the response that would pass it gets `RST_STREAM`
-  (`ENHANCE_YOUR_CALM`). The worker closes a connection with 8 MiB unsent, and
-  one read can complete 128 requests: once their answers near that, the rest of
-  that read's requests get `REFUSED_STREAM`, so the client may ask again. A
-  burst that takes several reads (more than the read buffer holds, 8 KiB at
-  first) can still pass it, and the worker then closes the connection
-  ([#435](https://github.com/enghitalo/vanilla/issues/435)).
+  (`ENHANCE_YOUR_CALM`).
+- **Large answers go out in parts.** The worker closes a connection with 8 MiB
+  unsent, and one read can complete 128 requests. So the bridge hands over 4 MiB
+  at a time (`output_limit`, `ServerConn.limit_output`): the rest of a response
+  waits until the worker says that everything is sent (`event_loop.wake_on_flush`,
+  the `.flushed` wake), and goes on then, in turns with the others. The requests
+  that come meanwhile wait unserved, and so do those of a client whose connection
+  window is shut with 2 MiB of answers behind it (`backlog_limit`). 128 uploads
+  that end together are all served, whatever their answers add up to, and a slow
+  client delays nobody but itself. Two kinds of answers can still pass the 8 MiB
+  above and be reset: those of streams that waited, there already when they
+  come, and those larger than a stream's window for a client that opens the
+  connection's. Holding requests back for the latter would let a stream the
+  client has paused stop all the others.
 - **Bounds on the request bodies.** One body is capped at 8 MiB, as over
   HTTP/1.1: a larger one closes the connection. Above 8 MiB of bodies together
   on one connection, only the stream with the most of its body here gets its
@@ -227,8 +235,10 @@ the HTTP/1.1 routes, the GOAWAY for a non-HTTP/1.x version, the 501 when no
 worker can take over, and the whole bridge driven as a bare `ConnHandler`
 (GET, POST with a body, a peer GOAWAY that keeps the connection serving, a
 stream that parks and resumes, one that cannot wait, a wait that outlives its
-connection, a partial frame), and checks that parking and resuming a stream
-allocate nothing, and that a shutdown lets a parked stream finish.
+connection, a partial frame, a burst whose answers go out in parts), and checks
+that parking and resuming a stream allocate nothing, and that a shutdown lets a
+parked stream finish. One test uses a server: 128 uploads of 112 KiB that end
+together.
 [server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real
 server (epoll on Linux, kqueue on macOS, IOCP on Windows) through `vtest`: the
 preface, requests and a PING on one connection, HTTP/1.1 on another connection

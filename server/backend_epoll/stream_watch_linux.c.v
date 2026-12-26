@@ -343,6 +343,7 @@ fn end_waits(mut r Reactor, epoll_fd int, fd int, mut cs ConnState) {
 // note_cancelled queues a wait's last call, .cancelled (notify_closed).
 // stranded is a connection to close after it, -1 = none.
 fn (mut st PlainState) note_cancelled(slot ParkSlot, conn_id u64, stranded int) {
+	st.has_notes = true
 	st.closed_q << ClosedNote{
 		wake_fn:   slot.cont
 		sub_state: slot.udata

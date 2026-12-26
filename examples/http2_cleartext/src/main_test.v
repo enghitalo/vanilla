@@ -5,6 +5,8 @@ module main
 // as a bare ConnHandler — no sockets, no engine, pure bytes.
 import core
 import http2
+import server
+import vtest
 
 fn serve_h1(req string) (core.Step, string) {
 	mut res := []u8{}
@@ -201,7 +203,8 @@ fn get_block_path(path string) []u8 {
 }
 
 // Engine is what the bridge needs of a worker: it keeps the last wait made
-// through watch_fd_stream, and the last payload cancelled.
+// through watch_fd_stream, the last payload cancelled, and whether a .flushed is
+// due.
 struct Engine {
 mut:
 	fd        int         = -1
@@ -210,10 +213,18 @@ mut:
 	opts      core.StreamWatch
 	cancelled voidptr
 	refuses   bool
+	flush     bool // the bridge asked for a .flushed
 }
 
 const engine_hooks = core.ConnHooks{
-	watch: engine_watch
+	watch:    engine_watch
+	on_flush: engine_on_flush
+}
+
+fn engine_on_flush(mut el core.EventLoop) bool {
+	mut engine := unsafe { &Engine(el.reactor) }
+	engine.flush = true
+	return true
 }
 
 fn engine_watch(mut el core.EventLoop, fd int, _interest core.WatchInterest, cont core.WakeFn, payload voidptr, opts core.StreamWatch) bool {
@@ -572,81 +583,319 @@ fn test_a_wait_outlives_its_connection() {
 	assert worker.free_waits.len == 1 && voidptr(worker.free_waits[0]) == engine.payload
 }
 
-// echo_burst completes `streams` POST /echo of `size` bytes in one burst, from
-// a client with open windows, on a connection whose write buffer already holds
-// `before` bytes. It returns how many were served and refused, and what the
-// burst added.
-fn echo_burst(streams int, size int, before int) (int, int, int) {
-	mut bridge := &BridgeState{
-		conn: http2.new_server_conn()
-	}
+// flushed delivers the .flushed the bridge asked for: `out` was sent.
+fn (mut e Engine) flushed(mut bridge BridgeState, worker_state voidptr, mut out []u8) core.Step {
+	assert e.flush, 'nobody asked for it'
+	e.flush = false
+	out.clear()
+	mut el := e.loop(.flushed)
+	return bridge_event(mut out, 99, false, voidptr(bridge), worker_state, mut el)
+}
+
+// upload_opening is what a client sends that uploads `size` bytes to /echo on
+// each of `streams` streams at once: everything but the ends, with its own
+// windows wide open, or as they are by default. In turns: above 8 MiB together,
+// each stream can send only the 64 KiB window it has left.
+fn upload_opening(streams int, size int, wide bool) []u8 {
 	mut input := []u8{}
-	input << http2.preface_tail
-	http2.write_settings(mut input, [
-		http2.Setting{
-			id:  4 // INITIAL_WINDOW_SIZE
-			val: 0x7fffffff
-		},
-	])
-	http2.write_window_update(mut input, 0, 0x7fffffff - 65535)
+	if wide {
+		http2.write_settings(mut input, [
+			http2.Setting{
+				id:  4 // INITIAL_WINDOW_SIZE
+				val: 0x7fffffff
+			},
+		])
+		http2.write_window_update(mut input, 0, 0x7fffffff - 65535)
+	}
 	mut block := []u8{}
 	http2.encode_indexed(mut block, 3) // :method POST
 	http2.encode_indexed(mut block, 6) // :scheme http
 	http2.encode_literal_name_idx(mut block, 4, '/echo') // :path
-	chunk := []u8{len: 16384, init: `x`}
-	assert size % chunk.len == 0
 	for i in 0 .. streams {
-		id := u32(1 + 2 * i)
-		http2.write_frame_header(mut input, .headers, http2.flag_end_headers, id, block.len)
+		http2.write_frame_header(mut input, .headers, http2.flag_end_headers, u32(1 + 2 * i),
+			block.len)
 		input << block
 	}
-	// In turns: above 8 MiB together, each stream can send only the 64 KiB
-	// window it has left.
-	for _ in 0 .. size / chunk.len {
+	assert size % 16384 == 0
+	for _ in 0 .. size / 16384 {
 		for i in 0 .. streams {
-			http2.write_frame_header(mut input, .data, 0, u32(1 + 2 * i), chunk.len)
-			input << chunk
+			http2.write_frame_header(mut input, .data, 0, u32(1 + 2 * i), 16384)
+			input << []u8{len: 16384, init: u8(`a` + i % 26)}
 		}
 	}
-	consumed, step, _ := bridge_step(mut bridge, input)
-	assert consumed == input.len && step == .done
-	input.clear()
-	for i in 0 .. streams {
-		http2.write_frame_header(mut input, .data, http2.flag_end_stream, u32(1 + 2 * i),
-			0)
-	}
-	mut out := []u8{len: before}
-	mut event_loop := core.EventLoop{}
-	_, step2 := http2_takeover_conn(input, mut out, 99, voidptr(bridge), unsafe { nil }, mut
-		event_loop)
-	assert step2 == .done
-	mut served := map[u32]int{}
-	mut refused := 0
-	for f in split_frames(out[before..]) {
-		if f.fh.type_ == .data {
-			served[f.fh.stream_id] += f.payload.len
-		} else if f.fh.type_ == .rst_stream {
-			assert f.payload == [u8(0), 0, 0, u8(http2.ErrorCode.refused_stream)]
-			refused++
-		}
-	}
-	for id, n in served {
-		assert n == size, 'stream ${id} was cut'
-	}
-	assert bridge.conn.open_streams() == 0
-	return served.len, refused, out.len - before
+	return input
 }
 
-// One burst can complete as many requests as there are streams. What does not
-// fit in the worker's bound is refused instead of served, so the worker does
-// not close the connection for it; what fits is served.
-fn test_a_burst_of_large_responses_is_bounded() {
-	mut served, mut refused, mut grown := echo_burst(128, 112 * 1024, 0)
-	assert served == 73 && refused == 55
-	assert grown <= core.max_pending_write_bytes
-	served, refused, grown = echo_burst(7, 1024 * 1024, 0)
-	assert served == 7 && refused == 0
-	// What the write buffer held before may be sent already: it does not count.
-	served, refused, grown = echo_burst(40, 64 * 1024, 7 * 1024 * 1024)
-	assert served == 40 && refused == 0
+// upload_ends ends those uploads, all in one write.
+fn upload_ends(streams int) []u8 {
+	mut input := []u8{}
+	for i in 0 .. streams {
+		http2.write_data_header(mut input, u32(1 + 2 * i), 0, true)
+	}
+	return input
+}
+
+// assert_echoed checks the answers to those uploads in `frames`.
+fn assert_echoed(frames []TestFrame, streams int, size int) {
+	mut got := map[u32]int{}
+	mut ended := 0
+	for f in frames {
+		assert f.fh.type_ != .rst_stream, 'stream ${f.fh.stream_id} was refused'
+		if f.fh.type_ == .data {
+			got[f.fh.stream_id] += f.payload.len
+			assert f.payload.all(it == u8(`a` + (f.fh.stream_id / 2) % 26))
+			if f.fh.flags & http2.flag_end_stream != 0 {
+				ended++
+			}
+		}
+	}
+	assert ended == streams
+	for i in 0 .. streams {
+		assert got[u32(1 + 2 * i)] == size, 'stream ${1 + 2 * i} was cut'
+	}
+}
+
+// One burst can complete as many requests as there are streams (#435). They
+// are served in parts, each as large as output_limit, and none is refused:
+// what does not fit waits for the .flushed the bridge asks for.
+fn test_a_burst_of_large_responses_is_served_in_parts() {
+	// streams, their size, what the write buffer held before, and the wakes it
+	// takes: what the buffer held before may be sent already, but nothing tells.
+	for c in [[128, 112 * 1024, 0, 3], [7, 1024 * 1024, 0, 1], [40, 64 * 1024, 7 * 1024 * 1024,
+		1], [20, 16 * 1024, 0, 0]] {
+		streams, size, before, wakes := c[0], c[1], c[2], c[3]
+		mut engine := Engine{}
+		mut bridge := opened_bridge(unsafe { nil })
+		bridge.conn.limit_output(output_limit)
+		consumed, step, _ := bridge_step(mut bridge, upload_opening(streams, size, true))
+		assert consumed > 0 && step == .done
+		mut out := []u8{len: before}
+		mut el := engine.loop(.ready)
+		_, step2 := http2_takeover_conn(upload_ends(streams), mut out, 99, voidptr(bridge),
+			unsafe { nil }, mut el)
+		assert step2 == .done
+		mut frames := split_frames(out[before..].clone())
+		mut woken := 0
+		for engine.flush {
+			assert out.len <= if before > output_limit { before } else { output_limit } + 1024
+			assert engine.flushed(mut bridge, unsafe { nil }, mut out) == .done
+			frames << split_frames(out.clone())
+			woken++
+		}
+		assert woken == wakes
+		assert_echoed(frames, streams, size)
+		assert bridge.conn.open_streams() == 0 && bridge.held.len == 0
+	}
+}
+
+// The same from a client that keeps the default windows, 64 KiB for all its
+// streams together, and opens them as it reads: the requests whose answers
+// could only be kept wait, and none is refused.
+fn test_a_burst_of_large_responses_through_small_windows() {
+	for c in [[128, 112 * 1024], [7, 1024 * 1024]] {
+		streams, size := c[0], c[1]
+		mut engine := Engine{}
+		mut bridge := opened_bridge(unsafe { nil })
+		bridge.conn.limit_output(output_limit)
+		mut frames := []TestFrame{}
+		mut out := []u8{}
+		mut input := upload_opening(streams, size, false)
+		input << upload_ends(streams)
+		mut most_held := 0
+		for input.len > 0 {
+			out.clear()
+			mut el := engine.loop(.ready)
+			consumed, step := http2_takeover_conn(input, mut out, 99, voidptr(bridge),
+				unsafe { nil }, mut el)
+			assert consumed == input.len && step == .done
+			if bridge.held.len > most_held {
+				most_held = bridge.held.len
+			}
+			mut got := split_frames(out.clone())
+			for engine.flush {
+				assert engine.flushed(mut bridge, unsafe { nil }, mut out) == .done
+				got << split_frames(out.clone())
+			}
+			input.clear()
+			for f in got {
+				if f.fh.type_ == .data && f.payload.len > 0 {
+					http2.write_window_update(mut input, 0, u32(f.payload.len))
+					if f.fh.flags & http2.flag_end_stream == 0 {
+						http2.write_window_update(mut input, f.fh.stream_id, u32(f.payload.len))
+					}
+				}
+			}
+			frames << got
+		}
+		assert most_held > 0
+		assert_echoed(frames, streams, size)
+		assert bridge.conn.open_streams() == 0 && bridge.held.len == 0
+	}
+}
+
+// A small answer asked for while a large one goes out in parts comes with the
+// next part, not after the last one.
+fn test_a_small_answer_beside_a_large_one() {
+	mut engine := Engine{}
+	mut bridge := opened_bridge(unsafe { nil })
+	bridge.conn.limit_output(output_limit)
+	size := 2 * output_limit
+	_, step, _ := bridge_step(mut bridge, upload_opening(1, size, true))
+	assert step == .done
+	mut out := []u8{}
+	mut el := engine.loop(.ready)
+	mut input := upload_ends(1)
+	input << get_frame(3, get_block(4))
+	http2_takeover_conn(input, mut out, 99, voidptr(bridge), unsafe { nil }, mut el)
+	assert bridge.held == [u32(3)]
+	mut large := split_frames(out.clone()).filter(it.fh.stream_id == 1)
+	assert engine.flushed(mut bridge, unsafe { nil }, mut out) == .done
+	frames := split_frames(out.clone())
+	assert frames[0].fh.stream_id == 3 && bridge.held.len == 0
+	assert !bridge.conn.is_open(3) && bridge.conn.is_open(1)
+	large << frames.filter(it.fh.stream_id == 1)
+	assert engine.flushed(mut bridge, unsafe { nil }, mut out) == .done
+	large << split_frames(out.clone())
+	assert_echoed(large, 1, size)
+	assert !engine.flush && bridge.conn.open_streams() == 0
+}
+
+// large_answer is an application whose every response has a body as large as an
+// upload may be.
+fn large_answer(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	size := core.max_pending_write_bytes
+	core.append_str(mut res, 'HTTP/1.1 200 OK\r\nContent-Length: ${size}\r\n\r\n')
+	res << []u8{len: size, init: `x`}
+	return .done
+}
+
+// Requests that come one by one, each for a large response, while `out` is sent
+// as soon as it is written: what waits behind them stays bounded, and none is
+// refused.
+fn test_large_responses_asked_for_one_by_one() {
+	mut w := &Worker{
+		app: large_answer
+	}
+	mut engine := Engine{}
+	mut bridge := opened_bridge(voidptr(w))
+	bridge.conn.limit_output(output_limit)
+	bridge_step(mut bridge, upload_opening(0, 0, true))
+	streams := 12
+	mut out := []u8{}
+	mut got := 0
+	mut ended := 0
+	mut el := engine.loop(.ready)
+	for i in 0 .. streams {
+		out.clear()
+		http2_takeover_conn(get_frame(u32(1 + 2 * i), get_block(4)), mut out, 99, voidptr(bridge),
+			voidptr(w), mut el)
+		got += data_bytes(out)
+		ended += split_frames(out).filter(it.fh.type_ == .data
+			&& it.fh.flags & http2.flag_end_stream != 0).len
+		assert !split_frames(out).any(it.fh.type_ == .rst_stream)
+	}
+	for engine.flush {
+		assert engine.flushed(mut bridge, voidptr(w), mut out) == .done
+		frames := split_frames(out)
+		assert !frames.any(it.fh.type_ == .rst_stream), 'a response was refused'
+		got += data_bytes(out)
+		ended += frames.filter(it.fh.type_ == .data && it.fh.flags & http2.flag_end_stream != 0).len
+	}
+	assert ended == streams && got == streams * core.max_pending_write_bytes
+	assert bridge.conn.open_streams() == 0 && bridge.held.len == 0
+}
+
+// Requests that wait to be served: one the client resets is not served, and
+// is forgotten at once; Server.shutdown() serves the others before the
+// connection closes, and refuses what comes after its GOAWAY.
+fn test_requests_that_wait_to_be_served() {
+	mut engine := Engine{}
+	mut bridge := opened_bridge(unsafe { nil })
+	bridge.conn.limit_output(output_limit)
+	mut out := []u8{len: output_limit}
+	mut el := engine.loop(.ready)
+	mut input := []u8{}
+	for id in [u32(1), 3, 5] {
+		input << get_frame(id, get_block_path('/'))
+	}
+	http2_takeover_conn(input, mut out, 99, voidptr(bridge), unsafe { nil }, mut el)
+	assert bridge.held == [u32(1), 3, 5] && engine.flush
+	assert out.len == output_limit, 'something was served with no room for it'
+	input.clear()
+	http2.write_rst_stream(mut input, 3, .cancel)
+	http2_takeover_conn(input, mut out, 99, voidptr(bridge), unsafe { nil }, mut el)
+	assert bridge.held == [u32(1), 5]
+	el.reason = .shutdown
+	assert bridge_event(mut out, -1, false, voidptr(bridge), unsafe { nil }, mut el) == .suspend
+	before := out.len
+	http2_takeover_conn(get_frame(7, get_block_path('/')), mut out, 99, voidptr(bridge),
+		unsafe { nil }, mut el)
+	refused := split_frames(out[before..].clone())
+	assert refused.len == 1 && refused[0].fh.type_ == .rst_stream && refused[0].fh.stream_id == 7
+	assert bridge.held == [u32(1), 5]
+	assert engine.flushed(mut bridge, unsafe { nil }, mut out) == .close
+	served := split_frames(out).filter(it.fh.type_ == .headers)
+	assert served.map(it.fh.stream_id) == [u32(1), 5]
+	assert !engine.flush && bridge.finished()
+	// The next connection of the state starts with none.
+	bridge.held << 9
+	bridge.reset()
+	assert bridge.held.len == 0 && !bridge.conn.holds_output()
+}
+
+// data_bytes is how much DATA is in acc.
+fn data_bytes(acc []u8) int {
+	mut n := 0
+	mut pos := 0
+	for pos + 9 <= acc.len {
+		fh := http2.parse_frame_header(acc[pos..]) or { break }
+		pos += 9 + int(fh.length)
+		if fh.type_ == .data && pos <= acc.len {
+			n += int(fh.length)
+		}
+	}
+	return n
+}
+
+// 128 uploads of 112 KiB that end together (#435): 14 MiB of answers at once,
+// almost twice what a connection may have unsent. Every one is served.
+fn test_http2_uploads_that_end_together() ! {
+	$if tinyc {
+		eprintln('[test] takeover is inert under tcc; skipping')
+		return
+	}
+	streams := http2.max_concurrent_streams
+	size := 112 * 1024
+	mut opening := []u8{}
+	opening << http2.preface
+	opening << upload_opening(streams, size, true)
+	http2.write_frame_header(mut opening, .ping, 0, 0, 8)
+	opening << []u8{len: 8, init: `p`}
+	out := vtest.drive(server.ServerConfig{
+		handler:              handle
+		make_state:           make_worker
+		push_watermark_bytes: core.max_pending_write_bytes
+	}, [
+		vtest.Script{
+			rounds: [
+				vtest.Round{
+					send:  opening
+					until: fn (acc []u8) bool { // the PING's answer: the bodies are there
+						return acc.len >= 8 && acc[acc.len - 8..].all(it == `p`)
+					}
+				},
+				vtest.Round{
+					send:  upload_ends(streams)
+					until: fn [streams, size] (acc []u8) bool {
+						return data_bytes(acc) >= streams * size
+					}
+				},
+			]
+		},
+	])!
+	c := out.conns[0]
+	assert c.connect_err == '', c.connect_err
+	assert !c.unmet, 'cut after ${c.raw.len} bytes'
+	assert_echoed(split_frames(c.raw), streams, size)
+	assert out.inflight_after == 0 && out.active_after == 0
 }

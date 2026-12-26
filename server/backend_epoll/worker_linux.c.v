@@ -567,10 +567,11 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 			sweep_timeouts(epoll_fd, active_conns, mut st)
 			st.next_sweep = st.now + sweep_ns
 		}
-		// Subscriptions that ended this iteration, whatever closed them, get
-		// their .closed now, before the next wait.
-		if st.closed_q.len > 0 {
-			notify_closed(mut reactor, epoll_fd, mut st, state)
+		// .flushed and .closed, for the connections they came due for in this
+		// iteration, before the next wait.
+		if st.has_notes
+			&& run_notes(mut reactor, epoll_fd, limits, counter, active_conns, mut st, state, stop) {
+			hot = true
 		}
 	}
 	end_worker(mut reactor, epoll_fd, limits, counter, active_conns, mut st, state, on_worker_stop)

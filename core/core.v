@@ -106,6 +106,7 @@ pub enum WakeReason {
 	shutdown  // a wake fn: Server.shutdown() was called
 	orphaned  // a tombstone's run: the fd is ready, or failed, but no request waits for this reply and `response` is discarded (EventLoop.orphaned)
 	cancelled // the last call of a watch_fd_stream wait that ended before its fd was ready: no fd, `response` is discarded (stream_watch.v)
+	flushed   // a wake fn: everything written to the connection is out (EventLoop.wake_on_flush)
 }
 
 // Handler is THE request handler contract — one signature for every use case:
@@ -163,6 +164,7 @@ pub type RegisterFn = fn (mut event_loop EventLoop, ext_fd int, interest WatchIn
 //   event_loop.watch_fd_background(fd, .readable, continuation, watch_payload)
 //   event_loop.subscribe(wake_fn, sub_state) // server push (conn_handle.v)
 //   event_loop.wake_after(ms)
+//   event_loop.wake_on_flush() // .flushed once all that was written is out: send in parts
 //   event_loop.watch_fd_stream(fd, .readable, continuation, watch_payload) // a taken-over connection waits and goes on reading (stream_watch.v)
 //   event_loop.cancel_stream(watch_payload)
 //   event_loop.reason() / post_tag() / post_data() // in a wake fn

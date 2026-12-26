@@ -54,6 +54,19 @@ fn test_stream_table_collisions_and_backward_shift() {
 	}
 }
 
+// A walk started at a slot meets every stream once, those before it last.
+fn test_stream_table_walk_from_a_slot() {
+	mut t := new_stream_table()
+	for id in [u32(5), 9, 511] {
+		t.put(id, st(int(id)))
+	}
+	mut ids := []u32{}
+	t.ids_from(3, mut ids)
+	assert ids == [u32(9), 511, 5]
+	t.ids_from(stream_slots, mut ids)
+	assert ids == [u32(5), 9, 511]
+}
+
 fn test_stream_table_sliding_window_like_a_connection() {
 	// a live window of 100 ascending odd ids sliding over thousands of streams,
 	// the shape a multiplexing client produces

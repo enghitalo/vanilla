@@ -9,6 +9,20 @@ import core
 import http1_1.client
 import http2
 
+// output_limit is how much of its responses a connection hands over at a time:
+// half of what the worker lets a connection have unsent before it closes it.
+// The rest, and the requests not served yet, go on when that is sent
+// (go_on_when_sent), so what one client asks for at once is all served,
+// whatever it adds up to: a client that opens its connection's window but not
+// its streams' can still have more kept for it than ServerConn takes.
+const output_limit = core.max_pending_write_bytes / 2
+
+// backlog_limit is how much of the responses may wait, for room in the output
+// or for the client's windows, before the requests that follow are left
+// unserved (has_room). Far enough below what the ServerConn keeps
+// (core.max_pending_write_bytes) for the response of the one served last.
+const backlog_limit = output_limit / 2
+
 // BridgeState is the per-connection takeover_state: the http2 protocol state
 // and the waits of its streams.
 struct BridgeState {
@@ -21,6 +35,9 @@ mut:
 	// clear it each call instead of allocating a fresh slice per readable
 	// burst (which would leak under `-gc none`).
 	reqs []http2.Http2Request
+	// The streams whose complete requests wait for room in the output, in the
+	// order they came (serve_held).
+	held []u32
 	// Per-connection scratch reused for EVERY request (cleared, capacity kept):
 	// the h1-translation request, the handler's response, the HPACK response
 	// block, and the lowercase header-name buffer. Allocating these per request
@@ -100,6 +117,7 @@ fn (mut b BridgeState) reset() {
 	}
 	b.waits.clear()
 	b.reqs.clear()
+	b.held.clear()
 	http2.clear_buffer(mut b.h1_req)
 	http2.clear_buffer(mut b.h1_res)
 	http2.clear_buffer(mut b.resp_block)
@@ -113,6 +131,8 @@ fn (mut b BridgeState) reset() {
 //               this connection will serve tells the client to open no more
 //               (RFC 9113 §6.8). The connection closes at once when it has no
 //               open stream, else after the last one is answered;
+//   .flushed  — what the connection had to send is out: more of it follows
+//               (go_on_when_sent);
 //   .closed   — the last call: the connection is gone, whatever closed it,
 //               and its state goes back to the pool.
 fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
@@ -122,6 +142,17 @@ fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 			bridge.conn.goaway(mut out, .no_error)
 			// .suspend: the drain waits for the streams still open.
 			return if bridge.finished() { core.Step.close } else { core.Step.suspend }
+		}
+		.flushed {
+			// Half of the room at most for the requests that wait: neither they
+			// nor a large response keep the other waiting.
+			bridge.serve_held(output_limit / 2, mut out, ready_fd, worker_state, mut event_loop)
+			bridge.conn.resume_output(mut out)
+			bridge.serve_held(output_limit, mut out, ready_fd, worker_state, mut event_loop)
+			bridge.go_on_when_sent(mut event_loop)
+			if bridge.finished() {
+				return .close
+			}
 		}
 		.closed {
 			give_back_bridge(worker_state, mut bridge)
@@ -156,45 +187,100 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 	mut bridge := unsafe { &BridgeState(takeover_state) }
 	mut conn := bridge.conn
 	bridge.reqs.clear()
-	call_start := out.len
 	consumed, closing := conn.consume(buf, mut out, mut bridge.reqs)
-	if bridge.waits.len > 0 && conn.streams_ended() {
-		bridge.cancel_ended_waits(mut event_loop)
+	if conn.streams_ended() {
+		if bridge.waits.len > 0 {
+			bridge.cancel_ended_waits(mut event_loop)
+		}
+		if bridge.held.len > 0 {
+			bridge.drop_ended_held()
+		}
 	}
-	// One call can complete 128 requests, and the worker closes a connection
-	// that has core.max_pending_write_bytes unsent after a call, whether its
-	// client reads or not. So a request is refused (REFUSED_STREAM: not
-	// processed, the client may ask again) when an answer as large as this
-	// call's largest would pass that. It bounds one call, not what several add
-	// before the worker sends, once it has read all there is: nothing tells a
-	// ConnHandler how much of `out` went out already (vanilla#435).
-	mut largest := 0
+	if !conn.holds_output() {
+		bridge.serve_held(output_limit, mut out, client_fd, worker_state, mut event_loop)
+	}
 	// Index, not `for x in bridge.reqs`: serve_http2_request takes `mut bridge`,
 	// and V forbids passing a container as mut while ranging over it. consume
 	// already finished appending, so the length is fixed here.
 	for i in 0 .. bridge.reqs.len {
 		req := bridge.reqs[i]
-		if bridge.waits.len >= http2.max_concurrent_streams {
-			// Replies are still due to streams the client has reset. Before
-			// the application runs: past it, one more would be.
-			conn.abort_stream(mut out, req.stream_id, .refused_stream)
+		if bridge.held.len > 0 || conn.holds_output() || !bridge.has_room(out, output_limit) {
+			bridge.held << req.stream_id
 			continue
 		}
-		answer_start := out.len
-		if answer_start - call_start + largest > core.max_pending_write_bytes {
-			conn.abort_stream(mut out, req.stream_id, .refused_stream)
-			continue
-		}
-		serve_http2_request(mut bridge, req, mut out, client_fd, worker_state, mut event_loop)
-		if out.len - answer_start > largest {
-			largest = out.len - answer_start
-		}
+		serve_or_refuse(mut bridge, req, mut out, client_fd, worker_state, mut event_loop)
 	}
+	bridge.go_on_when_sent(mut event_loop)
 	return consumed, if closing || bridge.finished() {
 		core.Step.close
 	} else {
 		core.Step.done
 	}
+}
+
+// go_on_when_sent asks for the .flushed that goes on with what is left to do
+// (bridge_event), if anything is that does not wait for the client's windows.
+// Every worker that takes a connection over here has it: `handle` turns the
+// others away.
+fn (b &BridgeState) go_on_when_sent(mut event_loop core.EventLoop) {
+	if b.conn.holds_output() || (b.held.len > 0 && !b.conn.backed_up(backlog_limit)) {
+		event_loop.wake_on_flush()
+	}
+}
+
+// has_room reports whether one more request can be served now: less than
+// `limit` is in `out`, and less than backlog_limit waits.
+@[inline]
+fn (b &BridgeState) has_room(out []u8, limit int) bool {
+	return out.len < limit && !b.conn.backed_up(backlog_limit)
+}
+
+// serve_held serves the requests that wait, while there is room for `limit`.
+fn (mut b BridgeState) serve_held(limit int, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) {
+	if b.held.len == 0 {
+		return
+	}
+	mut served := 0
+	for served < b.held.len && b.has_room(out, limit) {
+		stream_id := b.held[served]
+		served++
+		req := b.conn.request(stream_id) or { continue }
+		serve_or_refuse(mut b, req, mut out, client_fd, worker_state, mut event_loop)
+	}
+	left := b.held.len - served
+	for i in 0 .. left {
+		b.held[i] = b.held[served + i]
+	}
+	unsafe {
+		b.held.len = left
+	}
+}
+
+// drop_ended_held forgets the requests the client has reset: it may open and
+// reset streams for as long as it reads nothing.
+fn (mut b BridgeState) drop_ended_held() {
+	mut kept := 0
+	for i in 0 .. b.held.len {
+		if b.conn.is_open(b.held[i]) {
+			b.held[kept] = b.held[i]
+			kept++
+		}
+	}
+	unsafe {
+		b.held.len = kept
+	}
+}
+
+// serve_or_refuse serves one request, or refuses it (REFUSED_STREAM: not
+// processed, the client may ask again) when as many replies as a connection may
+// have streams are still due, to streams the client has reset. Before the
+// application runs: past it, one more would be.
+fn serve_or_refuse(mut bridge BridgeState, req http2.Http2Request, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) {
+	if bridge.waits.len >= http2.max_concurrent_streams {
+		bridge.conn.abort_stream(mut out, req.stream_id, .refused_stream)
+		return
+	}
+	serve_http2_request(mut bridge, req, mut out, client_fd, worker_state, mut event_loop)
 }
 
 // serve_http2_request bridges one http2 request through the h1 handler:
