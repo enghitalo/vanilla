@@ -22,6 +22,7 @@ import sync.stdatomic
 
 fn C.getsockopt(fd int, level int, optname int, optval voidptr, optlen &u32) int
 fn C.getsockname(fd int, addr voidptr, addrlen &u32) int
+fn C.getpeername(fd int, addr voidptr, addrlen &u32) int
 
 // The event that wakes a thread to look whether it is to stop: an EVFILT_USER
 // ident that is not the mailbox's, and the udata its events carry (not nil: nil
@@ -109,9 +110,12 @@ fn (w &KqWorker) is_unseen(fd int) bool {
 		|| kind != C.SOCK_STREAM {
 		return false
 	}
-	mut listening := i32(0)
-	len = 4
-	if C.getsockopt(fd, C.SOL_SOCKET, C.SO_ACCEPTCONN, &listening, &len) != 0 || listening != 0 {
+	// macOS has no SO_ACCEPTCONN to ask a listener with (ENOPROTOOPT). But a
+	// listener has no peer (ENOTCONN), and a connection either has one or is
+	// over: reset, or shut down both ways (EINVAL).
+	mut peer := [16]u8{} // cut to what fits: nobody reads it
+	len = 16
+	if C.getpeername(fd, voidptr(&peer[0]), &len) != 0 && C.errno == C.ENOTCONN {
 		return false // the program's own listener
 	}
 	if w.listen_path == '' {

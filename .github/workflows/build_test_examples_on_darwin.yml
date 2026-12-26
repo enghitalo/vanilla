@@ -268,7 +268,7 @@ jobs:
       - name: The end of a server on kqueue
         shell: bash
         run: |
-          v -cc clang test tests/shutdown_ends_test.v tests/listener_owner_test.v
+          v -cc clang test tests/shutdown_ends_test.v tests/listener_owner_test.v server/stop_darwin_test.v
       # #479, #506: what it has read, and answers it never reads.
       - name: What a slow client costs in memory on kqueue
         shell: bash

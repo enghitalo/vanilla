@@ -222,6 +222,9 @@ mut:
 	// takeover end in write_buf (install_takeover). Read only while file_fd is
 	// set (pending_own).
 	http_end int
+	// On a taken-over connection that is parked: where the bytes its ConnHandler
+	// has not consumed yet start in read_buf (drain_takeover). 0 otherwise.
+	read_off int
 	// While bytes wait to go out: where the last response in write_buf ends,
 	// and how much of write_buf had been told apart by then (count_response).
 	// resp_seen goes back to 0 whenever write_buf is emptied.
@@ -1226,6 +1229,7 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			cs.body_drain = 0
 			cs.drain_off = 0
 			cs.http_end = 0
+			cs.read_off = 0
 			// awaiting_fd and park_timer are already -1 (unpark_conn above),
 			// wake_fn, sub_state and wake_timer reset (queue_closed); the next
 			// connection gets a conn_id of its own (state_create)
