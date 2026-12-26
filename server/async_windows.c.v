@@ -1648,7 +1648,7 @@ fn (mut w WinWorker) discard_while_closing(fd int, mut cs WinConn) {
 //   • a fd the kernel refuses, which is anything but an open socket (a fd
 //     below 0 is no watch at all: last_watched keeps the call's earlier
 //     watch, which stays as it was);
-//   • a tombstone's run watching a number that is a connection's;
+//   • a number that is a connection's, watched by anyone but its own request;
 //   • the caller's own number once its connection is closed (a wake fn whose
 //     earlier watch closed it, deliver_wake).
 // A watch on the client's own socket uses the connection's own operations. A
@@ -1735,6 +1735,9 @@ fn iocp_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchInt
 		w.register_orphan_watch(mut ev, ext_fd, writable, cont, udata)
 		w.orphan_refused = ev.last_watched < 0
 		return
+	}
+	if w.is_conn(ext_fd) {
+		return // another client's socket: only its own request may watch it (#510)
 	}
 	// The slot's value for this caller: its connection, or a clientless watch.
 	slot_client := if client_fd < 0 { win_watch_background } else { client_fd }

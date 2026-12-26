@@ -265,6 +265,9 @@ pub fn (event_loop &EventLoop) conn_id() u64 {
 // armed and nothing ends (the call keeps the watch it made before, if any).
 // Check the fd before the call and answer without suspending when there is
 // none.
+// A client's socket may be watched only by that client's own request: any other
+// watch on it (another connection's, or a clientless one) is not supported. The
+// IOCP worker refuses it, and the others do not check.
 // On Windows only a socket can be watched: anything else (a pipe, a file, a C
 // runtime descriptor) arms nothing. A thread or a process is waited for
 // through a connected pair of sockets (examples/auth).
@@ -435,7 +438,8 @@ pub fn (event_loop &EventLoop) orphaned() bool {
 // CancelRequest. Returns false, arming nothing, where the worker cannot run
 // clientless watches (the poll backend):
 // the fd is then still the caller's to close. False too for a fd below 0, which
-// is no watch on any backend (see watch_fd).
+// is no watch on any backend (see watch_fd). Never watch a client's socket with
+// it, not even the one being served: only that client's request may (watch_fd).
 pub fn (mut event_loop EventLoop) watch_fd_background(fd int, interest WatchInterest, continuation WakeFn, watch_payload voidptr) bool {
 	if fd < 0 {
 		// No watch (a fd that failed to open). The register would leave
