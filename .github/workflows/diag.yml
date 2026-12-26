@@ -15,6 +15,5 @@ jobs:
       - shell: bash
         run: |
           rm -rf vlang || true
-          v -cc gcc -run-only 'test_diag_*' -o diag.exe tests/diag_hang_up_test.v
-          ./diag.exe 2>&1 | grep 'DIAG\|assert\|Message' || true
-          ./diag.exe 2>&1 | grep 'DIAG\|assert\|Message' || true
+          v -cc gcc -run-only 'test_a_hang_up_runs_them_all' -o diag.exe tests/diag_hang_up_test.v
+          for i in 1 2 3 4 5 6 7 8 9 10; do ./diag.exe > out.txt 2>&1; echo "DIAG run $i rc=$?"; grep 'assert\|Message' out.txt || true; done

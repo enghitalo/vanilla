@@ -1,4 +1,3 @@
-// vtest build: !macos
 // A caller-owned fd that several requests wait on, some to write and some to
 // read (vanilla#445). It is watched for what the first of them waits for; the
 // interest of one behind counts once its turn comes (core/stream_watch.v).
@@ -7,7 +6,7 @@
 // database connection. Every check runs twice: with requests that park, a
 // connection each, and with the waits of one taken-over connection
 // (watch_fd_stream), which share the engine's queue. The IOCP worker has no such
-// waits: there only the first. The kqueue workers do not follow the rule yet.
+// waits: there only the first.
 //
 //   GET /wN, or the line `wN` — waits for .writable, then writes one byte there
 //   GET /rN, or the line `rN` — waits for .readable, then reads one byte there
@@ -46,7 +45,9 @@ fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
 
 const sf_max = 10
-const sf_backend = unsafe { server.IOBackend(0) } // epoll, or iocp
+const sf_backend = unsafe { server.IOBackend(0) } // epoll, kqueue, or iocp
+// Not in every macOS SDK. new_server ignores SIGPIPE.
+const sf_msg_nosignal = $if macos { 0 } $else { C.MSG_NOSIGNAL }
 const sf_parks = $if windows { [true] } $else { [true, false] }
 
 // SfWait is what one wait is given (its payload).
@@ -120,7 +121,7 @@ fn sf_run(mut out []u8, fd int, failed bool, mut w SfWait, mut el core.EventLoop
 	n := if w.kind == `r` {
 		C.vanilla_recv(fd, &c, 1, C.MSG_DONTWAIT)
 	} else {
-		C.vanilla_send(fd, &b, 1, C.MSG_DONTWAIT | C.MSG_NOSIGNAL)
+		C.vanilla_send(fd, &b, 1, C.MSG_DONTWAIT | sf_msg_nosignal)
 	}
 	if n != 1 {
 		stdatomic.add_i64(&s.unready, 1)
@@ -448,8 +449,14 @@ fn test_a_hang_up_runs_them_all() ! {
 		rig.fill()
 		rig.wait('w0 r1 w2')!
 		C.close(rig.peer)
-		assert sf_until(&sf.failed, 3), 'parked=${parked}: ${stdatomic.load_i64(&sf.failed)} of 3 were told'
-		assert rig.answered(2)
+		assert rig.answered(0) && rig.answered(1) && rig.answered(2), 'parked=${parked}: ${stdatomic.load_i64(&sf.failed)} of 3 were told'
+		mut told := stdatomic.load_i64(&sf.failed)
+		$if windows {
+			// The close makes room before it resets the connection: the first
+			// one may still write its byte then, and is done.
+			told += sf_runs(0)
+		}
+		assert told == 3, 'parked=${parked}'
 		mut other := [2]i32{}
 		C.pipe(&other[0]) // for rig.stop() to close
 		C.close(int(other[1]))
@@ -505,52 +512,4 @@ fn test_a_wait_behind_made_again() ! {
 	assert rig.answered(1)
 	assert stdatomic.load_i64(&sf.unready) == 0
 	rig.stop()
-}
-
-fn dg_line(what string) {
-	eprintln('DIAG ${what}: made=${stdatomic.load_i64(&sf.made)} failed=${stdatomic.load_i64(&sf.failed)} unready=${stdatomic.load_i64(&sf.unready)} runs=${sf_runs(0)},${sf_runs(1)},${sf_runs(2)}')
-}
-
-fn test_diag_hang_up() ! {
-	for list in ['w0 r1 w2', 'r0 w1 r2'] {
-		for round in 0 .. 12 {
-			mut rig := sf_start(true)!
-			rig.fill()
-			rig.wait(list)!
-			dg_line('${list} ${round} waiting')
-			C.close(rig.peer)
-			for _ in 0 .. 60 {
-				if stdatomic.load_i64(&sf.failed) == 3 {
-					break
-				}
-				time.sleep(10 * time.millisecond)
-			}
-			dg_line('${list} ${round} closed ')
-			mut other := [2]i32{}
-			C.pipe(&other[0])
-			C.close(int(other[1]))
-			rig.peer = int(other[0])
-			rig.stop()
-		}
-	}
-}
-
-// How much room comes back after fill(), with the peer reading nothing.
-fn test_diag_room_after_fill() ! {
-	for round in 0 .. 6 {
-		mut rig := sf_start(true)!
-		rig.fill()
-		chunk := []u8{len: 65536}
-		mut line := ''
-		sw := time.new_stopwatch()
-		for sw.elapsed() < 1500 * time.millisecond {
-			n := C.vanilla_send(int(stdatomic.load_i64(&sf.fd)), chunk.data, u64(chunk.len), C.MSG_DONTWAIT)
-			if n > 0 {
-				line += ' ${sw.elapsed().milliseconds()}ms:${n}'
-			}
-			time.sleep(5 * time.millisecond)
-		}
-		eprintln('DIAG room ${round}:${line}')
-		rig.stop()
-	}
 }
