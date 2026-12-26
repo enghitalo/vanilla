@@ -1503,6 +1503,55 @@ fn check_push_watermark_spares_a_later_answer(backend server.IOBackend, size int
 	assert a.take(want, 10_000), 'cut after ${a.acc.len} of ${want} bytes (${posts} * ${size} + ${last}, ${other_first})'
 }
 
+// A client that has just made room in its socket is not cut by the next push, with
+// many other connections busy: what the socket took is known all the same.
+fn check_push_watermark_among_many(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 16, 0))!
+	defer {
+		h.stop()
+	}
+	mut a, idx, _ := cp_sub(h.port(), '/sub')!
+	handle := cp_reg_get(idx) // the others take its place there
+	mut stall, _, _ := cp_sub(h.port(), '/sub')!
+	mut stall2, _, _ := cp_sub(h.port(), '/sub')!
+	mut others := []CpClient{}
+	defer {
+		a.close()
+		stall.close()
+		stall2.close()
+		for mut o in others {
+			o.close()
+		}
+	}
+	for _ in 0 .. 200 {
+		o, _, _ := cp_sub(h.port(), '/sub')!
+		others << o
+	}
+	fill := 4_700_000
+	a.send('fill ${fill}\n')! // more than the sockets hold
+	time.sleep(100 * time.millisecond)
+	sw := time.new_stopwatch()
+	stall.send('stall 250\n')!
+	time.sleep(50 * time.millisecond)
+	stall2.send('stall 250\n')! // what comes from here on is behind it
+	for mut o in others {
+		o.send('ping\n')!
+	}
+	held := 4_000_000 // about all that the sockets hold
+	assert a.take(held, 5000)
+	cp_at(sw, 350) // the second one runs
+	assert handle.post_wake(cp_tag_big + 600_000) == .ok
+	want := fill + 600_000
+	assert a.take(want - held, 10_000), 'cut after ${a.acc.len} of ${want} bytes'
+	for mut o in others {
+		assert o.until('pong\n', 5000)
+	}
+}
+
 // drain() and shutdown() tell every subscriber, also when the worker is held
 // until after the grace.
 fn check_push_shutdown_tells_all(backend server.IOBackend, grace_ms int, held bool) ! {
@@ -2752,6 +2801,12 @@ fn test_epoll_push_watermark_spares_a_later_answer() ! {
 	}
 }
 
+fn test_epoll_push_watermark_among_many() ! {
+	$if linux {
+		check_push_watermark_among_many(.epoll)!
+	}
+}
+
 fn test_epoll_push_unsupported_paths() ! {
 	$if linux {
 		check_push_unsupported_paths(.epoll)!
@@ -3047,6 +3102,15 @@ fn test_iouring_push_watermark_spares_a_later_answer() ! {
 		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 4, 0, false)!
 		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 2, 600_000, true)!
 		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 4, 600_000, false)!
+	}
+}
+
+fn test_iouring_push_watermark_among_many() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_watermark_among_many(.io_uring)!
 	}
 }
 

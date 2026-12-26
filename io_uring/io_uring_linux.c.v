@@ -555,9 +555,11 @@ pub fn submit(ring &Ring) int {
 		unsafe { nil }, 0)
 }
 
-// submit_and_look hands the queued SQEs to the kernel and has it post all the
-// completions there are, without waiting for any. True: it took them all, and
-// what the CQ does not show has not completed.
+// submit_and_look hands the queued SQEs to the kernel and has it post completions
+// that are there, without waiting for any. True: it took them all, and holds none
+// back for want of room in the CQ. It may still have some to post: a call that
+// does not wait runs a part of the deferred task work only (20 items, in Linux
+// 6.x), and the next one goes on.
 pub fn submit_and_look(ring &Ring) bool {
 	mut r := unsafe { &Ring(ring) }
 	to_submit := flush_sq(mut r)

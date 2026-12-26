@@ -15,6 +15,7 @@ module server
 // here and counted, never delivered to the one that has its place.
 import core
 import io_uring
+import poll
 import server.backend_epoll
 import sync.stdatomic
 import time
@@ -369,7 +370,9 @@ fn iou_unsent(conn &io_uring.Connection) int {
 // iou_settle_pushed finds out how much of its output the socket takes now, for a
 // connection with more than the watermark waiting: the kernel is given the send
 // at once, and completes it at once for as much as there is room for. One that
-// goes below the watermark goes on, and the other is cut. As on epoll, where a
+// goes below the watermark goes on, and the other is cut, once the socket itself
+// says that it has no room: the completion may be behind those of many other
+// connections (submit_and_look). As on epoll, where a
 // push is written when it is made, this is done before the next push is, and
 // before anything else is read: an answer that the client asked for after its
 // pushes is behind them. False: there is no telling yet, and the worker looks
@@ -378,6 +381,7 @@ fn iou_unsent(conn &io_uring.Connection) int {
 fn iou_settle_pushed(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) bool {
 	id := conn.conn_id
 	mut cqe := io_uring.Cqe{}
+	mut looks := 0
 	for iou_unsent(conn) > env.push_watermark {
 		if conn.out_buf.len == 0 {
 			iou_post_output(mut env, mut conn, limits)
@@ -393,13 +397,30 @@ fn iou_settle_pushed(mut env IouEnv, mut conn io_uring.Connection, limits Limits
 			}
 			continue // the rest, or what was behind it, is posted
 		}
-		if !all {
+		looks++
+		if !all || looks > iou_settle_looks {
 			return false
+		}
+		if iou_has_room(conn.fd) {
+			continue
 		}
 		iou_cut(mut env, mut conn, limits, active_conns)
 		return true
 	}
 	return true
+}
+
+// iou_settle_looks bounds how often iou_settle_pushed looks for one completion.
+const iou_settle_looks = 1024
+
+// iou_has_room reports whether the socket takes more, or failed: a send on it
+// that is posted completes.
+fn iou_has_room(fd int) bool {
+	mut p := C.vanilla_pollfd{
+		fd:     fd
+		events: poll.pollout
+	}
+	return poll.wait(&p, 1, 0) == 1
 }
 
 // iou_settle_piled looks again at the connections that iou_settle_pushed could not
