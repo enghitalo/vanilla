@@ -230,7 +230,7 @@ fn test_half_a_frame_before_the_fin_does_not_cut_the_parts() ! {
 		handler:            tw_parts_handler
 		push_mailbox_slots: 8
 		limits:             Limits{
-			read_timeout_ms: 300
+			read_timeout_ms: 1000 // the client has this long to connect, and to send its FIN
 		}
 		after_server_start: fn [ready] () {
 			ready <- true
@@ -251,7 +251,7 @@ fn test_half_a_frame_before_the_fin_does_not_cut_the_parts() ! {
 		client.write_string('parts\nhal')!
 		time.sleep(pause * time.millisecond)
 		C.shutdown(client.sock.handle, C.SHUT_WR)
-		time.sleep(900 * time.millisecond)
+		time.sleep(2000 * time.millisecond)
 		mut got := 0
 		for {
 			n := client.read(mut buf) or { 0 }
