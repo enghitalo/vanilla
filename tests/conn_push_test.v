@@ -143,6 +143,7 @@ mut:
 	shutdowns   i64
 	next_worker i64
 	flushes     i64 // .flushed deliveries
+	flushes_was i64 // how many there were at the last .closed
 	nested      i64 // of them, inside another call for the connection
 	echoes      i64 // lines the ConnHandler answered with `echo:`
 	park_runs   i64 // runs of the `park` continuation
@@ -212,6 +213,7 @@ fn cp_reset() {
 	stdatomic.store_i64(&c.next_worker, 0)
 	stdatomic.store_i64(&c.echoes, 0)
 	stdatomic.store_i64(&c.flushes, 0)
+	stdatomic.store_i64(&c.flushes_was, 0)
 	stdatomic.store_i64(&c.nested, 0)
 	stdatomic.store_i64(&c.park_runs, 0)
 	stdatomic.store_i64(&c.park_w, -1)
@@ -576,6 +578,7 @@ fn cp_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 		}
 		.closed {
 			cp_try_file()
+			stdatomic.store_i64(&c.flushes_was, stdatomic.load_i64(&c.flushes))
 			stdatomic.add_i64(&c.closed, 1)
 			if watch_payload != unsafe { nil } {
 				sub := unsafe { &CpSub(watch_payload) }
@@ -2485,8 +2488,8 @@ fn check_push_flushed_goes_on_after_a_fin(backend server.IOBackend, late bool) !
 	assert other.until('pong\n', 2000)
 }
 
-// A client that leaves while its .flushed is due: .closed comes, .flushed does
-// not, nor for the next connection on the fd number.
+// A client that leaves while its .flushed is due: .closed comes, and no .flushed
+// after it, nor for the next connection on the fd number.
 fn check_push_flushed_dies_with_its_connection(backend server.IOBackend) ! {
 	$if tinyc {
 		return
@@ -2505,8 +2508,8 @@ fn check_push_flushed_dies_with_its_connection(backend server.IOBackend) ! {
 	assert cp_until(&c.closed, 1, 5000) == 1
 	$if windows {
 		// The close makes room before it resets the connection: one more piece may
-		// go out, and be told, while the connection is still open.
-		before = stdatomic.load_i64(&c.flushes)
+		// go out, and be told, before .closed. None after it.
+		before = stdatomic.load_i64(&c.flushes_was)
 	}
 	mut b, _, _ := cp_sub(h.port(), '/sub')!
 	defer {
