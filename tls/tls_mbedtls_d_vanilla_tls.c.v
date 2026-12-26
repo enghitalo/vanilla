@@ -93,7 +93,9 @@ pub fn new_self_signed(opts SelfSignedOpts) !&Config {
 				return error('vtls: cannot read ${cert_path}: ${err}')
 			}
 			key := os.read_bytes(key_path) or { return error('vtls: cannot read ${key_path}: ${err}') }
-			return new_from_pem(cert, key)
+			return new_from_pem(cert, key) or {
+				return error('${err.msg()} (${cert_path}, ${key_path})')
+			}
 		}
 	}
 	if opts.sans.len == 0 {

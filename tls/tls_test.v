@@ -167,14 +167,15 @@ fn test_a_key_of_another_certificate_is_refused() {
 			os.rmdir_all(dir) or {}
 		}
 		first := new_self_signed(persist_dir: dir) or { panic('first: ${err}') }
-		os.write_file(os.join_path(dir, 'key.pem'), other.key_pem()) or { panic(err) }
+		key_path := os.join_path(dir, 'key.pem')
+		os.write_file(key_path, other.key_pem()) or { panic(err) }
 		got = ''
 		if c := new_self_signed(persist_dir: dir) {
 			c.free()
 		} else {
 			got = err.msg()
 		}
-		assert got == mismatch
+		assert got.starts_with(mismatch) && got.contains(key_path), got
 		first.free()
 		other.free()
 		cfg.free()
