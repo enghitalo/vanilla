@@ -262,7 +262,7 @@ jobs:
       - name: Takeover suite on kqueue
         shell: bash
         run: |
-          v -cc clang test tests/takeover_test.v server/takeover_darwin_test.v
+          v -cc clang test tests/takeover_test.v server/takeover_darwin_test.v tests/takeover_parks_test.v
       # #141: watch_fd_stream, and the drain that waits for a connection. #445: the
       # head of a shared fd's queue decides what it is watched for.
       - name: Waits that do not park their connection on kqueue
