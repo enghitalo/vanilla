@@ -1,4 +1,4 @@
-// vtest build: linux
+// vtest build: !windows
 // A taken-over connection whose ConnHandler parks on every small frame
 // (vanilla#498): what its client has sent meanwhile stays where it is in the
 // read buffer. Moved to the front at each park, a full buffer cost the square of
@@ -20,9 +20,11 @@ import vtest
 fn C.pipe(fds &i32) int
 fn C.close(fd int) int
 fn C.shutdown(fd int, how int) int
+fn C.clock() i64 // CPU time of the process, in us
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 
+const pk_backend = unsafe { server.IOBackend(0) } // epoll, or kqueue
 const pk_frame = 5 // a number, then a `;`
 const pk_frames = 100_000
 
@@ -105,7 +107,7 @@ fn check_parks(max_request_bytes int, step bool) ! {
 	hundred := []u8{len: 100}
 	C.vanilla_write(int(a[1]), &one, 1)
 	mut h := vtest.start(server.ServerConfig{
-		io_multiplexing: .epoll
+		io_multiplexing: pk_backend
 		workers:         1
 		handler:         pk_handler
 		limits:          server.Limits{
@@ -197,7 +199,7 @@ fn test_a_client_that_leaves_behind_a_full_buffer() ! {
 		}
 	}
 	mut h := vtest.start(server.ServerConfig{
-		io_multiplexing: .epoll
+		io_multiplexing: pk_backend
 		workers:         1
 		handler:         pk_handler
 		limits:          server.Limits{
@@ -213,6 +215,12 @@ fn test_a_client_that_leaves_behind_a_full_buffer() ! {
 	}
 	assert testkit.fd_write_all(fd, frames, 5000)
 	time.sleep(100 * time.millisecond)
+	$if macos {
+		cpu0 := C.clock()
+		time.sleep(300 * time.millisecond)
+		cpu_us := C.clock() - cpu0
+		assert cpu_us < 20_000, 'the worker spun on what it has no room for: ${cpu_us} us of CPU in 300 ms'
+	}
 	C.shutdown(fd, C.SHUT_WR)
 	srv := h.server_ref()
 	mut left := i64(1)
