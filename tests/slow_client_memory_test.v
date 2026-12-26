@@ -322,27 +322,31 @@ fn test_a_burst_of_a_client_that_reads_takes_turns() ! {
 		port := r.h.port()
 		burst := 'GET /slow HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(requests).bytes()
 		sender := spawn testkit.fd_write_all(r.fd, burst, 20_000)
+		// Returns how many requests had been answered when this client was, or -1.
 		other := spawn fn [port] () i64 {
 			time.sleep(100 * time.millisecond)
 			fd := transport.dial_tcp('127.0.0.1', port) or { return -1 }
 			testkit.fd_wait_writable(fd, 5000)
-			sw := time.new_stopwatch()
 			testkit.fd_write_all(fd, sc_get.bytes(), 5000)
 			mut got := []u8{len: 100}
 			read := sc_read(fd, mut got)
+			served := stdatomic.load_i64(&unsafe { sc }.served)
 			transport.close_fd(fd)
-			return if read == got.len { sw.elapsed().milliseconds() } else { i64(-1) }
+			return if read == got.len { served } else { i64(-1) }
 		}()
 		mut got := []u8{len: requests * sc_answer(0, 64 * 1024).len}
 		read := sc_read(r.fd, mut got)
-		waited := other.wait()
+		served := other.wait()
 		sent := sender.wait()
 		transport.close_fd(r.fd)
 		r.h.stop()
 		assert read == got.len, '${work} ms each: cut after ${read} of ${got.len} bytes'
 		assert sent
+		assert served > 0, '${work} ms each: another client got no answer'
 		// The answers that fit below the cap are one turn.
-		assert waited >= 0 && waited < 1500, '${work} ms each: another client waited ${waited} ms'
+		if requests * 64 * 1024 > core.max_pending_write_bytes {
+			assert served < requests, 'another client waited for the whole burst'
+		}
 	}
 }
 
