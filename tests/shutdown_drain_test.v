@@ -16,8 +16,7 @@
 //   * a park with an earlier deadline of its own (watch_fd_deadline, #200)
 //     holds it only until that deadline answers it (epoll: the only backend
 //     that enforces park deadlines);
-//   * a parked client that left releases its count (epoll at once; io_uring,
-//     which only notices a parked client's hangup when it resumes, then);
+//   * a parked client that left releases its count at once;
 //   * a continuation that re-parks (a multi-step chain) is waited for to the
 //     end and counted once;
 //   * a response still going out to a client that reads slowly is waited for,
@@ -420,10 +419,8 @@ fn check_shutdown_bounded_by_park_deadline(backend server.IOBackend) ! {
 
 // check_shutdown_after_parked_client_left: the client of a parked request
 // disconnects, then drain(5000). Its count must not be held until the
-// grace runs out. epoll tears the watch down when the client leaves, so the
-// count goes at once (req parks for 5 s, bound_ms is far below it). io_uring
-// arms no op on a parked client, so it learns of the hangup only when the
-// request resumes (req parks for 800 ms) and the reply finds the peer gone.
+// grace runs out: the watch is torn down when the client leaves, so the
+// count goes at once (req parks for 5 s, bound_ms is far below it).
 fn check_shutdown_after_parked_client_left(backend server.IOBackend, req []u8, bound_ms i64) ! {
 	sd_reset_parks()
 	mut h := vtest.start(sd_config(backend))!

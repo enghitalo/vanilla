@@ -408,8 +408,8 @@ const et_tstep_prefix = 'GET /tstep'.bytes()
 
 // /trej parks on the mock upstream like /tpark, then rejects its own park
 // (.close after the watch): the runtime tombstones it and closes the
-// connection. On io_uring, where a hangup tombstones nothing, that is how a
-// check gets a tombstone (#257).
+// connection. On io_uring, where a hangup has no order with the upstream's
+// answer, that is how a check is sure of a tombstone (#257).
 const et_trej_req = 'GET /trej HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const et_trej_prefix = 'GET /trej'.bytes()
 
@@ -2259,10 +2259,8 @@ fn et_await_parks(mut h vtest.Harness, barrier vtest.Group, n int, want i64) !in
 // continuation never ran), and the tombstone stayed at the upstream's head with
 // its old continuation, so it ate the next live client's reply: that client
 // was never answered. `pin` 0 leaves the fresh end at its natural number. On
-// io_uring a parked client's hangup is only seen when its request resumes, so
-// A is not tombstoned there and the step runs on the live path: the check
-// holds on both backends, but only epoll exercises the dead-mode step (the
-// io_uring twin, drain_pipelined_iou, got the same fix).
+// io_uring the hangup and the upstream's answer complete in either order, so
+// the step runs in dead mode or on the live path: the check holds for both.
 fn check_tombstone_steps_to_new_fd(backend server.IOBackend, limits server.Limits, pin int) ! {
 	path := et_uds('t231')
 	et_ch_reset()
@@ -2435,8 +2433,8 @@ fn et_open_timerfds() int {
 // mode, on the upstream's reply. It returns the barrier: a connection served
 // and kept open, whose round trips order the events, and the frames it has
 // seen. On epoll A parks (/tpark) and hangs up, and /torch makes the upstream
-// readable in the batch that sees the hangup (#231's choreography). io_uring
-// notices a hangup only when the parked request resumes, so there A rejects
+// readable in the batch that sees the hangup (#231's choreography). On io_uring
+// the two complete in either order, so there A rejects
 // its own park (/trej), which tombstones it too, and /tfire feeds the
 // upstream once the server has closed A. The barrier is opened first there:
 // opened after, it could take A's number.

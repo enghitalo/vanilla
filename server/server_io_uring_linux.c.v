@@ -109,9 +109,10 @@ const iou_stream_body_above = 1024 * 1024
 // accounting is active) and returns the connection to its pool. pool_release is
 // idempotent (clears owner), so this is safe to call more than once for the same
 // connection and the counter stays exact: the decrement is guarded by the same
-// owner!=nil check, so it fires exactly once per accepted connection. A
-// connection released while parked (it has no op in flight then, so no path
-// is expected to) gives its park count back first (iou_unpark): the release
+// owner!=nil check, so it fires exactly once per accepted connection. It must
+// have no recv and no send in flight. A connection released while parked (no
+// path is expected to, but the end of the worker) gives its park count back
+// first (iou_unpark): the release
 // resets awaiting_fd, and the count would otherwise leak into the drain. One
 // released in the middle of an upload gives back the count of its held reply.
 @[inline]
@@ -262,7 +263,8 @@ fn maybe_pin_worker(cpu int) {
 // The single io_uring_submit_and_wait at the top of the worker loop flushes
 // everything queued during the previous drain. Each connection has exactly one
 // op in flight at a time (recv → send → recv …), so its buffers are never
-// touched by two operations concurrently.
+// touched by two operations concurrently. (A parked connection may be written to
+// while it sends, and has a buffer for each: server_io_uring_stream_linux.c.v.)
 
 // iou_conn_ids is where every io_uring worker of every server in the process
 // takes its connection identities (core.EventLoop.conn_id), a block at a time:
@@ -452,9 +454,12 @@ fn handle_io_uring_read(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env IouE
 	env.cur_conn = conn
 	iou_drain_requests(mut env, mut *conn, limits)
 	if conn.awaiting_fd >= 0 {
-		// Parked: hold every buffered response and arm NO client op — the op_poll
-		// completion on awaiting_fd resumes this connection (iou_finish_resume
-		// then flushes / re-arms). See the runtime module comment for the invariant.
+		// Parked: send what is answered, and arm no recv — the op_poll completion
+		// on awaiting_fd resumes this connection (iou_finish_resume then flushes /
+		// re-arms). See the runtime module comment for the invariant.
+		if conn.response_buffer.len > 0 {
+			iou_send_parked(mut env, mut *conn, limits, active_conns)
+		}
 		return
 	}
 	req_cap := if limits.max_request_bytes > 0 {
@@ -604,17 +609,15 @@ fn handle_io_uring_write(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 		conn.response_buffer.clear() // len = 0, capacity kept for the next batch
 	}
 	conn.bytes_sent = 0
-	// Requests pipelined BEHIND a parked/answered one may still sit in read_buf
-	// (the resume drained before flushing, but a burst that parked during THIS
-	// send's completion re-drain can leave more). Drain them now instead of
-	// arming a recv that would wait for bytes that never come.
-	if conn.awaiting_fd >= 0 {
-		return
-	}
+	// Requests pipelined behind an answered one may still sit in read_buf. Drain
+	// them now instead of arming a recv that would wait for bytes that never come.
 	if conn.read_buf.len > 0 {
 		env.cur_conn = conn
 		iou_drain_requests(mut env, mut *conn, limits)
 		if conn.awaiting_fd >= 0 {
+			if conn.response_buffer.len > 0 {
+				iou_send_parked(mut env, mut *conn, limits, active_conns)
+			}
 			return
 		}
 		if conn.send_buf != unsafe { nil } || conn.response_buffer.len > conn.bytes_sent {
@@ -649,6 +652,9 @@ fn dispatch_io_uring_cqe(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 		io_uring.op_poll {
 			// A watched external fd became ready: resume the parked continuation(s).
 			handle_io_uring_poll(cqe, mut env, limits, active_conns)
+		}
+		io_uring.op_parked_write {
+			handle_io_uring_parked_write(cqe, mut env, limits, active_conns)
 		}
 		io_uring.op_hangup {
 			handle_io_uring_hangup(cqe, mut env, limits, active_conns)

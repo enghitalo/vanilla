@@ -36,8 +36,7 @@
 //     as often as it watches again, and its fd is closed once it is done;
 //   - one fd that every worker watches reports to every one of them.
 //
-// io_uring runs them too, but the one of a piece sent at once: there it is held
-// until the park ends.
+// io_uring runs them too.
 //
 // The raw-socket checks read until the server closes, with no deadline of
 // their own, like the rest of the suite: a hang is a failure, and the CI
@@ -1776,6 +1775,15 @@ fn test_iocp_no_fd_keeps_the_first_watch() ! {
 
 // --- io_uring (Linux) --------------------------------------------------------
 // Self-skipping where io_uring_setup is blocked or VANILLA_NO_IOURING is set.
+
+fn test_iouring_stream_as_you_go() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_stream_as_you_go(.io_uring)!
+	}
+}
 
 fn test_iouring_queued_head_whose_step_was_refused() ! {
 	$if linux {
