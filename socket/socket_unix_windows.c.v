@@ -67,6 +67,7 @@ pub fn create_unix_server_socket(path string) !int {
 	if server_fd < 0 {
 		return wsa_unix_error(-1, 'socket', path)
 	}
+	no_inherit(server_fd)
 	unlink_socket_path(path)
 	println('[socket] Binding to unix:${path}')
 	if C.bind(server_fd, voidptr(&addr), sizeof(UnixAddr)) == socket_error {
