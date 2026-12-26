@@ -1,0 +1,20 @@
+name: diag windows hang-up
+on:
+  push:
+    branches: [ 'diag/**' ]
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: vlang/setup-v@v1.7
+        with:
+          version-file: .v-version
+          clean: false
+      - shell: bash
+        run: |
+          rm -rf vlang || true
+          v -cc gcc -run-only 'test_diag_*' -o diag.exe tests/diag_hang_up_test.v
+          ./diag.exe 2>&1 | grep 'DIAG\|assert\|Message' || true
+          ./diag.exe 2>&1 | grep 'DIAG\|assert\|Message' || true
