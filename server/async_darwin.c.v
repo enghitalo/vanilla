@@ -66,13 +66,15 @@ const kq_max_events = 1024
 // closed connection's buffers go to the next one (KqWorker.free_conns).
 const kq_read_buf_cap = 8 * 1024
 const kq_write_buf_cap = 16 * 1024
-// The largest write buffer a closed connection leaves to the pool
-// (close_conn); a larger one is freed, and the state gets one of the first
-// capacity. A write buffer has no ceiling of its own (the read buffer's is
-// Limits.max_request_bytes): it holds whatever a handler appended, and a file
-// region of any size once a request is pipelined behind it, or 8 MiB of one
-// at a takeover (kq_materialise_file). Kept, the next connection on that
-// state would carry it for its life.
+// The largest buffers a closed connection leaves to the pool (close_conn); a
+// larger one is freed, and the state gets one of the first capacity. Kept, the
+// next connection on that state would carry it for its life, and the pool for the
+// life of the process (vanilla#296). To make one again is what a short connection
+// pays for, so most requests fit in what stays. A read buffer grows up to
+// Limits.max_request_bytes. A write buffer has no ceiling of its own: it holds
+// whatever a handler appended, and a file region of any size once a request is
+// pipelined behind it, or 8 MiB of one at a takeover (kq_materialise_file).
+const kq_read_buf_keep = 64 * 1024
 const kq_write_buf_keep = 1024 * 1024
 // A request whose Content-Length takes it above this is streamed: answered
 // from its head while its body is read and dropped (start_body_drain).
@@ -100,9 +102,10 @@ const kq_watch_dead_wait = -5
 struct KqConn {
 mut:
 	read_buf          []u8
+	read_at           int // on a taken-over connection that is parked: where the bytes its ConnHandler has not consumed yet start in read_buf (drain_takeover); 0 otherwise
 	write_buf         []u8
 	write_off         int
-	http_end          int // on a taken-over connection: where in write_buf what HTTP/1.1 appended ends, the upgrade response's file region included (take_takeover, kq_takeover_file); 0: not taken over, or the buffer drained since
+	http_end          int // where in write_buf what came before the current owner's bytes ends (kq_pending_own). On a taken-over connection: what HTTP/1.1 appended, the upgrade response's file region included (take_takeover, kq_takeover_file). With a parked request: the responses before its own (drain_requests). 0: neither, or the buffer drained since
 	read_deadline     u64 // monotonic ns; >0 while waiting on a request: from accept for the first, from its first byte for a later one, or an idle deadline (see idle)
 	write_deadline    u64 // monotonic ns; >0 while a batch is pending
 	file_off          i64 // the file region still to send after write_buf (core.queue_file, sendfile_darwin.c.v): where it starts,
@@ -116,7 +119,7 @@ mut:
 	sent_100          bool
 	idle              bool // read_deadline is an idle deadline (nothing of a request has arrived yet): the first byte clears it, expiry closes silently
 	eof               bool // the peer's EOF was read, and the connection stays open for what is still owed
-	read_off          bool // EVFILT_READ is disabled: after the peer's EOF (it would report that EOF on every wait), or with a full buffer behind a parked request
+	read_off          bool // EVFILT_READ is disabled: after the peer's EOF (it would report that EOF on every wait), or with a full buffer behind a parked request (on a taken-over connection it reports arrivals only: read_arrivals)
 	write_armed       bool // a one-shot EVFILT_WRITE is registered for this connection
 	// The conn-mode seam (takeover_darwin.c.v): nil, HTTP/1.1 serves the
 	// connection; set by a handler's core.queue_takeover, every burst goes to
@@ -147,7 +150,7 @@ mut:
 	// One of them was on a fd the app closed: the connection closes at the end
 	// of this loop iteration (strand_wait).
 	stranded bool
-	held     bool // an interim 100 Continue waits for the file region to be out (file_first)
+	held     bool // what the client sent waits for what it is owed to be out (out_first)
 	// TLS only (tls_darwin.c.v). tls: how the connection's bytes move
 	// (kq_tls_plain for plain HTTP). tls_pend: the length a write that stopped
 	// midway must be retried with (kq_tls_send). sess: the Mbed TLS session.
@@ -420,7 +423,7 @@ fn process_kqueue_worker(kq int, handler core.Handler, make_state fn () voidptr,
 				w.on_readable_parked(fd, mut cs, failed)
 			} else if cs.close_after_flush {
 				w.discard_while_closing(fd, mut cs)
-			} else {
+			} else if !cs.held { // held earlier in this batch: what came waits in the socket
 				w.serve(fd, mut cs, failed)
 			}
 		}
@@ -493,16 +496,8 @@ fn (mut w KqWorker) conn_for(fd int) &KqConn {
 		w.free_conns.pop()
 	} else {
 		&KqConn{
-			read_buf:  []u8{len: 0, cap: if w.tls_cfg == unsafe { nil } {
-				kq_read_buf_cap
-			} else {
-				kq_tls_read_buf_cap
-			}}
-			write_buf: []u8{len: 0, cap: if w.tls_cfg == unsafe { nil } {
-				kq_write_buf_cap
-			} else {
-				kq_tls_write_buf_cap
-			}}
+			read_buf:  kq_conn_buf(w.read_buf_cap())
+			write_buf: kq_conn_buf(w.write_buf_cap())
 		}
 	}
 	if w.tls_cfg != unsafe { nil } {
@@ -570,17 +565,15 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	}
 	socket.close_socket(fd) // takes its filters out of the kqueue
 	// Reuse instead of free: every field a fresh KqConn would have is reset
-	// here, and the buffers keep their capacity for the next connection (the
-	// write buffer up to kq_write_buf_keep).
+	// here, and the buffers keep their capacity for the next connection, up to
+	// kq_read_buf_keep and kq_write_buf_keep.
 	unsafe {
 		cs.read_buf.len = 0
 		cs.write_buf.len = 0
 	}
-	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, if w.tls_cfg == unsafe { nil } {
-		kq_write_buf_cap
-	} else {
-		kq_tls_write_buf_cap
-	})
+	cs.read_at = 0
+	kq_trim_buf(mut cs.read_buf, kq_read_buf_keep, w.read_buf_cap())
+	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, w.write_buf_cap())
 	cs.write_off = 0
 	cs.http_end = 0
 	cs.read_deadline = 0
@@ -604,14 +597,38 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	w.free_conns << cs
 }
 
+// read_buf_cap and write_buf_cap are the first capacity of a connection's
+// buffers.
+@[inline]
+fn (w &KqWorker) read_buf_cap() int {
+	return if w.tls_cfg == unsafe { nil } { kq_read_buf_cap } else { kq_tls_read_buf_cap }
+}
+
+@[inline]
+fn (w &KqWorker) write_buf_cap() int {
+	return if w.tls_cfg == unsafe { nil } { kq_write_buf_cap } else { kq_tls_write_buf_cap }
+}
+
 // kq_trim_buf replaces a buffer whose capacity grew past `keep` with an
 // empty one of capacity `fresh`, and frees the old one.
 @[inline]
 fn kq_trim_buf(mut buf []u8, keep int, fresh int) {
 	if buf.cap > keep {
 		unsafe { buf.free() }
-		buf = []u8{len: 0, cap: fresh}
+		buf = kq_conn_buf(fresh)
 	}
+}
+
+// kq_conn_buf is an empty buffer of a connection. As it grows it frees the block
+// it had (.noslices), which V otherwise leaves to the garbage collector: without
+// one, each connection that outgrows a trimmed buffer would leak that block.
+@[inline]
+fn kq_conn_buf(size int) []u8 {
+	mut buf := []u8{len: 0, cap: size}
+	$if !gcboehm ? {
+		unsafe { buf.flags.set(.noslices) }
+	}
+	return buf
 }
 
 // is_dead reports whether a table slot holds the mark of a connection closed
@@ -639,7 +656,8 @@ fn (mut w KqWorker) close_drained(fd int, mut cs KqConn) {
 // kq_buf_view is a non-owning window on buf: the request a handler is given,
 // without the bookkeeping of a V slice (buf[a..b] marks the source buffer on
 // every call). The epoll backend's buf_view has the rationale
-// (server/backend_epoll/conn_state_linux.c.v).
+// (server/backend_epoll/conn_state_linux.c.v). It does not own the block, so an
+// append to a copy of it must not free that (.noslices).
 @[inline]
 fn kq_buf_view(buf []u8, start int, length int) []u8 {
 	mut v := unsafe { buf }
@@ -647,21 +665,42 @@ fn kq_buf_view(buf []u8, start int, length int) []u8 {
 		v.data = &u8(buf.data) + start
 		v.len = length
 		v.cap = length
-		v.flags.clear(.managed)
+		v.flags.clear(.managed | .noslices)
 	}
 	return v
 }
 
 // read_filter enables or disables a connection's EVFILT_READ. It stays
 // registered either way: disabled, it reports nothing, and what arrives
-// meanwhile is reported once it is enabled again.
+// meanwhile is reported once it is enabled again. On a taken-over connection it
+// may be read_arrivals' registration, which is replaced.
 fn (mut w KqWorker) read_filter(fd int, mut cs KqConn, on bool) {
+	if on && cs.takeover != unsafe { nil } {
+		kqueue.change_fd_in_kqueue(w.kq, fd, kqueue.evfilt_read, kqueue.ev_delete, unsafe { nil })
+		kqueue.change_fd_in_kqueue(w.kq, fd, kqueue.evfilt_read, kqueue.ev_add, unsafe { nil })
+		cs.read_off = false
+		return
+	}
 	kqueue.change_fd_in_kqueue(w.kq, fd, kqueue.evfilt_read, if on {
 		kqueue.ev_enable
 	} else {
 		kqueue.ev_disable
 	}, unsafe { nil })
 	cs.read_off = !on
+}
+
+// read_arrivals has EVFILT_READ report each arrival once (EV_CLEAR), not what is
+// unread on every wait: for a taken-over connection that is parked with a full
+// buffer. There is no room for more, but the end of the stream must still be seen.
+// A new registration: EV_ADD does not make the one that is there an EV_CLEAR one.
+fn (mut w KqWorker) read_arrivals(fd int, mut cs KqConn) {
+	if cs.read_off {
+		return // it does
+	}
+	kqueue.change_fd_in_kqueue(w.kq, fd, kqueue.evfilt_read, kqueue.ev_delete, unsafe { nil })
+	kqueue.change_fd_in_kqueue(w.kq, fd, kqueue.evfilt_read, kqueue.ev_add | kqueue.ev_clear,
+		unsafe { nil })
+	cs.read_off = true
 }
 
 // park sets the fd cs waits on (-1: none) and keeps the in-flight count in
@@ -723,12 +762,34 @@ fn (mut w KqWorker) begin_close(fd int, mut cs KqConn) {
 	unsafe {
 		cs.read_buf.len = 0
 	}
+	cs.read_at = 0
 	if cs.read_deadline != 0 {
 		cs.read_deadline = 0
 		cs.idle = false
 		w.parked--
 	}
 	cs.close_after_flush = true
+}
+
+// cut_upload ends a connection whose client ended its side in the middle of a
+// streamed body. That request cannot complete: its held answer is dropped, with
+// the file region it may have handed off (an earlier one was out before the upload
+// was answered, start_body_drain). The answers before it are still owed (RFC 9112
+// section 9.6). Returns false when they are out: nothing is left to wait for.
+@[noinline]
+fn (mut w KqWorker) cut_upload(fd int, mut cs KqConn) bool {
+	if cs.write_off >= cs.drain_off {
+		return false
+	}
+	unsafe {
+		cs.write_buf.len = cs.drain_off
+	}
+	cs.file_fd = -1
+	cs.file_remaining = 0
+	cs.body_drain = 0
+	w.begin_close(fd, mut cs)
+	cs.eof = true
+	return true
 }
 
 // arm_idle starts the keep-alive idle clock at a request boundary: the
@@ -781,6 +842,9 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 			if dn < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
 				break
 			}
+			if dn == 0 && w.cut_upload(fd, mut cs) {
+				break
+			}
 			if dn <= 0 {
 				w.close_conn(fd, mut cs)
 				return
@@ -797,15 +861,10 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				}
 				continue
 			}
-			if dn < want && plain {
-				if fin {
-					// The FIN is next: the body can never complete.
-					w.close_conn(fd, mut cs)
-					return
-				}
-				break
+			if dn < want && plain && !fin {
+				break // the socket is empty
 			}
-			continue
+			continue // or the FIN is next, and is read as 0 above
 		}
 		if cs.takeover != unsafe { nil } && cs.read_buf.len == cs.read_buf.cap
 			&& !w.grow_takeover_buf(fd, mut cs) {
@@ -817,6 +876,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				match w.start_body_drain(fd, mut cs, target) {
 					1 { continue } // draining started; keep consuming the body
 					2 { w.begin_close(fd, mut cs) }
+					3 { return } // held
 					else {}
 				}
 
@@ -854,6 +914,12 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				w.parked--
 			}
 			if !w.dispatch(fd, mut cs) {
+				if cs.held {
+					// on_writable serves the rest. A FIN that came with it must not
+					// close the connection if that parks (end_burst).
+					cs.eof = n < spare && fin
+					return
+				}
 				break // closing: nothing behind it is answered
 			}
 		}
@@ -898,8 +964,14 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				// A file region still owed to an earlier response goes out
 				// first: the 100 must not land inside its body. Held, the 100
 				// comes once the file is out (on_writable).
-				if cs.file_remaining > 0 && !w.file_first(fd, mut cs) {
-					return
+				if cs.file_remaining > 0 {
+					out := w.out_first(fd, mut cs)
+					if out < 0 {
+						w.close_conn(fd, mut cs)
+					}
+					if out <= 0 {
+						return
+					}
 				}
 				cs.write_buf << response.status_100_continue_response
 				cs.sent_100 = true
@@ -912,8 +984,9 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 // dispatch answers the complete requests buffered in read_buf
 // (drain_requests) and keeps the per-request state in step; a taken-over
 // connection's bytes go to its ConnHandler instead (drain_takeover). Returns false
-// when the connection is now closing (begin_close): a framing error, a
-// .close, a flood, or a request past Limits.max_request_bytes.
+// when nothing more is served now: the connection is closing (begin_close), for a
+// framing error, a .close, or a request past Limits.max_request_bytes;
+// or it is held (out_first).
 @[direct_array_access]
 fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 	if cs.takeover != unsafe { nil } {
@@ -921,7 +994,9 @@ fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 	}
 	buffered := cs.read_buf.len
 	if !w.drain_requests(fd, mut cs) {
-		w.begin_close(fd, mut cs)
+		if !cs.held {
+			w.begin_close(fd, mut cs)
+		}
 		return false
 	}
 	if cs.read_buf.len < buffered {
@@ -942,9 +1017,12 @@ fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 		return w.drain_takeover(fd, mut cs)
 	}
 	if cs.read_buf.len > w.req_cap {
-		// The 413 follows a file region still owed to an earlier response;
-		// after a short read of it, only what is there goes out.
-		if cs.file_remaining <= 0 || kq_materialise_file(mut cs) {
+		// The 413 follows a file region still owed to an earlier response.
+		out := if cs.file_remaining > 0 { w.file_ahead(fd, mut cs) } else { 1 }
+		if out == 0 {
+			return false // held
+		}
+		if out > 0 {
 			cs.write_buf << response.status_413_response
 		}
 		w.begin_close(fd, mut cs)
@@ -956,8 +1034,9 @@ fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 // drain_requests answers every complete buffered request into write_buf, in
 // order, until one parks: the requests behind a parked one wait for its
 // continuation. Returns false if the connection must close once what was
-// appended is out (a framing error, .close, a flood, or a .suspend that armed
-// no watch, which nothing would ever resume).
+// appended is out (a framing error, .close, or a .suspend that armed no watch,
+// which nothing would ever resume), or if the next request waits for what the
+// client is owed (KqConn.held).
 @[direct_array_access]
 fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 	mut pos := 0
@@ -972,13 +1051,19 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		if total == -1 {
 			break // incomplete — wait for more bytes
 		}
-		// A file region an earlier request queued goes out, as bytes, ahead of
-		// anything appended from here on: this request's response, or the
-		// error that ends the batch. After a short read, what is there goes
-		// out, then the close.
-		if cs.file_remaining > 0 && !kq_materialise_file(mut cs) {
-			alive = false
-			pos = cs.read_buf.len
+		// A file region an earlier request queued goes ahead of anything appended
+		// from here on: this request's response, or the error that ends the batch.
+		// A large one goes out first, and the batch waits for it (#410).
+		if cs.file_remaining > 0 && w.file_ahead(fd, mut cs) <= 0 {
+			alive = false // held, or closing
+			break
+		}
+		// A client that sends more requests than it reads answers would grow
+		// write_buf without bound. It may well be reading, so it is not cut: the
+		// batch waits until all of that is out (#512).
+		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes
+			&& w.out_first(fd, mut cs) <= 0 {
+			alive = false // held, or closing
 			break
 		}
 		if total < -1 {
@@ -993,6 +1078,7 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 			break
 		}
 		req := kq_buf_view(cs.read_buf, pos, total)
+		own := cs.write_buf.len
 		event_loop.last_watched = -1
 		step := call_handler(w.handler, req, mut cs.write_buf, fd, w.state, mut event_loop)
 		pos += total
@@ -1003,6 +1089,7 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		w.take_takeover(mut cs, step)
 		if step == .suspend {
 			if armed >= 0 {
+				cs.http_end = own
 				w.park(mut cs, armed) // the leftover stays buffered for the resume
 			} else {
 				alive = false
@@ -1027,10 +1114,6 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 			alive = kq_takeover_file(mut cs)
 			break
 		}
-		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
-			alive = false // peer pipelines without reading responses
-			break
-		}
 	}
 	file_gate_end(cs)
 	if pos > 0 {
@@ -1048,7 +1131,8 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 // start_body_drain is the streamed large-body path (drain-then-respond),
 // mirroring the epoll and poll backends: answer from the complete HEAD, hold
 // the response, discard the body as it arrives. Returns 1 drained/started,
-// 2 must-close, 0 head incomplete (grow + recv more). A streamed head cannot
+// 2 must-close, 0 head incomplete (grow + recv more), 3 not now: it waits for
+// what the client is owed (KqConn.held). A streamed head cannot
 // park or hand its connection over: a handler that does not answer .done, or
 // that queued a takeover, gets a 400, and its watch goes.
 fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
@@ -1057,11 +1141,15 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 		return 0
 	}
 	content_length := total - head_len
-	// A file region an earlier response still owes goes out, as bytes, ahead
-	// of anything appended below (as in drain_requests), which also keeps
-	// drain_off the start of this request's own output.
-	if cs.file_remaining > 0 && !kq_materialise_file(mut cs) {
-		return 2
+	// A client that uploads and does not read would pile up an answer per upload
+	// (#506). With a file region, or more than the pending-write cap, still to go
+	// out, the upload waits for all of it, unread and unanswered, as any request
+	// does (drain_requests).
+	if cs.file_remaining > 0 || cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
+		out := w.out_first(fd, mut cs)
+		if out <= 0 {
+			return if out < 0 { 2 } else { 3 }
+		}
 	}
 	if w.limits.max_body_bytes > 0 && content_length > w.limits.max_body_bytes {
 		cs.write_buf << response.status_413_response
@@ -1136,10 +1224,8 @@ fn (mut w KqWorker) flush(fd int, mut cs KqConn) int {
 				}
 				cs.write_armed = true
 			}
-			if w.limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
-				cs.write_deadline = w.now + u64(w.limits.write_timeout_ms) * 1_000_000
-				w.parked++
-			}
+			w.arm_write_deadline(mut cs)
+			drop_sent(mut cs)
 			return 0
 		}
 		return -1
@@ -1159,6 +1245,47 @@ fn (mut w KqWorker) flush(fd int, mut cs KqConn) int {
 		w.parked--
 	}
 	return 1
+}
+
+// arm_write_deadline gives a client Limits.write_timeout_ms to take what waits,
+// once: it runs until all of it is out. From now, not from w.now, which is older by
+// what the handlers of this batch took: the client had nothing to read yet.
+@[inline]
+fn (mut w KqWorker) arm_write_deadline(mut cs KqConn) {
+	if w.limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
+		cs.write_deadline = time.sys_mono_now() + u64(w.limits.write_timeout_ms) * 1_000_000
+		w.parked++
+	}
+}
+
+// drop_sent moves the bytes that wait in write_buf to its front, over the sent
+// ones (flush, at a full socket): the epoll worker's drop_sent, which has the
+// reasons (#479). Only past core.max_pending_write_bytes, with at least as much
+// sent as waits, and no more than that cap waiting. A larger rest stays where it
+// is: no next request is answered behind it (out_first), and what a parked one
+// may still add is bounded (resume).
+@[inline]
+fn drop_sent(mut cs KqConn) {
+	waits := cs.write_buf.len - cs.write_off
+	if cs.write_buf.len > core.max_pending_write_bytes && cs.write_off >= waits
+		&& waits <= core.max_pending_write_bytes {
+		move_unsent(mut cs)
+	}
+}
+
+// move_unsent is drop_sent's move. Every place in write_buf that KqConn keeps
+// moves too; one among the sent bytes becomes the start. A write that TLS has to
+// retry may come from another address (kq_tls_send: only the length counts).
+@[noinline]
+fn move_unsent(mut cs KqConn) {
+	sent := cs.write_off
+	unsafe {
+		C.vanilla_memmove(cs.write_buf.data, &u8(cs.write_buf.data) + sent, u64(cs.write_buf.len - sent))
+		cs.write_buf.len -= sent
+	}
+	cs.write_off = 0
+	cs.http_end = int_max(cs.http_end - sent, 0)
+	cs.drain_off = int_max(cs.drain_off - sent, 0)
 }
 
 // end_burst ends a pass over a connection: it sends what the pass appended,
@@ -1205,6 +1332,14 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 	cs.write_armed = false // one-shot: it is gone
 	if cs.body_drain > 0 {
 		// Drain-then-respond gate: never emit a held head-response mid-body.
+		// There is room, so what is still to go out waits for the body, not for
+		// the client: no write deadline until the flush behind the body. macOS
+		// often makes room for a client that reads nothing too. One that then
+		// stops its upload is Limits.read_timeout_ms's to close.
+		if cs.write_deadline != 0 {
+			cs.write_deadline = 0
+			w.parked--
+		}
 		return
 	}
 	if cs.write_off < cs.write_buf.len || cs.file_remaining > 0 {
@@ -1221,14 +1356,19 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 		w.queue_flushed(fd, mut cs)
 	}
 	if cs.held {
-		// The file that held the connection is out (file_first): serve what
-		// waited behind it, the 100 Continue it owes, as if the client had
-		// spoken. No event reports bytes already read.
+		// What held the connection is out (out_first): serve what waited behind
+		// it, buffered or not (requests, an upload, the 100 Continue it owes), as
+		// if the client had spoken. No event reports bytes already read.
 		cs.held = false
-		if !cs.close_after_flush {
+		w.read_filter(fd, mut cs, true)
+		stdatomic.add_i64(&w.inflight.n, 1) // for the drain, as in serve
+		if w.dispatch(fd, mut cs) && cs.awaiting_fd < 0 {
 			w.serve(fd, mut cs, failed)
-			return
+		} else if !cs.held {
+			w.end_burst(fd, mut cs)
 		}
+		stdatomic.add_i64(&w.inflight.n, -1)
+		return
 	}
 	if cs.awaiting_fd >= 0 {
 		if cs.awaiting_fd == fd && w.watches[fd].writable {
@@ -1260,18 +1400,42 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 //     (a response or an answer not yet sent, the rest of a file region) is
 //     cut, not flushed first. The same on the epoll worker;
 //   • a buffer as large as a request may be: the rest waits in the socket
-//     until the park ends (resume).
+//     until the park ends (resume). Not the end of the stream on a taken-over
+//     connection: what came before it is read and dropped, and it closes.
+// The bytes that a ConnHandler consumed before the park (KqConn.read_at) give
+// their room back once they are half of a full buffer: what moves then is no
+// more than was consumed (#498).
 @[direct_array_access]
 fn (mut w KqWorker) on_readable_parked(fd int, mut cs KqConn, peer_eof bool) {
 	if cs.awaiting_fd == fd && !w.watches[fd].writable {
 		w.resume(fd, mut cs, fd, peer_eof)
 		return
 	}
+	if peer_eof && cs.tls != kq_tls_plain {
+		// The session answers "drained" after a short read, whatever is behind
+		// it, and an event of read_arrivals does not come again.
+		cs.sess.mark_fin()
+	}
 	for {
+		if cs.read_buf.len == cs.read_buf.cap && cs.read_at >= cs.read_buf.len - cs.read_at {
+			kq_drop_consumed(mut cs, cs.read_at)
+			cs.read_at = 0
+		}
 		if cs.read_buf.len == cs.read_buf.cap {
 			if cs.read_buf.len >= w.req_cap {
-				w.read_filter(fd, mut cs, false)
-				return
+				if cs.takeover == unsafe { nil } {
+					w.read_filter(fd, mut cs, false)
+					return
+				}
+				if !peer_eof {
+					w.read_arrivals(fd, mut cs)
+					return
+				}
+				unsafe {
+					cs.read_buf.len = 0
+				}
+				cs.read_at = 0
+				continue
 			}
 			unsafe { cs.read_buf.grow_cap(cs.read_buf.cap) }
 		}
@@ -1337,7 +1501,8 @@ fn (mut w KqWorker) discard_while_closing(fd int, mut cs KqConn) {
 // it (watch_queue_darwin.c.v). last_watched stays -1 when nothing was armed:
 //   • a fd kqueue refuses (a fd below 0 is no watch at all: last_watched
 //     keeps the call's earlier watch, which stays as it was);
-//   • a tombstone's run watching a number that is a connection's;
+//   • a watch on a connection's socket that is not its own request's: another
+//     connection's, a clientless one, a tombstone's run (vanilla#510);
 //   • the caller's own number once its connection is closed (a wake fn whose
 //     earlier watch closed it, deliver_wake).
 // A watch on the client's own socket uses the connection's own filters. A
@@ -1413,6 +1578,9 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 		w.register_orphan_watch(mut ev, ext_fd, writable, cont, udata)
 		w.orphan_refused = ev.last_watched < 0
 		return
+	}
+	if w.is_conn(ext_fd) {
+		return // a client's socket, and not of this call's request (above)
 	}
 	// The slot's value for this caller: its connection, or a clientless watch.
 	slot_client := if client_fd < 0 { kq_watch_background } else { client_fd }
@@ -1675,6 +1843,7 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	w.run_src = -1
 	core.set_queue_file_allowed(true)
 	mut armed := event_loop.last_watched
+	http := cs.takeover == unsafe { nil }
 	w.take_takeover(mut cs, step) // an upgrade whose handler parked first
 	if armed < 0 && step == .suspend && !w.watch_tried
 		&& w.stays_head(ext_fd, fd, timed_out, ready_err) {
@@ -1697,8 +1866,9 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	}
 	if step == .suspend && armed >= 0 {
 		w.park(mut cs, armed)
-		// A parked request that keeps appending to a client that does not
-		// read is cut off like a pipelining flood.
+		// A parked request that has itself appended more than its client takes
+		// is cut off: nothing holds it, as a next request is held. With the
+		// responses before it, up to twice the cap may be unsent.
 		if w.end_burst(fd, mut cs) && kq_pending_own(cs) > core.max_pending_write_bytes {
 			w.close_conn(fd, mut cs)
 		}
@@ -1710,7 +1880,9 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	if step != .done {
 		w.begin_close(fd, mut cs)
 	} else if !w.dispatch(fd, mut cs) {
-		// closing
+		if cs.held {
+			return
+		}
 	} else if cs.awaiting_fd < 0 {
 		if cs.eof {
 			// The peer half-closed while this request was parked: everything
@@ -1720,6 +1892,10 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 			// A full buffer had EVFILT_READ switched off (on_readable_parked).
 			w.read_filter(fd, mut cs, true)
 		}
+	} else if http && cs.takeover != unsafe { nil } && cs.read_off && !cs.eof {
+		// Switched off for HTTP, and its first frame parked: it is read on, as
+		// a taken-over connection is.
+		w.read_filter(fd, mut cs, true)
 	}
 	if cs.tls != kq_tls_plain && cs.awaiting_fd < 0 && !cs.close_after_flush {
 		// Reading resumes: what the session took in before the park raises no

@@ -7,9 +7,10 @@
 //     (the slot is the thread's, not the connection's): kept on .done and
 //     .close, dropped on .suspend and for a streamed head the worker rejects;
 //   • nothing is appended while a region is pending. What must follow it (the
-//     next pipelined response, an error response) has it read into the write
-//     buffer first (kq_materialise_file); an interim 100 Continue waits for
-//     the file instead, which then keeps sendfile(2) (file_first);
+//     next pipelined response, an error response, an interim 100 Continue) waits
+//     until the region is out, and the connection is not read meanwhile
+//     (out_first): the region keeps sendfile(2), and none of it is buffered.
+//     Small regions are read in instead, for the batch to stay one (file_ahead);
 //   • a watch continuation cannot queue a file: nothing takes the slot after
 //     one, so the gate is closed around it (core.set_queue_file_allowed).
 //     Every call that is not a core.Handler call has the same: a ConnHandler
@@ -93,9 +94,15 @@ fn kq_take_file(mut cs KqConn, keep bool) {
 	}
 }
 
+// The most that waits in write_buf for a batch of responses with files in it to
+// go out in one send (file_ahead). Up to this, reading a file in costs no more than
+// a sendfile(2) of its own; the pool keeps a buffer of this size too.
+const kq_file_batch = kq_write_buf_keep
+
 // kq_materialise_file reads the connection's pending file region into
-// write_buf (core.append_file_region) and clears it, for when its bytes must
-// go out ahead of something about to be appended. Returns false on a short
+// write_buf (core.append_file_region) and clears it, for a connection that is
+// taken over (kq_takeover_file), or for the next response of a batch
+// (file_ahead). Returns false on a short
 // read (the file shrank after queue_file, or the read failed): the
 // Content-Length already in write_buf then promises bytes that do not exist,
 // and anything appended next would be read as the rest of that body, so the
@@ -106,7 +113,6 @@ fn kq_materialise_file(mut cs KqConn) bool {
 	got := core.append_file_region(mut cs.write_buf, cs.file_fd, cs.file_off, want)
 	cs.file_fd = -1
 	cs.file_remaining = 0
-	cs.held = false
 	return got == want
 }
 
@@ -135,7 +141,7 @@ fn (mut w KqWorker) send_file(fd int, mut cs KqConn) int {
 			// All of it is out, whatever rc says. Asked for exactly the room
 			// the socket has, macOS sends every byte and still answers
 			// EAGAIN: taken for a full socket, that would arm a write
-			// deadline nothing clears, and leave file_first holding the
+			// deadline nothing clears, and leave out_first holding the
 			// connection for a region that is gone.
 			break
 		}
@@ -158,40 +164,52 @@ fn (mut w KqWorker) send_file(fd int, mut cs KqConn) int {
 			}
 			cs.write_armed = true
 		}
-		if w.limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
-			cs.write_deadline = w.now + u64(w.limits.write_timeout_ms) * 1_000_000
-			w.parked++
-		}
+		w.arm_write_deadline(mut cs)
 		return 0
 	}
 	cs.file_fd = -1 // borrowed: never closed here
 	return 1
 }
 
-// file_first sends the file region an earlier response still owes, and what
-// is buffered ahead of it, before an interim 100 Continue is appended: the
-// 100 must not land inside that body, and the region keeps sendfile(2),
-// where kq_materialise_file would read all of it into write_buf. Returns
-// true when all of it is out. False when the connection was closed (an
-// error), or when the socket could not take it all: the connection is then
-// held (KqConn.held) and on_writable serves it again once the file is out.
-// The request that waits for its 100 has no read deadline meanwhile (its
-// client waits too; the file runs on write_timeout_ms).
+// file_ahead makes room behind the pending file region for the next response of a
+// batch. As long as no more than kq_file_batch waits with it, the region is read
+// into write_buf, and one send takes the whole batch; else it goes out first
+// (out_first, whose result this returns). -1 after a short read too: what is there
+// goes out, then the close.
+fn (mut w KqWorker) file_ahead(fd int, mut cs KqConn) int {
+	if cs.write_buf.len - cs.write_off + cs.file_remaining > kq_file_batch {
+		return w.out_first(fd, mut cs)
+	}
+	return if kq_materialise_file(mut cs) { 1 } else { -1 }
+}
+
+// out_first sends what the client is owed before anything is added to it:
+//   • a file region an earlier response still owes, and what is buffered ahead
+//     of it: a response, an error or an interim 100 Continue may not land inside
+//     that body, and read into write_buf the region would have no cap (#410);
+//   • more than core.max_pending_write_bytes, before the next request is
+//     answered (drain_requests, start_body_drain).
+// Returns:
+//   1  all of it is out
+//   0  the socket did not take all of it: the connection is held (KqConn.held),
+//      also with less than the cap left. A client that reads as fast as it is
+//      answered always makes some room: its burst would go on until its end, and
+//      keep the worker from every other connection. The connection is not read or
+//      served until on_writable has sent all of it. The request that waits has no
+//      read deadline meanwhile (its client waits too; what it is owed runs on
+//      write_timeout_ms)
+//  -1  a hard error: the caller must close
 @[noinline]
-fn (mut w KqWorker) file_first(fd int, mut cs KqConn) bool {
+fn (mut w KqWorker) out_first(fd int, mut cs KqConn) int {
 	sent := w.flush(fd, mut cs)
-	if sent < 0 {
-		w.close_conn(fd, mut cs)
-		return false
+	if sent != 0 {
+		return sent
 	}
-	if sent == 0 {
-		cs.held = true
-		if cs.read_deadline != 0 {
-			cs.read_deadline = 0
-			w.parked--
-		}
-		return false
+	cs.held = true
+	w.read_filter(fd, mut cs, false)
+	if cs.read_deadline != 0 {
+		cs.read_deadline = 0
+		w.parked--
 	}
-	cs.held = false
-	return true
+	return 0
 }

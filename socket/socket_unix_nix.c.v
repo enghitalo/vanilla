@@ -62,6 +62,9 @@ pub fn create_unix_server_socket(path string) !int {
 		return error('unix socket creation failed')
 	}
 	set_blocking(server_fd, false)
+	$if !linux {
+		C.fcntl(server_fd, C.F_SETFD, C.FD_CLOEXEC) // see accept_client
+	}
 	unlink_socket_path(path)
 	println('[socket] Binding to unix:${path}')
 	if C.bind(server_fd, voidptr(&addr), sizeof(C.sockaddr_un)) < 0 {
