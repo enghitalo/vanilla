@@ -424,6 +424,266 @@ fn check_idle_after_parked_write(backend server.IOBackend) ! {
 	assert c.raw.len == c.frames[0].len, '${backend}: idle close must be silent (no 408)'
 }
 
+const bb_slow_len = 1024 * 1024
+const bb_long_file_len = 12 * bb_slow_len // of a file
+const bb_slow_behind = 6 // responses: with the sockets full, some MiB wait in the worker
+
+// bb_slow_answer is the whole response to request n.
+fn bb_slow_answer(n i64) []u8 {
+	mut out := 'HTTP/1.1 200 OK\r\nContent-Length: ${bb_slow_len}\r\n\r\n'.bytes()
+	out << []u8{len: bb_slow_len, init: u8((n * 31 + index) % 251)}
+	return out
+}
+
+// bb_slow_handler answers request n with bb_slow_answer(n), and notes the most
+// bytes that it found in the write buffer.
+fn bb_slow_handler(served &core.Counter, most &core.Counter) core.Handler {
+	return fn [served, most] (req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+		if i64(res.len) > stdatomic.load_i64(&most.n) {
+			stdatomic.store_i64(&most.n, i64(res.len))
+		}
+		res << bb_slow_answer(stdatomic.load_i64(&served.n))
+		stdatomic.add_i64(&served.n, 1)
+		return .done
+	}
+}
+
+// bb_slow_dial connects with a receive window that does not grow.
+fn bb_slow_dial(port int) !int {
+	fd := transport.dial_tcp('127.0.0.1', port)!
+	window := 128 * 1024
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &window, sizeof(window))
+	if !testkit.fd_wait_writable(fd, 5000) {
+		transport.close_fd(fd)
+		return error('connect to ${port} did not complete')
+	}
+	socket.set_blocking(fd, true)
+	return fd
+}
+
+// check_slow_reader_does_not_fill_the_memory: a client that pipelines, reads all
+// the time and is always bb_slow_behind responses behind never lets the write
+// buffer get empty. It gets every byte, in order, and what it has read does not
+// stay in the worker's memory (vanilla#479).
+fn check_slow_reader_does_not_fill_the_memory(backend server.IOBackend) ! {
+	served := &core.Counter{}
+	most := &core.Counter{} // bytes that the handler found in the write buffer
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		workers:         1
+		handler:         bb_slow_handler(served, most)
+	})!
+	defer {
+		h.stop()
+	}
+	fd := bb_slow_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	assert testkit.fd_write_all(fd, bb_pipeline(bb_slow_behind), 5000)
+	mut got := []u8{len: bb_slow_answer(0).len}
+	for n in 0 .. 60 {
+		assert testkit.fd_write_all(fd, bb_req, 5000)
+		for _ in 0 .. 5000 {
+			if stdatomic.load_i64(&served.n) == n + bb_slow_behind + 1 {
+				break
+			}
+			time.sleep(time.millisecond)
+		}
+		mut at := 0
+		for at < got.len {
+			read := C.vanilla_recv(fd, unsafe { &got[at] }, u64(got.len - at), 0)
+			assert read > 0, '${backend}: cut in response ${n}, after ${at} bytes'
+			at += read
+		}
+		same := got == bb_slow_answer(n)
+		assert same, '${backend}: response ${n} is not what was sent'
+	}
+	held := stdatomic.load_i64(&most.n)
+	assert held < 2 * core.max_pending_write_bytes + bb_slow_len, '${backend}: the write buffer held ${held} bytes'
+}
+
+const bb_much_len = 4 * 1024 * 1024
+const bb_much_head = 'HTTP/1.1 200 OK\r\nContent-Length: ${bb_much_len}\r\n\r\n'
+
+// bb_uploads_start is a server that answers with bb_much_len bytes, or for a GET
+// with the bb_long_file_len bytes of file_fd.
+fn bb_uploads_start(backend server.IOBackend, served &core.Counter, most &core.Counter, file_fd int, limits core.Limits) !&vtest.Harness {
+	return vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		workers:         1
+		handler:         fn [served, most, file_fd] (req []u8, mut res []u8, _client_fd int, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
+			if req[0] == `G` {
+				res << 'HTTP/1.1 200 OK\r\nContent-Length: ${bb_long_file_len}\r\n\r\n'.bytes()
+				return if core.queue_file(file_fd, 0, bb_long_file_len) {
+					core.Step.done
+				} else {
+					core.Step.close
+				}
+			}
+			if i64(res.len) > stdatomic.load_i64(&most.n) {
+				stdatomic.store_i64(&most.n, i64(res.len))
+			}
+			res << bb_much_head.bytes()
+			unsafe { res.grow_len(bb_much_len) }
+			stdatomic.add_i64(&served.n, 1)
+			return .done
+		}
+		limits:          limits
+	})
+}
+
+// bb_send_uploads sends n uploads, one behind the other, and returns how many
+// the server took.
+fn bb_send_uploads(fd int, n int) int {
+	mut upload := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${bb_upload_body_len}\r\n\r\n'.bytes()
+	upload << []u8{len: bb_upload_body_len}
+	for i in 0 .. n {
+		if !testkit.fd_write_all(fd, upload, 20_000) {
+			return i
+		}
+	}
+	return n
+}
+
+// check_uploads_wait_for_their_client: a body that is not buffered is answered
+// before it is read. A client that uploads and reads nothing has its next upload
+// wait once more than core.max_pending_write_bytes are unsent, and is not cut: it
+// gets every answer when it reads (vanilla#506).
+fn check_uploads_wait_for_their_client(backend server.IOBackend) ! {
+	served := &core.Counter{}
+	most := &core.Counter{} // bytes that the handler found in the write buffer
+	mut h := bb_uploads_start(backend, served, most, -1, core.Limits{})!
+	defer {
+		h.stop()
+	}
+	fd := bb_slow_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	uploads := 12
+	sender := spawn bb_send_uploads(fd, uploads)
+	mut answered := i64(-1)
+	for answered < 1 || answered != stdatomic.load_i64(&served.n) {
+		answered = stdatomic.load_i64(&served.n)
+		time.sleep(300 * time.millisecond)
+	}
+	$if !windows { // whose clock() is not the processor's time
+		cpu := C.clock()
+		time.sleep(500 * time.millisecond)
+		busy := i64(C.clock() - cpu) * 1000 / C.CLOCKS_PER_SEC
+		assert busy < 250, '${backend}: the worker ran for ${busy} ms of 500 while it waited'
+	}
+	want := i64(uploads) * (bb_much_head.len + bb_much_len)
+	total := bb_read_total(fd, want)
+	sent := sender.wait()
+	assert answered < uploads, '${backend}: all ${answered} uploads were answered with nothing read'
+	assert total == want, '${backend}: cut after ${total} of ${want} bytes'
+	assert sent == uploads
+	held := stdatomic.load_i64(&most.n)
+	assert held < 2 * core.max_pending_write_bytes + bb_much_len, '${backend}: the write buffer held ${held} bytes'
+}
+
+// check_uploads_of_a_reader_are_all_answered: a client that sends and reads at
+// the same time gets every answer, though the worker gets ahead of it.
+fn check_uploads_of_a_reader_are_all_answered(backend server.IOBackend) ! {
+	mut h := bb_uploads_start(backend, &core.Counter{}, &core.Counter{}, -1, core.Limits{})!
+	defer {
+		h.stop()
+	}
+	fd := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	assert testkit.fd_wait_writable(fd, 5000)
+	socket.set_blocking(fd, true)
+	uploads := 30
+	sender := spawn bb_send_uploads(fd, uploads)
+	want := i64(uploads) * (bb_much_head.len + bb_much_len)
+	total := bb_read_total(fd, want)
+	assert total == want, '${backend}: cut after ${total} of ${want} bytes'
+	assert sender.wait() == uploads
+}
+
+// check_write_timeout_spares_a_slow_upload: answers are still going out when
+// the next upload comes. From then on the server sends nothing until that
+// body is in, so the time it takes does not count against write_timeout_ms.
+fn check_write_timeout_spares_a_slow_upload(backend server.IOBackend) ! {
+	served := &core.Counter{}
+	mut h := bb_uploads_start(backend, served, &core.Counter{}, -1, core.Limits{
+		write_timeout_ms: 1500
+	})!
+	defer {
+		h.stop()
+	}
+	fd := bb_slow_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	before := 2 // more than the kernel takes, less than the cap
+	assert bb_send_uploads(fd, before) == before
+	time.sleep(150 * time.millisecond) // for what the kernel takes to be out
+	head := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${bb_upload_body_len}\r\n\r\n'
+	first := 64 * 1024 // fills the read buffer, which starts the drain
+	assert testkit.fd_write_all(fd, head.bytes(), 5000)
+	assert testkit.fd_write_all(fd, []u8{len: first}, 5000)
+	for _ in 0 .. 5000 {
+		if stdatomic.load_i64(&served.n) == before + 1 {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	assert stdatomic.load_i64(&served.n) == before + 1
+	time.sleep(2500 * time.millisecond)
+	assert testkit.fd_write_all(fd, []u8{len: bb_upload_body_len - first}, 5000), '${backend}: closed while it uploads'
+	want := i64(before + 1) * (bb_much_head.len + bb_much_len)
+	total := bb_read_total(fd, want)
+	assert total == want, '${backend}: cut after ${total} of ${want} bytes'
+}
+
+// check_uploads_behind_a_file: the first one has the worker read the rest of the
+// file into the write buffer, which is more than the cap for the second one.
+fn check_uploads_behind_a_file(backend server.IOBackend) ! {
+	path := os.join_path(os.temp_dir(), 'vanilla_bb_big_${os.getpid()}')
+	os.write_file_array(path, []u8{len: bb_long_file_len})!
+	mut file := os.open(path)!
+	defer {
+		file.close()
+		os.rm(path) or {}
+	}
+	mut h := bb_uploads_start(backend, &core.Counter{}, &core.Counter{}, file.fd, core.Limits{})!
+	defer {
+		h.stop()
+	}
+	fd := bb_slow_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	uploads := 3
+	assert testkit.fd_write_all(fd, bb_req, 5000)
+	sender := spawn bb_send_uploads(fd, uploads)
+	time.sleep(300 * time.millisecond)
+	want := i64('HTTP/1.1 200 OK\r\nContent-Length: ${bb_long_file_len}\r\n\r\n'.len) + bb_long_file_len +
+		i64(uploads) * (bb_much_head.len + bb_much_len)
+	total := bb_read_total(fd, want)
+	assert total == want, '${backend}: cut after ${total} of ${want} bytes'
+	assert sender.wait() == uploads
+}
+
+// bb_read_total reads until it has want bytes, or the connection ends.
+fn bb_read_total(fd int, want i64) i64 {
+	mut got := []u8{len: 256 * 1024}
+	mut total := i64(0)
+	for total < want {
+		n := C.vanilla_recv(fd, got.data, u64(got.len), 0)
+		if n <= 0 {
+			break
+		}
+		total += n
+	}
+	return total
+}
+
 // check_reaped_slots_free_max_connections: the production lockout. Silent
 // connections fill max_connections; once their deadlines reap them, a new
 // connection must be SERVED, not refused at accept. One worker: io_uring
@@ -1680,6 +1940,37 @@ fn test_iocp_idle_after_parked_write() ! {
 	}
 }
 
+fn test_iocp_slow_reader_does_not_fill_the_memory() ! {
+	$if windows {
+		check_slow_reader_does_not_fill_the_memory(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_uploads_wait_for_their_client() ! {
+	$if windows {
+		check_uploads_wait_for_their_client(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_write_timeout_spares_a_slow_upload() ! {
+	$if windows {
+		check_write_timeout_spares_a_slow_upload(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_uploads_of_a_reader_are_all_answered() ! {
+	$if windows {
+		check_uploads_of_a_reader_are_all_answered(unsafe { server.IOBackend(0) })!
+	}
+}
+
+// Under tcc queue_file is refused.
+fn test_iocp_uploads_behind_a_file() ! {
+	$if windows && !tinyc {
+		check_uploads_behind_a_file(unsafe { server.IOBackend(0) })!
+	}
+}
+
 // The IOCP worker consumes core.queue_file too
 // (server/sendfile_windows.c.v).
 fn test_iocp_queue_file_cleared_after_close() ! {
@@ -1812,6 +2103,12 @@ fn test_epoll_first_byte_clears_idle() ! {
 fn test_epoll_idle_after_parked_write() ! {
 	$if linux {
 		check_idle_after_parked_write(.epoll)!
+	}
+}
+
+fn test_epoll_slow_reader_does_not_fill_the_memory() ! {
+	$if linux {
+		check_slow_reader_does_not_fill_the_memory(.epoll)!
 	}
 }
 
@@ -2006,6 +2303,38 @@ fn test_poll_idle_after_parked_write() ! {
 	$if linux {
 		$if vanilla_poll ? {
 			check_idle_after_parked_write(.poll)!
+		}
+	}
+}
+
+fn test_poll_slow_reader_does_not_fill_the_memory() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_slow_reader_does_not_fill_the_memory(.poll)!
+		}
+	}
+}
+
+fn test_poll_uploads_wait_for_their_client() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_uploads_wait_for_their_client(.poll)!
+		}
+	}
+}
+
+fn test_poll_write_timeout_spares_a_slow_upload() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_write_timeout_spares_a_slow_upload(.poll)!
+		}
+	}
+}
+
+fn test_poll_uploads_of_a_reader_are_all_answered() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_uploads_of_a_reader_are_all_answered(.poll)!
 		}
 	}
 }

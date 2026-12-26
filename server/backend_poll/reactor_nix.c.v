@@ -59,6 +59,7 @@ mut:
 	close_after_flush bool
 	sent_100          bool
 	idle              bool // read_deadline is an idle deadline (nothing of a request has arrived yet): the first byte clears it, expiry closes silently
+	held              bool // an upload waits until all that is unsent to its client is out (start_body_drain): nothing is read or served meanwhile, and POLLIN is not asked for
 	eof               bool // closing, and the peer's EOF was read: POLLIN is no longer asked for (level-triggered, it would report that EOF on every poll)
 }
 
@@ -163,6 +164,7 @@ fn (mut w WorkerState) close_conn_at(i int, active_conns &core.Counter) {
 	cs.close_after_flush = false
 	cs.sent_100 = false
 	cs.idle = false
+	cs.held = false
 	cs.eof = false
 	w.conns.delete(i)
 	w.free_conns << cs
@@ -224,6 +226,7 @@ fn flush_pending(mut w WorkerState, mut cs PollConn, limits core.Limits) int {
 				cs.write_deadline = w.now + u64(limits.write_timeout_ms) * 1_000_000
 				w.parked++
 			}
+			drop_sent(mut cs)
 			return 0
 		}
 		return -1
@@ -237,6 +240,33 @@ fn flush_pending(mut w WorkerState, mut cs PollConn, limits core.Limits) int {
 	return 1
 }
 
+// drop_sent moves the bytes that wait in write_buf to its front, over the sent
+// ones (flush_pending, at a full socket): the epoll worker's drop_sent, which has
+// the reasons (#479). Only past core.max_pending_write_bytes, with at least as
+// much sent as waits, and no more than that cap waiting: to a larger rest nothing
+// is added, since the next request waits for it (held) or ends the connection.
+@[inline]
+fn drop_sent(mut cs PollConn) {
+	waits := cs.write_buf.len - cs.write_off
+	if cs.write_buf.len > core.max_pending_write_bytes && cs.write_off >= waits
+		&& waits <= core.max_pending_write_bytes {
+		move_unsent(mut cs)
+	}
+}
+
+// move_unsent is drop_sent's move. drain_off, a place in write_buf too, moves
+// with it.
+@[noinline]
+fn move_unsent(mut cs PollConn) {
+	sent := cs.write_off
+	unsafe {
+		C.vanilla_memmove(cs.write_buf.data, &u8(cs.write_buf.data) + sent, u64(cs.write_buf.len - sent))
+		cs.write_buf.len -= sent
+	}
+	cs.write_off = 0
+	cs.drain_off = int_max(cs.drain_off - sent, 0)
+}
+
 // update_read_deadline — armed once while a request is mid-read (partial
 // bytes buffered or a body mid-drain), cleared once the read side is empty.
 // Never refreshed by progress: an accept-time or mid-request deadline keeps
@@ -244,10 +274,11 @@ fn flush_pending(mut w WorkerState, mut cs PollConn, limits core.Limits) int {
 // completed request ends it (serve_readable clears it then), so a pipelined
 // partial behind that request is re-armed here with a fresh budget. An idle
 // deadline is left alone — only the first byte of the next request clears it
-// (serve_readable).
+// (serve_readable). A held upload has none: its client waits too, and what it
+// waits for runs on the write deadline.
 @[inline]
 fn update_read_deadline(limits core.Limits, mut w WorkerState, mut cs PollConn) {
-	if cs.read_buf.len > 0 || cs.body_drain > 0 {
+	if !cs.held && (cs.read_buf.len > 0 || cs.body_drain > 0) {
 		if limits.read_timeout_ms > 0 && cs.read_deadline == 0 {
 			cs.read_deadline = w.now + u64(limits.read_timeout_ms) * 1_000_000
 			w.parked++
@@ -375,13 +406,30 @@ fn drain_requests(h core.Handler, mut cs PollConn, limits core.Limits, state voi
 // start_body_drain — the streamed large-body path (drain-then-respond),
 // mirroring the epoll backend: answer from the complete HEAD, hold the
 // response, discard the body as it arrives. Returns 1 drained/started,
-// 2 must-close, 0 head incomplete (grow + recv more).
-fn start_body_drain(h core.Handler, mut cs PollConn, limits core.Limits, state voidptr, total int) int {
+// 2 must-close, 0 head incomplete (grow + recv more), or held (PollConn.held):
+// it is called again.
+fn start_body_drain(h core.Handler, mut w WorkerState, mut cs PollConn, limits core.Limits, state voidptr, total int) int {
 	head_len := request_parser.frame_head_len(cs.read_buf)
 	if head_len <= 0 || head_len > cs.read_buf.len {
 		return 0
 	}
 	content_length := total - head_len
+	// Answered before its body is read, an upload would add its answer to all that
+	// a client which sends more of them than it reads has waiting (#506). Past the
+	// cap it is held until that is out. The client may well be reading, so it is
+	// not cut as in drain_requests.
+	if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
+		match flush_pending(mut w, mut cs, limits) {
+			0 {
+				cs.held = true
+				return 0
+			}
+			-1 {
+				return 2
+			}
+			else {}
+		}
+	}
 	if limits.max_body_bytes > 0 && content_length > limits.max_body_bytes {
 		cs.write_buf << response.status_413_response
 		return 2
@@ -411,6 +459,12 @@ fn start_body_drain(h core.Handler, mut cs PollConn, limits core.Limits, state v
 	if cs.body_drain <= 0 {
 		cs.body_drain = 0
 		cs.sent_100 = false // the whole body was buffered: complete
+	} else if cs.write_deadline != 0 {
+		// An earlier response is still going out. Nothing is sent until the body
+		// is in, so it is not the client that is late; the flush after it starts a
+		// new deadline, and the read deadline bounds the body.
+		cs.write_deadline = 0
+		w.parked--
 	}
 	unsafe {
 		cs.read_buf.len = 0
@@ -473,7 +527,7 @@ fn serve_readable(h core.Handler, mut w WorkerState, i int, limits core.Limits, 
 		if cs.read_buf.len == cs.read_buf.cap {
 			target := request_parser.frame_expected_total(cs.read_buf)
 			if target > pl_stream_body_above && target <= req_cap {
-				match start_body_drain(h, mut cs, limits, state, target) {
+				match start_body_drain(h, mut w, mut cs, limits, state, target) {
 					1 { continue } // draining started; keep consuming the body
 					2 { begin_close(mut w, mut cs) }
 					else {}
@@ -481,7 +535,7 @@ fn serve_readable(h core.Handler, mut w WorkerState, i int, limits core.Limits, 
 
 				// head incomplete — fall through to grow
 
-				if cs.close_after_flush {
+				if cs.close_after_flush || cs.held {
 					break
 				}
 			}
@@ -559,6 +613,9 @@ fn serve_readable(h core.Handler, mut w WorkerState, i int, limits core.Limits, 
 		}
 	}
 	update_read_deadline(limits, mut w, mut cs)
+	if cs.held {
+		return true // for POLLOUT to end, also if all of it would go out now
+	}
 	// End-of-burst flush — held while a streamed body is still draining.
 	if cs.body_drain == 0 && cs.write_buf.len > cs.write_off {
 		match flush_pending(mut w, mut cs, limits) {
@@ -675,9 +732,9 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 	for stdatomic.load_i64(&stop.n) >= 0 {
 		// Rebuild the pollfd set from connection state — O(nfds), the floor's
 		// documented cost (poll(2) itself is O(nfds) anyway). Interest derives
-		// from state: write pending ⇒ POLLOUT, everything but a closing
-		// connection whose peer's EOF was read ⇒ POLLIN (POLLERR and POLLHUP
-		// are reported whatever the events).
+		// from state: write pending ⇒ POLLOUT, everything but a held
+		// connection and a closing one whose peer's EOF was read ⇒ POLLIN
+		// (POLLERR and POLLHUP are reported whatever the events).
 		w.pfds.clear()
 		w.pfds << C.vanilla_pollfd{
 			fd:     stop_fd
@@ -690,7 +747,7 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 			}
 		}
 		for cs in w.conns {
-			mut ev := if cs.eof { i16(0) } else { poll.pollin }
+			mut ev := if cs.eof || cs.held { i16(0) } else { poll.pollin }
 			if cs.write_off < cs.write_buf.len && cs.body_drain == 0 {
 				ev |= poll.pollout
 			}
@@ -818,10 +875,22 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 				w.close_conn_at(ci, active_conns)
 				continue
 			}
-			if rev & poll.pollout != 0 {
+			held := w.conns[ci].held
+			// Held, a POLLHUP has its send tell that the peer is gone.
+			if rev & poll.pollout != 0 || held {
 				if !handle_writable(mut w, ci, limits, active_conns) {
 					continue
 				}
+			}
+			if held {
+				mut cs := w.conns[ci]
+				if cs.write_off < cs.write_buf.len {
+					continue
+				}
+				// What held it is out: serve what waited behind it.
+				cs.held = false
+				serve_readable(handler, mut w, ci, limits, counter, active_conns, state)
+				continue
 			}
 			// POLLHUP with readable data still pending must be drained (the
 			// half-close path in serve_readable handles the EOF); a bare HUP

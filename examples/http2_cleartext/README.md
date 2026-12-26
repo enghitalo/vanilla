@@ -23,9 +23,9 @@ the routes that are worth it from the decoded request itself.
 v -prod run examples/http2_cleartext/src
 ```
 
-It listens on `:3000` (fixed in [main.v](src/main.v)). The epoll (Linux),
-kqueue (macOS) and IOCP (Windows) workers can take a connection over. On other
-backends, and in a build compiled with tcc (the usual compiler without
+It listens on `:3000` (fixed in [main.v](src/main.v)). The epoll and
+io_uring (Linux), kqueue (macOS) and IOCP (Windows) workers can take a
+connection over. On the poll backend, and in a build compiled with tcc (the usual compiler without
 `-prod`), the preface gets `501 Not Implemented`. The client needs HTTP/2
 support (`curl -V` lists `HTTP2`).
 
@@ -205,7 +205,7 @@ from a handler that takes the preface over, as this one does.
     reset meanwhile, or its client left: it never reaches the next request on
     that fd. With 128 replies due, a connection's new requests get
     `REFUSED_STREAM` until one comes.
-  - Epoll and kqueue have such waits. On IOCP a stream that parks is reset
+  - Epoll, io_uring and kqueue have such waits. On IOCP a stream that parks is reset
     (`INTERNAL_ERROR`).
 - **Pooled connection state.** Under `-gc none` nothing is freed, so state
   allocated for each connection would grow the process with every client that
@@ -256,7 +256,7 @@ from a handler that takes the preface over, as this one does.
   naming the last stream the server will answer (RFC 9113 §6.8). The open
   streams finish, those that wait included, and the connection closes after
   them; a stream the client opened before it read the GOAWAY is refused, so it
-  can be retried elsewhere. On epoll and kqueue `Server.shutdown()` waits, up to
+  can be retried elsewhere. On epoll, io_uring and kqueue `Server.shutdown()` waits, up to
   its grace, until each connection has answered its streams, a response the
   client's window still holds back and a request body still arriving included.
 - **Static parts are consts.** The HTTP/1.1 responses are `const`s; the echo
@@ -282,7 +282,7 @@ that parking and resuming a stream allocate nothing, and that a shutdown lets a
 parked stream finish. One test uses a server: 128 uploads of 112 KiB that end
 together.
 [server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real
-server (epoll on Linux, kqueue on macOS, IOCP on Windows) through `vtest`: the
+server (epoll and io_uring on Linux, kqueue on macOS, IOCP on Windows) through `vtest`: the
 preface, requests and a PING on one connection, HTTP/1.1 on another connection
 to the same port, and (not on Windows) `/slow` over both protocols, with `/` on
 another stream not waiting behind the parked one, `/slow` on 3 and on 128
