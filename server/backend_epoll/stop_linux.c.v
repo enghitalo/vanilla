@@ -90,6 +90,7 @@ fn end_worker(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &co
 		st.closed_at.free()
 		st.timers.free()
 		st.closed_q.free()
+		st.flush_q.free()
 		st.late_shutdown.free()
 		for i in 0 .. reactor.watches.len {
 			reactor.watches[i].queue.free()

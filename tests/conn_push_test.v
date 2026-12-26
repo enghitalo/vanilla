@@ -6,9 +6,11 @@
 // its wake_after timer, by Server.drain(), and, last, by its close.
 //
 // The protocol is a line protocol over takeover (cp_line_conn): `ping` ->
-// `pong`, `wait <ms>` arms wake_after, `close` closes, anything else is
-// echoed. The wake fn (cp_wake) writes `push:<data>` / `wake:<tag>` for a
-// post, `timeout` for its timer (closing on the second), `shutdown`, and
+// `pong`, `wait <ms>` arms wake_after, `close` closes, `flush` asks for a
+// .flushed wake (wake_on_flush), `big <n>` gets n pieces of cp_piece_len bytes,
+// one per .flushed, anything else is echoed. The wake fn (cp_wake) writes `push:<data>` / `wake:<tag>` for a
+// post, `timeout` for its timer (closing on the second), `flushed` or the next
+// piece for a .flushed, `shutdown`, and
 // counts .closed. GET /sub upgrades and subscribes, answering
 // `sub <index> <worker>` with the subscription's slot in a shared registry.
 //
@@ -18,7 +20,8 @@
 // ordering and atomicity from two producer threads; backpressure (.full, the
 // push watermark, a .close whose flush parks); wake_after liveness with
 // default Limits, a timer re-armed, cancelled, and one whose connection
-// closes; .shutdown, with the mailbox on and off; the unsupported paths; a
+// closes; .flushed, once per ask and only when all is out, with a client that
+// reads and one that does not; .shutdown, with the mailbox on and off; the unsupported paths; a
 // wake fn that tries to hand a file off (core.queue_file) is refused; a post
 // to a connection that still owes a file region; a wake fn whose watches close
 // its own parked connection, or leave it parked on nothing; and
@@ -56,6 +59,7 @@ fn C.dup2(from int, to int) int
 fn C.dup(fd int) int
 fn C.close(fd int) int
 fn C.shutdown(fd int, how int) int
+fn C.clock() i64 // this process's CPU time, in CLOCKS_PER_SEC (1e6 on POSIX) units
 
 struct C.mallinfo2 {
 	uordblks u64
@@ -98,6 +102,11 @@ const cp_101 = 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: lines\r\nConnection
 // hundred of them to fill the sockets.
 const cp_line = 'q'.repeat(199) + '\n'
 
+// A piece of `big`: a line.
+const cp_piece_len = 256 * 1024
+
+const cp_piece = 'b'.repeat(cp_piece_len - 1) + '\n'
+
 const cp_ok_head = 'HTTP/1.1 200 OK\r\nContent-Length: '
 
 // CpSub is one subscription: its registry slot, handle and timer bookkeeping
@@ -109,6 +118,8 @@ mut:
 	handle   core.ConnHandle
 	wait_ms  int
 	timeouts int
+	pieces   int  // of `big`, still to send
+	in_call  bool // its ConnHandler or its wake fn runs: the other must not
 }
 
 // CpRegistry is the application's handle registry, shared by every worker
@@ -126,6 +137,8 @@ mut:
 	closed      i64
 	timeouts    i64
 	next_worker i64
+	flushes     i64 // .flushed deliveries
+	nested      i64 // of them, inside another call for the connection
 	echoes      i64 // lines the ConnHandler answered with `echo:`
 	park_runs   i64 // runs of the `park` continuation
 	park_w      i64 = -1 // the write end of the last `park`'s pipe: the test's to write and close
@@ -192,6 +205,8 @@ fn cp_reset() {
 	stdatomic.store_i64(&c.timeouts, 0)
 	stdatomic.store_i64(&c.next_worker, 0)
 	stdatomic.store_i64(&c.echoes, 0)
+	stdatomic.store_i64(&c.flushes, 0)
+	stdatomic.store_i64(&c.nested, 0)
 	stdatomic.store_i64(&c.park_runs, 0)
 	stdatomic.store_i64(&c.park_w, -1)
 	stdatomic.store_i64(&c.park_r, -1)
@@ -305,9 +320,11 @@ fn cp_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 	if cp_prefix(req, 'GET /h1sub ') {
 		// No takeover: an HTTP/1.1 connection cannot subscribe.
 		h := event_loop.subscribe(cp_wake, unsafe { nil })
+		asked := event_loop.wake_on_flush()
 		core.append_str(mut out, cp_ok_head)
-		core.append_str(mut out, '1\r\n\r\n')
+		core.append_str(mut out, '2\r\n\r\n')
 		out << u8(if h.is_nil() { `n` } else { `y` })
+		out << u8(if asked { `y` } else { `n` })
 		return .done
 	}
 	core.append_str(mut out, cp_ok_head)
@@ -318,6 +335,10 @@ fn cp_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 // cp_line_conn is the line protocol (see the top of the file).
 fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker_state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
 	mut sub := unsafe { &CpSub(takeover_state) }
+	sub.in_call = true
+	defer {
+		sub.in_call = false
+	}
 	mut consumed := 0
 	for {
 		mut end := consumed
@@ -343,6 +364,18 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 			stdatomic.store_i64(&c.park_r, i64(fds[0]))
 			event_loop.watch_fd(int(fds[0]), .readable, cp_park_cont, voidptr(sub))
 			return consumed, core.Step.suspend
+		} else if line.len == 5 && cp_prefix(line, 'flush') {
+			// Asked for three times, delivered once.
+			mut asked := true
+			for _ in 0 .. 3 {
+				asked = event_loop.wake_on_flush() && asked
+			}
+			core.append_str(mut out, if asked { 'asked\n' } else { 'refused\n' })
+		} else if cp_prefix(line, 'big ') {
+			for c in line[4..] {
+				sub.pieces = sub.pieces * 10 + int(c - `0`)
+			}
+			cp_next_piece(mut sub, mut out, mut event_loop)
 		} else if cp_prefix(line, 'wait ') {
 			mut ms := 0
 			for c in line[5..] {
@@ -368,6 +401,16 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 		}
 	}
 	return consumed, core.Step.done
+}
+
+// cp_next_piece sends the next piece of `big`, and asks for the wake that sends
+// the one after it.
+fn cp_next_piece(mut sub CpSub, mut out []u8, mut event_loop core.EventLoop) {
+	core.append_str(mut out, cp_piece)
+	sub.pieces--
+	if sub.pieces > 0 {
+		event_loop.wake_on_flush()
+	}
 }
 
 // cp_file sends file_len bytes of the check's file after what was appended:
@@ -445,6 +488,18 @@ fn cp_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 				return .close // the peer never answered: reap it
 			}
 			event_loop.wake_after(sub.wait_ms)
+		}
+		.flushed {
+			mut sub := unsafe { &CpSub(watch_payload) }
+			stdatomic.add_i64(&c.flushes, 1)
+			if sub.in_call {
+				stdatomic.add_i64(&c.nested, 1)
+			}
+			if sub.pieces > 0 {
+				cp_next_piece(mut sub, mut out, mut event_loop)
+			} else {
+				core.append_str(mut out, 'flushed\n')
+			}
 		}
 		.shutdown {
 			core.append_str(mut out, 'shutdown\n')
@@ -1895,6 +1950,162 @@ fn check_push_while_a_file_is_going_out(backend server.IOBackend) ! {
 // The unsupported paths: a plain EventLoop (unit tests) and an HTTP/1.1
 // connection subscribe to nothing; the nil handle and a handle without a
 // mailbox post nothing.
+// wake_on_flush: one .flushed however often a call asked, after everything
+// that call wrote, and none that nobody asked for.
+fn check_push_flushed_once_per_ask(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
+	defer {
+		h.stop()
+	}
+	mut a, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	for _ in 0 .. 3 {
+		a.acc.clear()
+		a.send('flush\nping\n')!
+		assert a.until('flushed\n', 2000), a.acc.bytestr()
+		a.send('ping\nping\n')! // a stray .flushed would come before the pongs
+		assert a.until('pong\npong\n', 2000), a.acc.bytestr()
+		assert a.acc.bytestr() == 'asked\npong\nflushed\npong\npong\n'
+	}
+	c := unsafe { cp }
+	assert stdatomic.load_i64(&c.flushes) == 3
+	assert stdatomic.load_i64(&c.nested) == 0
+}
+
+// What is sent in pieces, one per .flushed, has no bound but its client's
+// patience: 16 MiB, twice what a connection may have unsent, reach a client
+// that first reads nothing. Meanwhile no wake comes, and the worker's other
+// connections are served.
+fn check_push_flushed_waits_for_the_client(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
+	defer {
+		h.stop()
+	}
+	mut slow, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		slow.close()
+	}
+	mut other, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		other.close()
+	}
+	c := unsafe { cp }
+	pieces := 64
+	slow.send('big ${pieces}\n')!
+	// The sockets take some pieces, then the connection waits for its client.
+	mut seen := i64(-1)
+	for _ in 0 .. 100 {
+		now := stdatomic.load_i64(&c.flushes)
+		if now == seen {
+			break
+		}
+		seen = now
+		time.sleep(100 * time.millisecond)
+	}
+	assert seen < pieces - 1, 'the client read nothing, and all of it went out'
+	other.send('ping\n')!
+	assert other.until('pong\n', 2000), 'a connection that waits holds the others up'
+	assert stdatomic.load_i64(&c.flushes) == seen, 'a .flushed came with bytes still to send'
+	assert slow.take(pieces * cp_piece_len, 20_000), 'the connection was cut'
+	assert slow.acc.count(it == `\n`) == pieces
+	// Every piece but the first came in a wake, and no other wake did.
+	slow.acc.clear()
+	slow.send('ping\n')!
+	assert slow.until('pong\n', 2000)
+	assert slow.acc.bytestr() == 'pong\n'
+	assert stdatomic.load_i64(&c.flushes) == pieces - 1
+	assert stdatomic.load_i64(&c.nested) == 0
+	assert stdatomic.load_i64(&c.closed) == 0
+}
+
+// A client that ends its side after asking, as `nc -N` does, still gets every
+// piece, then the end: its FIN comes behind the request in one read, or once
+// the connection waits for it to read.
+fn check_push_flushed_goes_on_after_a_fin(backend server.IOBackend, late bool) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
+	defer {
+		h.stop()
+	}
+	c := unsafe { cp }
+	mut a, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	mut other, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		other.close()
+	}
+	if !late {
+		other.send('stall 100\n')! // the request and the FIN reach the worker as one
+		time.sleep(20 * time.millisecond)
+	}
+	pieces := 64
+	a.send('big ${pieces}\n')!
+	if late {
+		time.sleep(300 * time.millisecond) // the sockets are full
+	}
+	C.shutdown(a.fd, C.SHUT_WR)
+	time.sleep(300 * time.millisecond)
+	assert stdatomic.load_i64(&c.closed) == 0
+	$if !windows {
+		before := C.clock()
+		time.sleep(500 * time.millisecond)
+		used := C.clock() - before
+		assert used < 100_000, 'spun on the FIN: ${used} us of CPU in 500 ms'
+	}
+	assert a.take(pieces * cp_piece_len, 20_000), 'cut after ${a.acc.len} bytes'
+	assert a.eof(5000), 'the connection did not close'
+	assert a.acc.len == pieces * cp_piece_len
+	assert cp_until(&c.closed, 1, 5000) == 1
+	assert stdatomic.load_i64(&c.flushes) == pieces - 1
+	other.send('ping\n')!
+	assert other.until('pong\n', 2000)
+}
+
+// A client that leaves while its .flushed is due: .closed comes, .flushed does
+// not, nor for the next connection on the fd number.
+fn check_push_flushed_dies_with_its_connection(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
+	defer {
+		h.stop()
+	}
+	c := unsafe { cp }
+	mut a, _, _ := cp_sub(h.port(), '/sub')!
+	a.send('big 64\n')!
+	time.sleep(300 * time.millisecond) // the sockets are full
+	before := stdatomic.load_i64(&c.flushes)
+	a.close()
+	assert cp_until(&c.closed, 1, 5000) == 1
+	mut b, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		b.close()
+	}
+	b.send('ping\n')!
+	assert b.until('pong\n', 2000)
+	assert b.acc.bytestr() == 'pong\n', 'another connection was told: ${b.acc.bytestr()}'
+	assert stdatomic.load_i64(&c.flushes) == before
+	b.send('flush\n')!
+	assert b.until('flushed\n', 2000), 'the state of a closed connection kept its ask'
+}
+
 fn check_push_unsupported_paths(backend server.IOBackend) ! {
 	mut el := core.EventLoop{}
 	nh := el.subscribe(cp_wake, unsafe { nil })
@@ -1902,6 +2113,7 @@ fn check_push_unsupported_paths(backend server.IOBackend) ! {
 	assert nh.post_wake(1) == .unsupported
 	assert nh.post_bytes(1, 'x'.bytes()) == .unsupported
 	assert !el.wake_after(10)
+	assert !el.wake_on_flush()
 	assert el.reason() == .ready && el.post_tag() == 0 && el.post_data().len == 0
 	cp_reset()
 	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
@@ -1912,7 +2124,7 @@ fn check_push_unsupported_paths(backend server.IOBackend) ! {
 	defer {
 		x.close()
 	}
-	assert x.until('\r\n\r\nn', 2000), 'an HTTP/1.1 connection subscribed: ${x.acc.bytestr()}'
+	assert x.until('\r\n\r\nnn', 2000), 'an HTTP/1.1 connection subscribed: ${x.acc.bytestr()}'
 	$if !tinyc {
 		// Mailbox off: the subscription works, posts are unsupported.
 		mut a, idx, _ := cp_sub(h.port(), '/sub')!
@@ -2009,6 +2221,12 @@ fn cp_read_lines(fd int, want int) int {
 	return got
 }
 
+// cp_send_big asks for 400 pieces.
+fn cp_send_big(fd int) {
+	line := 'big 400\n'
+	C.vanilla_send(fd, line.str, u64(line.len), cp_msg_nosignal)
+}
+
 // No allocation per post under -gc none (nothing is freed there): after a
 // warm-up, 100k post_wake and 100k post_bytes (64 B) delivered and read move
 // the heap by less than a fixed bound. Bytes in use over every arena
@@ -2039,6 +2257,15 @@ fn check_push_posts_allocate_nothing(backend server.IOBackend) ! {
 	assert cp_post_and_read(handle, data, a.fd, 200_000) == 200_000
 	grew := cp_heap() - base
 	assert grew < 256 * 1024, '200k posts grew the heap by ${grew} bytes'
+	// Nor does a .flushed.
+	cp_send_big(a.fd)
+	assert cp_read_lines(a.fd, 400) == 400
+	base2 := cp_heap()
+	for _ in 0 .. 10 {
+		cp_send_big(a.fd)
+		assert cp_read_lines(a.fd, 400) == 400
+	}
+	assert cp_heap() - base2 < 64 * 1024, '4000 .flushed wakes grew the heap by ${cp_heap() - base2} bytes'
 }
 
 // cp_post_and_read posts n times, alternating post_wake and post_bytes, and
@@ -2175,6 +2402,32 @@ fn test_epoll_parked_takeover_sees_fin_behind_a_frame() ! {
 fn test_epoll_parked_takeover_buffers_frames_for_the_resume() ! {
 	$if linux {
 		check_parked_takeover_buffers_frames_for_the_resume(.epoll)!
+	}
+}
+
+fn test_epoll_push_flushed_once_per_ask() ! {
+	$if linux {
+		check_push_flushed_once_per_ask(.epoll)!
+	}
+}
+
+fn test_epoll_push_flushed_waits_for_the_client() ! {
+	$if linux {
+		check_push_flushed_waits_for_the_client(.epoll)!
+	}
+}
+
+fn test_epoll_push_flushed_goes_on_after_a_fin() ! {
+	$if linux {
+		for late in [false, true] {
+			check_push_flushed_goes_on_after_a_fin(.epoll, late)!
+		}
+	}
+}
+
+fn test_epoll_push_flushed_dies_with_its_connection() ! {
+	$if linux {
+		check_push_flushed_dies_with_its_connection(.epoll)!
 	}
 }
 
@@ -2358,6 +2611,32 @@ fn test_kqueue_parked_takeover_buffers_frames_for_the_resume() ! {
 	}
 }
 
+fn test_kqueue_push_flushed_once_per_ask() ! {
+	$if macos {
+		check_push_flushed_once_per_ask(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_flushed_waits_for_the_client() ! {
+	$if macos {
+		check_push_flushed_waits_for_the_client(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_push_flushed_goes_on_after_a_fin() ! {
+	$if macos {
+		for late in [false, true] {
+			check_push_flushed_goes_on_after_a_fin(unsafe { server.IOBackend(0) }, late)!
+		}
+	}
+}
+
+fn test_kqueue_push_flushed_dies_with_its_connection() ! {
+	$if macos {
+		check_push_flushed_dies_with_its_connection(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_push_unsupported_paths() ! {
 	$if macos {
 		check_push_unsupported_paths(unsafe { server.IOBackend(0) })!
@@ -2519,6 +2798,32 @@ fn test_iocp_parked_takeover_sees_fin_behind_a_frame() ! {
 fn test_iocp_parked_takeover_buffers_frames_for_the_resume() ! {
 	$if windows {
 		check_parked_takeover_buffers_frames_for_the_resume(.iocp)!
+	}
+}
+
+fn test_iocp_push_flushed_once_per_ask() ! {
+	$if windows {
+		check_push_flushed_once_per_ask(.iocp)!
+	}
+}
+
+fn test_iocp_push_flushed_waits_for_the_client() ! {
+	$if windows {
+		check_push_flushed_waits_for_the_client(.iocp)!
+	}
+}
+
+fn test_iocp_push_flushed_goes_on_after_a_fin() ! {
+	$if windows {
+		for late in [false, true] {
+			check_push_flushed_goes_on_after_a_fin(.iocp, late)!
+		}
+	}
+}
+
+fn test_iocp_push_flushed_dies_with_its_connection() ! {
+	$if windows {
+		check_push_flushed_dies_with_its_connection(.iocp)!
 	}
 }
 

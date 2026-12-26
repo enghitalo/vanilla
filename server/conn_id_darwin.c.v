@@ -38,6 +38,7 @@ fn (mut w KqWorker) take_conn_id() u64 {
 const kq_conn_hooks = core.ConnHooks{
 	subscribe:  kq_subscribe_conn
 	wake_after: kq_wake_after_conn
+	on_flush:   kq_wake_on_flush_conn
 	watch:      kq_watch_stream
 }
 

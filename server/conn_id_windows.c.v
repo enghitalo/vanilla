@@ -38,6 +38,7 @@ fn (mut w WinWorker) take_conn_id() u64 {
 const win_conn_hooks = core.ConnHooks{
 	subscribe:  win_subscribe_conn
 	wake_after: win_wake_after_conn
+	on_flush:   win_wake_on_flush_conn
 }
 
 // conn_loop is the EventLoop a handler, ConnHandler, continuation or wake fn

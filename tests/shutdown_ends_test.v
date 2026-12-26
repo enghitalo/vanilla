@@ -23,7 +23,7 @@
 //     it has returned; a shutdown() called by a handler gives false, and the
 //     server ends once that handler returns;
 //   * forty slow requests that wait for one worker do not hold it past the grace,
-//     nor do a hundred posts;
+//     nor do a hundred posts, nor a hundred connections due .flushed;
 //   * calls made at once: none gives true before the end;
 //   * a post through a handle that outlived its server writes to no fd;
 //   * a forked child, which has a copy of every fd, keeps no worker from ending
@@ -227,13 +227,16 @@ fn se_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			stdatomic.add_i64(&st.entered, 1)
 			return .done
 		}
-		'/subscribe', '/subscribe-keep' {
+		'/subscribe', '/subscribe-keep', '/subscribe-flush' {
 			if !core.queue_takeover(se_conn, unsafe { nil }) {
 				return .close
 			}
 			handle := el.subscribe(se_wake, unsafe { nil })
 			if path == '/subscribe-keep' {
 				st.handle = handle
+			}
+			if path == '/subscribe-flush' {
+				el.wake_on_flush()
 			}
 			w.subs++
 			stdatomic.add_i64(&st.entered, 1)
@@ -290,6 +293,10 @@ fn se_wake(mut out []u8, fd int, failed bool, payload voidptr, worker_state void
 				stdatomic.add_i64(&st.ticks, 1)
 				time.sleep(20 * time.millisecond)
 			}
+		}
+		.flushed {
+			stdatomic.add_i64(&st.ticks, 1)
+			time.sleep(20 * time.millisecond)
 		}
 		.closed {
 			w.subs--
@@ -745,6 +752,43 @@ fn test_a_batch_of_posts_is_cut() ! {
 	assert served < 100, 'none was cut'
 	assert stdatomic.load_i64(&st.closed) == 1
 	assert se_ended(sub) && se_ended(held)
+	h.stop()
+}
+
+// Two seconds of .flushed, asked for by a hundred connections in one batch.
+fn test_a_batch_of_flushed_is_cut() ! {
+	$if tinyc {
+		return // no server push under tcc (core/takeover_slot.h)
+	}
+	mut st := &SeState{
+		hold: 1
+	}
+	mut h := vtest.start(server.ServerConfig{
+		workers:            1
+		handler:            se_handler
+		push_mailbox_slots: 8
+		make_state:         fn [st] () voidptr {
+			return voidptr(&SeWorker{
+				st: st
+			})
+		}
+	})!
+	mut fds := [se_client(h, '/hold')!]
+	assert se_wait(&st.entered, 1)
+	for _ in 0 .. 100 {
+		fds << se_client(h, '/subscribe-flush')!
+	}
+	stdatomic.store_i64(&st.hold, 0)
+	assert se_wait(&st.ticks, 1)
+	gave := h.server_ref().shutdown(100)
+	served := stdatomic.load_i64(&st.ticks)
+	assert gave, 'false, with no handler stuck: ${served} were told'
+	assert served < 100, 'none was cut'
+	// All that subscribed (IOCP takes the hundred in more than one batch).
+	assert stdatomic.load_i64(&st.closed) == stdatomic.load_i64(&st.entered) - 1
+	for fd in fds {
+		assert se_ended(fd)
+	}
 	h.stop()
 }
 
