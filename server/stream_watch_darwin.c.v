@@ -130,11 +130,13 @@ fn kq_watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInteres
 		// The fd of the park whose continuation runs, which is done with it.
 		w.watches[ext_fd].client_fd = kq_watch_free
 	}
+	if w.watches[ext_fd].client_fd != kq_watch_free
+		&& (!opts.persistent || !w.watches[ext_fd].persistent)
+		&& !w.closed_under(ext_fd) {
+		return false // one wait's own fd, and another's: whose would it be to close?
+	}
 	mut armed := false
 	if w.watches[ext_fd].client_fd != kq_watch_free && !again {
-		if !w.watches[ext_fd].persistent && !w.closed_under(ext_fd) {
-			return false // another wait's own fd: whose would it be to close?
-		}
 		match w.join_fd(ext_fd, writable) {
 			.queued {
 				armed = true

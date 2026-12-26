@@ -127,9 +127,10 @@ fn watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInterest, 
 	}
 	again := own && ext_fd == r.run_fd
 	mask := r.mask_for(ext_fd, again, events)
-	if !again && ext_fd < r.watches.len && r.watches[ext_fd].active
-		&& !r.watches[ext_fd].persistent && epoll.fd_in_epoll(el.loop_fd, ext_fd) {
-		return false // another wait's own fd: whose would it be to close?
+	if ext_fd < r.watches.len && r.watches[ext_fd].active
+		&& (!opts.persistent || !r.watches[ext_fd].persistent)
+		&& epoll.fd_in_epoll(el.loop_fd, ext_fd) {
+		return false // one wait's own fd, and another's: whose would it be to close?
 	}
 	if !r.arm_wait_fd(el.loop_fd, ext_fd, mask, events) {
 		return false
