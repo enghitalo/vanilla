@@ -1,4 +1,3 @@
-// vtest build: !macos
 // A caller-owned fd that several requests wait on, some to write and some to
 // read (vanilla#445). It is watched for what the first of them waits for; the
 // interest of one behind counts once its turn comes (core/stream_watch.v).
@@ -7,7 +6,7 @@
 // database connection. Every check runs twice: with requests that park, a
 // connection each, and with the waits of one taken-over connection
 // (watch_fd_stream), which share the engine's queue. The IOCP worker has no such
-// waits: there only the first. The kqueue workers do not follow the rule yet.
+// waits: there only the first.
 //
 //   GET /wN, or the line `wN` — waits for .writable, then writes one byte there
 //   GET /rN, or the line `rN` — waits for .readable, then reads one byte there
@@ -46,7 +45,9 @@ fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
 
 const sf_max = 10
-const sf_backend = unsafe { server.IOBackend(0) } // epoll, or iocp
+const sf_backend = unsafe { server.IOBackend(0) } // epoll, kqueue, or iocp
+// Not in every macOS SDK. new_server ignores SIGPIPE.
+const sf_msg_nosignal = $if macos { 0 } $else { C.MSG_NOSIGNAL }
 const sf_parks = $if windows { [true] } $else { [true, false] }
 
 // SfWait is what one wait is given (its payload).
@@ -120,7 +121,7 @@ fn sf_run(mut out []u8, fd int, failed bool, mut w SfWait, mut el core.EventLoop
 	n := if w.kind == `r` {
 		C.vanilla_recv(fd, &c, 1, C.MSG_DONTWAIT)
 	} else {
-		C.vanilla_send(fd, &b, 1, C.MSG_DONTWAIT | C.MSG_NOSIGNAL)
+		C.vanilla_send(fd, &b, 1, C.MSG_DONTWAIT | sf_msg_nosignal)
 	}
 	if n != 1 {
 		stdatomic.add_i64(&s.unready, 1)

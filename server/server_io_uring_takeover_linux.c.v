@@ -215,6 +215,20 @@ fn iou_takeover_eof(mut env IouEnv, mut conn io_uring.Connection, limits Limits,
 	iou_end_takeover(mut env, mut conn, limits, active_conns)
 }
 
+// iou_close_taken ends a taken-over connection whose wake fn, or a continuation of
+// a wait, returned .close. A park ends here: nothing would resume a closing
+// connection.
+@[noinline]
+fn iou_close_taken(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
+	if conn.awaiting_fd >= 0 {
+		ext_fd := conn.awaiting_fd
+		iou_unpark(env.worker, mut conn)
+		env.iou_detach_rejected_watch(ext_fd, unsafe { &conn })
+	}
+	conn.close_after_send = true
+	iou_end_takeover(mut env, mut conn, limits, active_conns)
+}
+
 // iou_end_takeover takes a connection that is over (close_after_send) a step
 // further: what it owes goes out, then its recv ends, then it is closed. Each
 // of the first two comes back here when it completes. While something goes out,
@@ -222,6 +236,9 @@ fn iou_takeover_eof(mut env IouEnv, mut conn io_uring.Connection, limits Limits,
 // it reads would otherwise wait for this end, and this end for it.
 @[noinline]
 fn iou_end_takeover(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
+	if conn.streams.len > 0 {
+		env.iou_end_waits(mut conn)
+	}
 	conn.read_deadline = 0
 	if conn.out_buf.len == 0 && conn.response_buffer.len > 0 {
 		iou_post_output(mut env, mut conn, limits)

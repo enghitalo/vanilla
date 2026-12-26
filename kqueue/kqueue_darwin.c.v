@@ -35,6 +35,9 @@ pub const ev_disable = u16(0x0008)
 pub const ev_oneshot = u16(0x0010)
 // ev_receipt is EV_RECEIPT: each change's outcome comes back in the event list.
 pub const ev_receipt = u16(0x0040)
+// ev_dispatch is EV_DISPATCH: the filter is disabled once it has reported, and
+// stays registered.
+pub const ev_dispatch = u16(0x0080)
 // ev_eof is EV_EOF, in an event's flags: the peer closed, or shut down its
 // write side.
 pub const ev_eof = u16(0x8000)
@@ -118,9 +121,11 @@ pub fn add_conn_to_kqueue(kq int, fd int, birth bool) int {
 
 // change_fd_in_kqueue applies one change to fd's `filter` in kq: `flags` is
 // ev_add (with ev_oneshot for a single report), ev_delete, ev_enable or
-// ev_disable. The events of a filter it adds carry `udata`; adding one that is
-// already there replaces its flags and its udata. Returns 0, or -1 with errno
-// set; nothing is printed, the caller knows which failures matter.
+// ev_disable; 0 changes nothing, and fails if the filter is not there. The
+// events of a filter it adds carry `udata`; adding one that is already there
+// replaces its flags and its udata, as any other change does its udata. Returns
+// 0, or -1 with errno set; nothing is printed, the caller knows which failures
+// matter.
 pub fn change_fd_in_kqueue(kq int, fd int, filter i16, flags u16, udata voidptr) int {
 	mut kev := C.kevent{
 		ident:  u64(fd)
@@ -129,6 +134,27 @@ pub fn change_fd_in_kqueue(kq int, fd int, filter i16, flags u16, udata voidptr)
 		udata:  udata
 	}
 	return C.kevent(kq, &kev, 1, C.NULL, 0, C.NULL)
+}
+
+// move_fd_in_kqueue disables fd's filter `from`, and applies `flags` to its
+// filter `to`, in one call. Returns 0, or -1 with errno set: ENOENT when `from`
+// is not in kq, and then `to` is as it was; after any other error `from` is
+// disabled.
+pub fn move_fd_in_kqueue(kq int, fd int, from i16, to i16, flags u16, udata voidptr) int {
+	mut changes := [2]C.kevent{}
+	changes[0] = C.kevent{
+		ident:  u64(fd)
+		filter: from
+		flags:  ev_disable
+		udata:  udata
+	}
+	changes[1] = C.kevent{
+		ident:  u64(fd)
+		filter: to
+		flags:  flags
+		udata:  udata
+	}
+	return C.kevent(kq, &changes[0], 2, C.NULL, 0, C.NULL)
 }
 
 // remove_fd_from_kqueue closes fd, which takes its filters out of every
