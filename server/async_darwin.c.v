@@ -71,9 +71,9 @@ const kq_write_buf_cap = 16 * 1024
 // next connection on that state would carry it for its life, and the pool for the
 // life of the process (vanilla#296). To make one again is what a short connection
 // pays for, so most requests fit in what stays. A read buffer grows up to
-// Limits.max_request_bytes. A write buffer has no ceiling of its own: it holds whatever a handler appended, and a file
-// region of any size once a request is pipelined behind it, or 8 MiB of one
-// at a takeover (kq_materialise_file).
+// Limits.max_request_bytes. A write buffer has no ceiling of its own: it holds
+// whatever a handler appended, and a file region of any size once a request is
+// pipelined behind it, or 8 MiB of one at a takeover (kq_materialise_file).
 const kq_read_buf_keep = 64 * 1024
 const kq_write_buf_keep = 1024 * 1024
 // A request whose Content-Length takes it above this is streamed: answered

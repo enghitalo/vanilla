@@ -162,6 +162,23 @@ fn test_kq_trim_buf() {
 	assert big.len == 0 && big.cap == 1024
 }
 
+// Without a garbage collector, a connection's buffer frees the block that it
+// outgrows; a view of one, which a handler may append to, frees nothing.
+fn test_a_buffer_frees_what_it_outgrows_and_a_view_does_not() {
+	buf := kq_conn_buf(16)
+	$if gcboehm ? {
+		assert !buf.flags.has(.noslices)
+	} $else {
+		assert buf.flags.has(.noslices)
+	}
+	mut request := kq_conn_buf(16)
+	request << 'GET / HTTP/1.1'.bytes()
+	mut view := kq_buf_view(request, 4, 1)
+	assert !view.flags.has(.noslices)
+	view << `x`
+	assert view.bytestr() == '/x' && request.bytestr() == 'GET / HTTP/1.1'
+}
+
 // What counts against the limits on a peer that does not read: everything
 // unsent on an HTTP connection; on a taken-over one, what follows http_end.
 fn test_kq_pending_own() {
