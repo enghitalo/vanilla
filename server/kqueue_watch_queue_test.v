@@ -908,6 +908,46 @@ fn test_the_head_decides_the_interest() {
 	}
 }
 
+// The socket of a connection is its own request's to watch. A watch on it for
+// anyone else is refused, and changes nothing there, whether its request waits on
+// it or not (vanilla#510): queued behind the request, it went when that watched
+// its socket again.
+fn test_only_its_own_request_watches_a_clients_socket() {
+	mut w := qt_worker()
+	c := qt_conn(mut w, -1)
+	other := qt_conn(mut w, -1)
+	for parked in [false, true] {
+		mut own := qt_loop(w, c)
+		if parked {
+			own.watch_fd(c, .readable, qt_cont, voidptr(u64(1)))
+			assert own.last_watched == c
+		}
+		assert !own.watch_fd_background(c, .writable, qt_cont, voidptr(u64(2))), 'parked ${parked}: a clientless watch'
+		for client in [-1, other] {
+			mut l := qt_loop(w, client)
+			l.watch_fd(c, .writable, qt_cont, voidptr(u64(3)))
+			assert l.last_watched == -1, 'parked ${parked}: connection ${client} watches the socket of ${c}'
+		}
+		assert w.watches[c].client_fd == if parked { c } else { kq_watch_free }
+		assert !w.watches[c].armed && w.watches[c].queue.len == 0
+	}
+	assert w.watches[c].udata == voidptr(u64(1))
+	assert !w.conns[c].write_armed
+	// Closed, its number may be another file's before the batch ends. That one is
+	// anybody's to watch.
+	mut cs := w.conns[c]
+	w.close_conn(c, mut cs)
+	r, _ := qt_pipe()
+	if r != c {
+		assert C.dup2(r, c) == c
+	}
+	for client in [-1, other] {
+		mut l := qt_loop(w, client)
+		l.watch_fd(c, .readable, qt_cont, voidptr(u64(4)))
+		assert l.last_watched == c, 'connection ${client}: a file with the number of a closed connection'
+	}
+}
+
 // kqueue does not take every fd for every interest: a kqueue is never writable.
 // The one behind that asks for it finds out when its turn comes, told that the fd
 // failed, and does not keep the others from theirs.

@@ -128,7 +128,8 @@ fn kq_takeover_file(mut cs KqConn) bool {
 // http_end), where the upgrade response's file region is. That region is a
 // response's body, owed whatever its size, as the one sendfile(2) sends for
 // an HTTP connection is, and the epoll worker counts neither. On an HTTP
-// connection http_end is 0 and this is write_buf.len - write_off.
+// connection whose request is parked it is what that request appended, not the
+// responses before it (vanilla#512).
 @[inline]
 fn kq_pending_own(cs &KqConn) int {
 	from := if cs.write_off > cs.http_end { cs.write_off } else { cs.http_end }
@@ -205,11 +206,25 @@ fn (mut w KqWorker) grow_takeover_buf(fd int, mut cs KqConn) bool {
 	return true
 }
 
+// kq_drop_consumed moves what is behind the first `consumed` bytes of a
+// taken-over connection's read buffer to its front.
+fn kq_drop_consumed(mut cs KqConn, consumed int) {
+	leftover := cs.read_buf.len - consumed
+	if leftover > 0 {
+		unsafe { C.vanilla_memmove(cs.read_buf.data, &u8(cs.read_buf.data) + consumed, u64(leftover)) }
+	}
+	unsafe {
+		cs.read_buf.len = leftover
+	}
+}
+
 // drain_takeover feeds the buffered bytes to the connection's ConnHandler
 // until it stops consuming (a frame arrived in part), parks on a watch
 // (.suspend), closes (.close) or the buffer is empty. What it consumed leaves
-// the buffer, its output batches in write_buf, and the caller sends it
-// (end_burst). Its step settles as the epoll worker's does:
+// the buffer, once, on the way out. Not on the way into a park, which keeps the
+// place (KqConn.read_at): with a burst of small frames that each park, that would
+// cost the square of its size (#498). Its output batches in write_buf, and the
+// caller sends it (end_burst). Its step settles as the epoll worker's does:
 //   .done    — consumed > 0: there may be another frame, call again;
 //              consumed 0: wait for more bytes;
 //   .suspend — park on the watch it armed: resume runs the continuation,
@@ -220,7 +235,8 @@ fn (mut w KqWorker) grow_takeover_buf(fd int, mut cs KqConn) bool {
 @[direct_array_access]
 fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
 	mut event_loop := w.conn_loop(fd, cs)
-	mut pos := 0
+	mut pos := cs.read_at
+	cs.read_at = 0
 	mut alive := true
 	mut flood := false
 	for pos < cs.read_buf.len {
@@ -275,14 +291,10 @@ fn (mut w KqWorker) drain_takeover(fd int, mut cs KqConn) bool {
 			break
 		}
 	}
-	if pos > 0 {
-		leftover := cs.read_buf.len - pos
-		if leftover > 0 {
-			unsafe { C.vanilla_memmove(cs.read_buf.data, &u8(cs.read_buf.data) + pos, u64(leftover)) }
-		}
-		unsafe {
-			cs.read_buf.len = leftover
-		}
+	if cs.awaiting_fd >= 0 && pos < cs.read_buf.len {
+		cs.read_at = pos
+	} else if pos > 0 {
+		kq_drop_consumed(mut cs, pos)
 	}
 	if flood {
 		// One flush, then the close: a flush that waited for room would let a
