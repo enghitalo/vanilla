@@ -54,7 +54,7 @@ fn C.__error() &i32
 
 // KqConn.tls: how the connection's bytes move. Ordered so that the handshake
 // is one compare (>= kq_tls_handshake).
-const kq_tls_plain = u8(0) // plain HTTP: recv/send on the socket
+const kq_tls_plain = u8(0) // plain HTTP, or a session that has ended (kq_tls_close): recv/send on the socket
 const kq_tls_user = u8(1) // established: records through Mbed TLS in userspace
 const kq_tls_handshake = u8(2) // handshake running, waiting to read
 const kq_tls_handshake_out = u8(3) // handshake running, waiting to write (EVFILT_WRITE armed, EVFILT_READ off)

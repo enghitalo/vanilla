@@ -1,8 +1,8 @@
 // vtest build: vanilla_tls?
-// The staged close (core.staged_close_ms, vanilla#272) over HTTPS: the twins of
-// the check_staged_close_* scenarios in close_flush_test.v. The server's
-// close_notify goes out before it ends its side, so the client reads the whole
-// response and a clean end of the TLS session, whatever it sends meanwhile.
+// The staged close (core.staged_close_ms, vanilla#272) over HTTPS, as the
+// check_staged_close_* scenarios in close_flush_test.v have it over plain HTTP. The
+// server's close_notify goes out before it ends its side, so the client reads the
+// whole response and a clean end of the TLS session, whatever it sends meanwhile.
 //
 // Every check takes the backend; kqueue has it. epoll and IOCP still close an
 // HTTPS connection at once: their PRs turn these on.
@@ -23,8 +23,10 @@ import vtest
 
 #flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
+#include "@VMODROOT/core/libc_shim.h"
 
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
+fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
 fn C.SSL_get_shutdown(ssl &C.SSL) int
 
 // SSL_get_shutdown's bit for a close_notify that came: without one, the end of the
@@ -102,6 +104,23 @@ fn (mut c TsClient) write(bytes []u8) ! {
 	c.ssl.write(bytes)!
 }
 
+// fin_came reports whether the server's side of the connection ends too, behind the
+// session, within a second: the socket itself is read (it does not block).
+fn (c &TsClient) fin_came() bool {
+	mut b := u8(0)
+	for _ in 0 .. 1000 {
+		n := C.vanilla_recv(c.ssl.handle, &b, 1, 0)
+		if n >= 0 {
+			return n == 0
+		}
+		if C.errno != C.EAGAIN && C.errno != C.EWOULDBLOCK {
+			return false
+		}
+		time.sleep(time.millisecond)
+	}
+	return false
+}
+
 // close ends the session, then the connection.
 fn (mut c TsClient) close() {
 	c.ssl.shutdown() or {}
@@ -168,6 +187,7 @@ fn check_tls_staged_close_late_bytes(backend server.IOBackend) ! {
 		rest := c.read(max_int)
 		assert rest == left, '${backend}: ${rest} of the last ${left} bytes'
 		assert c.ended_cleanly(), '${backend}: no close_notify after the last ${left} bytes'
+		assert c.fin_came(), '${backend}: no FIN after the last ${left} bytes'
 		c.close()
 	}
 }
@@ -185,6 +205,7 @@ fn check_tls_staged_close_ends_at_the_limit(backend server.IOBackend) ! {
 	c.write(ts_req)!
 	assert c.read(max_int) == ts_ok_close.len
 	assert c.ended_cleanly(), '${backend}: no close_notify'
+	assert c.fin_came(), '${backend}: no FIN'
 	sw := time.new_stopwatch()
 	assert ts_conns(mut h) == 1, '${backend}: closed before its client was'
 	assert ts_conns_until(mut h, 0, core.staged_close_ms + 2000), '${backend}: still open after the limit'
