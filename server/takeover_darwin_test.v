@@ -5,16 +5,24 @@ import core
 import kqueue
 import net
 import os
+import time
+
+#include <sys/socket.h>
+
+fn C.shutdown(fd int, how int) int
 
 // Checks of the kqueue worker that no end-to-end test can see from outside:
 // the takeover helpers (takeover_darwin.c.v), and what a closed connection's
 // state carries to the next connection that gets it from the pool
-// (close_conn).
+// (close_conn). And one from outside, on a whole server: what a client that
+// ends its side in the middle of a frame is still to get.
 
-// TwShared is the file the handler below hands off.
+// TwShared is the file the handler below hands off, and the pieces that
+// tw_parts has still to write.
 struct TwShared {
 mut:
 	file_fd int = -1
+	parts   int
 }
 
 const tw = &TwShared{}
@@ -163,4 +171,97 @@ fn test_kq_pending_own() {
 	assert kq_pending_own(cs) == 100
 	cs.write_off = 950 // the responses are out, and half of the rest
 	assert kq_pending_own(cs) == 50
+}
+
+const tw_part = []u8{len: 256 * 1024, init: `x`}
+const tw_parts_n = 64 // 16 MiB: more than the sockets take
+
+// tw_parts_handler hands the connection over to tw_parts, subscribed.
+fn tw_parts_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	core.append_str(mut out, 'HTTP/1.1 101 Switching Protocols\r\n\r\n')
+	core.queue_takeover(tw_parts, unsafe { nil })
+	event_loop.subscribe(tw_parts_wake, unsafe { nil })
+	return .done
+}
+
+// tw_parts takes a line at a time, and answers each with tw_parts_n pieces, one
+// per .flushed.
+fn tw_parts(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker_state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
+	end := buf.index(`\n`)
+	if end < 0 {
+		return 0, core.Step.done
+	}
+	mut s := unsafe { tw }
+	s.parts = tw_parts_n
+	tw_next_part(mut out, mut event_loop)
+	return end + 1, core.Step.done
+}
+
+fn tw_next_part(mut out []u8, mut event_loop core.EventLoop) {
+	mut s := unsafe { tw }
+	if s.parts > 0 {
+		s.parts--
+		out << tw_part
+		if s.parts > 0 {
+			event_loop.wake_on_flush()
+		}
+	}
+}
+
+fn tw_parts_wake(mut out []u8, fd int, failed bool, payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	if event_loop.reason() == .flushed {
+		tw_next_part(mut out, mut event_loop)
+	}
+	return .done
+}
+
+// The client leaves half a frame behind the one that is answered in parts,
+// ends its side, and begins to read long after read_timeout_ms: the rest of that
+// frame cannot come, so its deadline must not cut the parts (#500).
+fn test_half_a_frame_before_the_fin_does_not_cut_the_parts() ! {
+	$if tinyc {
+		eprintln('[test] the hand-offs are inert under tcc; skipping')
+		return
+	}
+	ready := chan bool{cap: 1}
+	mut srv := new_server(ServerConfig{
+		port:               0
+		workers:            1
+		handler:            tw_parts_handler
+		push_mailbox_slots: 8
+		limits:             Limits{
+			read_timeout_ms: 300
+		}
+		after_server_start: fn [ready] () {
+			ready <- true
+		}
+	})!
+	spawn fn [mut srv] () {
+		srv.run()
+	}()
+	_ := <-ready
+	head := 'HTTP/1.1 101 Switching Protocols\r\n\r\n'
+	// The FIN behind the half frame: read after it, or with it.
+	for pause in [100, 0] {
+		mut client := net.dial_tcp('127.0.0.1:${srv.port}')!
+		client.set_read_timeout(5 * time.second)
+		client.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		mut buf := []u8{len: 65536}
+		assert client.read(mut buf)! == head.len
+		client.write_string('parts\nhal')!
+		time.sleep(pause * time.millisecond)
+		C.shutdown(client.sock.handle, C.SHUT_WR)
+		time.sleep(900 * time.millisecond)
+		mut got := 0
+		for {
+			n := client.read(mut buf) or { 0 }
+			if n <= 0 {
+				break
+			}
+			got += n
+		}
+		assert got == tw_parts_n * tw_part.len, 'the FIN ${pause} ms after half a frame: ${got} bytes came'
+		client.close()!
+	}
+	assert srv.shutdown(1000)
 }
