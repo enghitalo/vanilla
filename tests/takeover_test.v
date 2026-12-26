@@ -899,11 +899,13 @@ fn check_takeover_from_continuation_and_streamed_head(backend server.IOBackend) 
 	defer {
 		u.close()
 	}
-	u.send('POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: ' + tk_big_len.str() + '\r\n\r\n')!
-	// Enough of the body to fill the read buffer, so the head is streamed, and
-	// no more: what arrives after the close is answered with a reset, and a
-	// Windows client then loses even the 400 it has already received.
-	u.send('b'.repeat(16 * 1024)) or {} // the server may close under it
+	head := 'POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: ' + tk_big_len.str() + '\r\n\r\n'
+	u.send(head)!
+	// Enough of the body to fill the read buffer (8 KiB on every backend), so
+	// the head is streamed, and no more: what arrives after the close is answered
+	// with a reset, and a Windows client then loses even the 400 it has already
+	// received.
+	u.send('b'.repeat(8 * 1024 - head.len))!
 	assert u.eof(5000), '${backend}: a takeover from a streamed head left the connection open'
 	got := u.acc.bytestr()
 	assert got.contains(' 400 '), '${backend}: ${got#[..200]}'
