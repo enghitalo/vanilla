@@ -193,16 +193,21 @@ fn test_live_release_rolls_back_uncommitted_work() {
 	}
 	// The borrower bails out without COMMIT or ROLLBACK.
 	pool.release(a)
-	other := pool.acquire() or { panic('the other connection is free') }
-	assert other != a
-	b := live_acquire_within(mut pool) or { panic('the released connection never came back') }
-	assert b == a, 'the same connection, rolled back'
-	mut cb := pool.conn(b)
-	assert cb.tx_status() == tx_idle
-	assert first_int(live_sql(mut cb, 'select count(*)::int4 from pg_async_tx where id = 10')!)! == 0
+	// Both connections of the pool, in either order: `a` comes first when the
+	// server has answered its ROLLBACK by now (#345).
+	first := pool.acquire() or { panic('the other connection is free') }
+	second := live_acquire_within(mut pool) or {
+		panic('the released connection never came back')
+	}
+	assert first != second
+	for i in [first, second] {
+		mut c := pool.conn(i)
+		assert c.tx_status() == tx_idle, 'connection ${i}, released: ${a}'
+		assert first_int(live_sql(mut c, 'select count(*)::int4 from pg_async_tx where id = 10')!)! == 0
+	}
 	assert rows_with(mut admin, 10)! == 0
-	pool.release(b)
-	pool.release(other)
+	pool.release(second)
+	pool.release(first)
 }
 
 // Two transactions on the same row under SERIALIZABLE: the one whose snapshot
