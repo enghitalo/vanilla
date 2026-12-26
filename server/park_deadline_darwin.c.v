@@ -213,11 +213,8 @@ fn (mut w KqWorker) on_park_timeout(fd int, mut cs KqConn) {
 	if head && ext_fd != fd && !w.watches[ext_fd].persistent && w.watches[ext_fd].queue.len == 0 {
 		// The events this batch read are all handled by now (fire_timers runs
 		// after them), so none of this registration's is still to come.
-		kqueue.change_fd_in_kqueue(w.kq, ext_fd, if w.watches[ext_fd].writable {
-			kqueue.evfilt_write
-		} else {
-			kqueue.evfilt_read
-		}, kqueue.ev_delete, unsafe { nil })
+		kqueue.change_fd_in_kqueue(w.kq, ext_fd, w.watches[ext_fd].filter, kqueue.ev_delete,
+			unsafe { nil })
 		w.watches[ext_fd].armed = false
 	}
 	w.timing_out = true

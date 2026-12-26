@@ -71,35 +71,54 @@ fn sd_is_open(fd int) bool {
 	return C.fcntl(fd, C.F_GETFD, 0) >= 0
 }
 
-fn test_a_stale_watch_hides_no_connection() ! {
-	for path in ['', sd_path()] {
-		for kind in [SdClient.silent, .half_closed, .closed, .reset] {
-			sd_check_a_stale_watch_hides_no_connection(path, kind)!
-		}
-	}
+// sd_serve runs the watch of the one event that is due.
+fn sd_serve(mut w KqWorker) {
+	mut event := C.kevent{}
+	assert kqueue.wait_kqueue(w.kq, &event, 1, 5000) == 1
+	w.on_watch_event(int(event.ident), u64(event.udata), false)
 }
 
-fn sd_check_a_stale_watch_hides_no_connection(path string, kind SdClient) ! {
-	what := '${if path == '' { 'tcp' } else { 'unix' }}, ${kind}'
-	listener := sd_listen(path)!
+// sd_connect connects a client to `listener`: its end, and the accepted one.
+fn sd_connect(listener int, path string) !(int, int) {
 	client := if path == '' {
 		transport.dial_tcp('127.0.0.1', socket.local_port(listener))!
 	} else {
 		transport.dial_unix(path)!
 	}
-	assert testkit.fd_wait_writable(client, 5000), what
-	mut accepted := -1
+	assert testkit.fd_wait_writable(client, 5000)
 	for _ in 0 .. 5000 {
-		accepted = socket.accept_client(listener)
+		accepted := socket.accept_client(listener)
 		if accepted >= 0 {
-			break
+			return client, accepted
 		}
 		C.usleep(1000)
 	}
-	assert accepted >= 0, what
-	fd := testkit.signal_fd(false)
+	return error('no connection was accepted')
+}
+
+fn test_a_stale_watch_hides_no_connection() ! {
+	for path in ['', sd_path()] {
+		for kind in [SdClient.silent, .half_closed, .closed, .reset] {
+			for over in [false, true] {
+				sd_check_a_stale_watch_hides_no_connection(path, kind, over)!
+			}
+		}
+	}
+}
+
+// With `over`, the watch is over when its fd is closed: the ordinary life of a
+// request's own pipe or timer.
+fn sd_check_a_stale_watch_hides_no_connection(path string, kind SdClient, over bool) ! {
+	what := '${if path == '' { 'tcp' } else { 'unix' }}, ${kind}, over ${over}'
+	listener := sd_listen(path)!
+	client, accepted := sd_connect(listener, path)!
+	fd := testkit.signal_fd(over)
 	mut w := sd_worker(listener, path, fd)
-	// The program closes the watched fd, and the connection has its number.
+	if over {
+		sd_serve(mut w)
+		assert !sd_is_open(fd), what
+	}
+	// The program closed the watched fd, and the connection has its number.
 	assert C.dup2(accepted, fd) == fd, what
 	C.close(accepted)
 	w.active.n = 1
@@ -136,6 +155,65 @@ fn sd_check_a_stale_watch_hides_no_connection(path string, kind SdClient) ! {
 	C.close(w.kq)
 	if path != '' {
 		os.rm(path)!
+	}
+}
+
+struct SdSwap {
+mut:
+	kq       int
+	accepted int
+	ran      bool
+}
+
+const sd_swap = &SdSwap{}
+
+// sd_gives_its_number_away closes its fd under the watch behind it, and the
+// accept thread gets the number for a client, before the worker goes on.
+fn sd_gives_its_number_away(mut out []u8, fd int, failed bool, payload voidptr, worker_state voidptr, mut el core.EventLoop) core.Step {
+	assert C.dup2(sd_swap.accepted, fd) == fd
+	assert kqueue.add_conn_to_kqueue(sd_swap.kq, fd, false) == 0
+	return .suspend
+}
+
+fn sd_runs(mut out []u8, fd int, failed bool, payload voidptr, worker_state voidptr, mut el core.EventLoop) core.Step {
+	mut s := unsafe { sd_swap }
+	s.ran = true
+	return .suspend
+}
+
+// The watch behind it waits for something else, so the fd is armed for that: the
+// client's own registration stays as it is, and the watch ends, as its file did.
+fn test_the_next_watch_leaves_a_clients_registration_alone() ! {
+	listener := sd_listen('')!
+	client, accepted := sd_connect(listener, '')!
+	mut w := &KqWorker{
+		kq:          kqueue.create_kqueue_fd()
+		conns:       []&KqConn{len: kq_table_min, init: unsafe { nil }}
+		dead:        &KqConn{}
+		inflight:    &core.Counter{}
+		active:      &core.Counter{}
+		listen_port: socket.local_port(listener)
+	}
+	mut s := unsafe { sd_swap }
+	s.kq = w.kq
+	s.accepted = accepted
+	mut el := core.EventLoop{
+		loop_fd:  w.kq
+		reactor:  unsafe { voidptr(w) }
+		register: kqueue_async_register
+	}
+	fd := testkit.signal_fd(true)
+	assert el.watch_fd_background(fd, .readable, sd_gives_its_number_away, unsafe { nil })
+	assert el.watch_fd_background(fd, .writable, sd_runs, unsafe { nil })
+	sd_serve(mut w)
+	C.close(accepted)
+	assert !s.ran && w.watches[fd].client_fd == kq_watch_free
+	assert testkit.fd_write_all(client, 'x'.bytes(), 5000)
+	mut event := C.kevent{}
+	assert kqueue.wait_kqueue(w.kq, &event, 1, 5000) == 1, 'the client is not read any more'
+	assert int(event.ident) == fd && event.udata == unsafe { nil }
+	for open in [client, fd, listener, w.kq] {
+		C.close(open)
 	}
 }
 
