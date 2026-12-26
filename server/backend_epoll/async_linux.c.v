@@ -1418,7 +1418,11 @@ fn cut_slow_reader(epoll_fd int, fd int, active_conns &core.Counter, mut st Plai
 @[direct_array_access; manualfree]
 fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState, state voidptr) bool {
 	mut event_loop := conn_loop(mut reactor, epoll_fd, fd, cs.conn_id)
-	for cs.read_buf.len > 0 {
+	// Where the unconsumed bytes start. They move to the front once, on the way
+	// out: after each frame, a burst of small ones would cost its square (#485).
+	mut pos := 0
+	for pos < cs.read_buf.len {
+		rest := cs.read_buf.len - pos
 		event_loop.last_watched = -1
 		// A ConnHandler runs with the sendfile gate closed, as a continuation
 		// does (on_watch_ready): nothing takes the slot after it, so a region
@@ -1426,7 +1430,7 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 		// another client's (#271). queue_file refuses instead and the
 		// ConnHandler writes its bytes itself.
 		core.set_queue_file_allowed(false)
-		mut consumed, step := call_conn_handler(cs.takeover, buf_view(cs.read_buf, 0, cs.read_buf.len), mut
+		mut consumed, step := call_conn_handler(cs.takeover, buf_view(cs.read_buf, pos, rest), mut
 			cs.write_buf, fd, cs.takeover_state, state, mut event_loop)
 		core.set_queue_file_allowed(true)
 		// Nor hand a connection over: the takeover slot is the thread's too,
@@ -1440,11 +1444,11 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 			// reused client_fd.
 			detach_rejected_watch(mut reactor, epoll_fd, event_loop.last_watched, fd)
 		}
-		if consumed > cs.read_buf.len {
-			consumed = cs.read_buf.len // defensive: never compact past the buffer
+		if consumed > rest {
+			consumed = rest // defensive: never past the buffer
 		}
 		if consumed > 0 {
-			compact_read_buf(mut cs, consumed)
+			pos += consumed
 			// A frame is done: its read deadline ends with it, and a partial
 			// one behind it gets its own (update_read_deadline), as the request
 			// behind a completed one does. Kept until the buffer emptied, it
@@ -1454,12 +1458,14 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 		}
 		match step {
 			.done {
-				if consumed == 0 {
+				if consumed <= 0 {
+					compact_read_buf(mut cs, pos)
 					return true // partial frame — wait for more bytes
 				}
 				// consumed > 0: more complete frames may still be buffered — loop.
 			}
 			.suspend {
+				compact_read_buf(mut cs, pos)
 				// The ConnHandler parked on a watch (the issue #136 follow-up):
 				// the registered continuation resumes the connection when the fd
 				// fires — the same park/resume machinery h1 requests use. Until
@@ -1495,6 +1501,7 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 				return false // parked — not closed; on_watch_ready resumes it
 			}
 			.close {
+				compact_read_buf(mut cs, pos)
 				// Send what the handler appended (e.g. its close frame), then close.
 				flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 				return false
@@ -1511,6 +1518,7 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 			return false
 		}
 	}
+	compact_read_buf(mut cs, pos)
 	return true
 }
 
