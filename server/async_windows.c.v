@@ -199,7 +199,7 @@ mut:
 	poll       &WinOp      = unsafe { nil }   // the fd's poll: armed, and its completion not served yet (nil: not armed)
 	cont       core.WakeFn = unsafe { nil }
 	udata      voidptr     = unsafe { nil }
-	writable   bool      // waits for room to write (else for something to read)
+	writable   bool      // what the head waits for: room to write (else something to read)
 	persistent bool      // caller-owned (watch_fd_persistent): never closed here
 	gone       bool      // the app closed the fd under its waiters: nothing will report any more
 	queue      []WinSlot // who waits behind the head; empty for the usual one waiter per fd
@@ -1814,10 +1814,12 @@ fn (mut w WinWorker) drop_watch(ext_fd int, client_fd int) {
 // each one that finishes gives its place to the next, which runs too, until
 // one finds its reply not there yet and watches the fd again, or nobody is
 // left (by the order of the queue, if the first reply is not there no later
-// one is). A stale report changes nothing: its watch is over, or was armed
-// again. One that says the app closed the fd resumes nobody either: like the
-// other backends, which hear nothing of it, the worker leaves the waiters to
-// their deadline, or to their clients.
+// one is). One that waits for something else than what is reported does not run
+// yet: the fd is armed for that (vanilla#445). A fd that failed is ready for
+// all. A stale report changes nothing: its watch is over, or was armed again.
+// One that says the app closed the fd resumes nobody either: like the other
+// backends, which hear nothing of it, the worker leaves the waiters to their
+// deadline, or to their clients.
 @[direct_array_access]
 fn (mut w WinWorker) on_watch_event(mut op WinOp) {
 	ext_fd := op.fd
@@ -1836,6 +1838,12 @@ fn (mut w WinWorker) on_watch_event(mut op WinOp) {
 	ready_err := events & win_poll_failed != 0
 	w.drain_fd = ext_fd
 	for {
+		// Refused: the app closed the fd, nothing will come for this one. It
+		// runs now, and finds out.
+		if !ready_err && (events & iocp.afd_send != 0) != w.watches[i].writable
+			&& w.arm_watch(ext_fd, w.watches[i].writable) {
+			break
+		}
 		client_fd := w.watches[i].client_fd
 		if client_fd >= 0 {
 			mut cs := w.conns[win_slot(client_fd)]

@@ -3,8 +3,9 @@
 HTTP/2 over plain TCP with prior knowledge
 ([RFC 9113 §3.3](https://www.rfc-editor.org/rfc/rfc9113#section-3.3)): the
 client opens with the HTTP/2 connection preface instead of an HTTP/1.1
-request. The same port keeps serving HTTP/1.1, and every request, whichever
-protocol it arrived on, is answered by the same `handle` function.
+request. The same port keeps serving HTTP/1.1, and the same `handle` function
+answers the requests of both protocols, but for the few that HTTP/2 answers on
+its own native path.
 
 It is the second user of the core's takeover seam, after
 [websocket_echo](../websocket_echo/). The first 18 bytes of the preface,
@@ -13,7 +14,8 @@ It is the second user of the core's takeover seam, after
 `ServerConn` and answers with the server's SETTINGS frame. A bridge then
 translates each HTTP/2 request into HTTP/1.1 bytes, calls `handle`, and
 re-frames the HTTP/1.1 response as HEADERS + DATA frames. The HTTP/1.1 path
-is untouched.
+is untouched. Before the bridge, a native path ([native.v](src/native.v)) answers
+the routes that are worth it from the decoded request itself.
 
 ## Run
 
@@ -32,6 +34,7 @@ support (`curl -V` lists `HTTP2`).
 | `GET /` | `hello over one handler` |
 | `POST /echo` | the request body |
 | `GET /slow` | `slow done`, after a 30 ms timer (an async route) |
+| `GET /events` | server-sent events, one per second (HTTP/2 only) |
 | anything else | 404 |
 
 ```sh
@@ -60,7 +63,7 @@ ping
 
 The async route parks the stream on a timer fd (a timerfd on Linux, a kqueue
 holding one timer on macOS) and resumes it when the timer fires. Windows has no
-such fd: `/slow` answers `501` there.
+such fd: `/slow` and `/events` answer `501` there.
 
 ```sh
 curl -i --http2-prior-knowledge -w 'time_total=%{time_total}\n' http://localhost:3000/slow
@@ -75,7 +78,20 @@ slow done
 time_total=0.031120
 ```
 
-The same routes over HTTP/1.1 on the same port:
+Server-sent events, on a stream that stays open while the connection serves
+others. For HTTP/1.1 see [examples/sse](../sse/).
+
+```sh
+curl -N --http2-prior-knowledge http://localhost:3000/events
+```
+
+```
+data: tick
+
+data: tick
+```
+
+The other routes over HTTP/1.1 on the same port:
 
 ```sh
 curl -i http://localhost:3000/slow
@@ -138,7 +154,22 @@ from a handler that takes the preface over, as this one does.
   takeover handler.
 - **`http2_takeover_conn`** (a `core.ConnHandler`) runs `ServerConn.consume`,
   which handles SETTINGS, PING and WINDOW_UPDATE itself and returns complete
-  requests. Each goes through `serve_http2_request`.
+  requests. Each goes to `native_route`, and what that leaves, to
+  `serve_http2_request`.
+- **The native path.** `native_route` matches `req.method()` and `req.path()`,
+  and answers on the `ServerConn` itself: `write_response_headers` with an HPACK
+  block that is a `const`, then `write_response_data`. A `GET /` takes 4,000
+  instructions this way, and 9,500 over the bridge (32 streams, `-prod -gc
+  none`). Start with the bridge, which gives HTTP/2 to a handler as it is, and
+  move the routes that are asked for the most. What it returns false for costs
+  about 200 instructions more over the bridge than without it.
+- **Answers in parts.** `GET /events` leaves its response open
+  (`write_response_body` with `end_stream: false`) and waits on a timer with
+  `event_loop.watch_fd_stream`; each tick writes one more part. It looks at
+  `conn.unsent(stream_id)` first: a client whose window has no room for the last
+  event misses the next, instead of having them all kept for it. A reset stream's
+  timer is closed by the worker. A shutdown ends the stream at its next tick, once
+  the client has taken what was left of it.
 - **The bridge.** `serve_http2_request` writes an HTTP/1.1 request from the
   pseudo-headers and fields, dropping connection-specific ones
   (RFC 9113 §8.2.2), and calls `handle`. `frame_h1_response` parses the reply
@@ -166,8 +197,8 @@ from a handler that takes the preface over, as this one does.
     The one to know: several requests of one connection run at once, so what
     belongs to a request goes in its `watch_payload`, never in a table under
     `client_fd` or `event_loop.conn_id()`.
-  - A response goes out when it is complete: no server-sent events over HTTP/2
-    here. A stream that writes without end is reset when 8 MiB wait on its
+  - A response goes out when it is complete: server-sent events are the native
+    path's. A stream that writes without end is reset when 8 MiB wait on its
     connection.
   - A reply due on a fd the application owns (a pooled database connection,
     `watch_fd_persistent`) is consumed in its turn even when its stream was
@@ -241,7 +272,8 @@ v -cc gcc test examples/http2_cleartext/src
 `-cc gcc` matters: under tcc the takeover is unavailable (the preface gets
 a 501), so the end-to-end test skips itself and plain `v test` passes
 without exercising it. [main_test.v](src/main_test.v) runs without sockets:
-the HTTP/1.1 routes, the GOAWAY for a non-HTTP/1.x version, the 501 when no
+the HTTP/1.1 routes, the native path against the bridge, server-sent events to a
+client that reads and to one that does not, the GOAWAY for a non-HTTP/1.x version, the 501 when no
 worker can take over, and the whole bridge driven as a bare `ConnHandler`
 (GET, POST with a body, a peer GOAWAY that keeps the connection serving, a
 stream that parks and resumes, one that cannot wait, a wait that outlives its
@@ -254,7 +286,8 @@ server (epoll on Linux, kqueue on macOS, IOCP on Windows) through `vtest`: the
 preface, requests and a PING on one connection, HTTP/1.1 on another connection
 to the same port, and (not on Windows) `/slow` over both protocols, with `/` on
 another stream not waiting behind the parked one, `/slow` on 3 and on 128
-streams at once, and a graceful shutdown while streams wait.
+streams at once, `/events` beside other requests, and a graceful shutdown while
+streams wait.
 [shared_fd_end_to_end_test.v](src/shared_fd_end_to_end_test.v) runs an
 application whose requests share one fd, as those of a pooled database
 connection do: streams reset, timed out and answered early, and clients that
