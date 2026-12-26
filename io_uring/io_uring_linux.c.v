@@ -1012,7 +1012,7 @@ pub fn pool_release_from_ptr(worker &Worker, mut c Connection) {
 
 // ==================== IO Uring Operations ====================
 
-// Prepare accept operation (multishot when supported)
+// Prepare accept operation (multishot when supported), of close-on-exec fds
 // Returns true if SQE was successfully obtained, false otherwise
 pub fn prepare_accept(ring &Ring, socket_fd int, multishot bool) bool {
 	sqe := next_sqe(ring)
@@ -1024,7 +1024,7 @@ pub fn prepare_accept(ring &Ring, socket_fd int, multishot bool) bool {
 			opcode:    ioring_op_accept
 			ioprio:    if multishot { ioring_accept_multishot } else { u16(0) }
 			fd:        socket_fd
-			op_flags:  if multishot { u32(C.SOCK_NONBLOCK) } else { u32(0) }
+			op_flags:  u32(C.SOCK_CLOEXEC) | if multishot { u32(C.SOCK_NONBLOCK) } else { u32(0) }
 			user_data: encode_user_data(op_accept, nil)
 		}
 	}

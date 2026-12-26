@@ -93,9 +93,9 @@ pub:
 	on_write fn (fd int) @[required]
 }
 
-// Create a new epoll instance. Returns fd or <0 on error.
+// Create a new epoll instance, closed on exec. Returns fd or <0 on error.
 pub fn create_epoll_fd() int {
-	epoll_fd := C.epoll_create1(0)
+	epoll_fd := C.epoll_create1(C.EPOLL_CLOEXEC)
 	if epoll_fd < 0 {
 		C.perror(c'epoll_create1')
 	}

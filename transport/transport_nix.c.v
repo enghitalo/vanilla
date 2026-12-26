@@ -73,6 +73,21 @@ fn set_nonblocking(fd int) {
 	}
 }
 
+// dial_socket opens a non-blocking stream socket of `family`, or returns < 0.
+// On Linux a process the server starts does not inherit it; elsewhere it does
+// (#315).
+fn dial_socket(family int) int {
+	$if linux {
+		return C.socket(family, C.SOCK_STREAM | C.SOCK_NONBLOCK | C.SOCK_CLOEXEC, 0)
+	} $else {
+		fd := C.socket(family, C.SOCK_STREAM, 0)
+		if fd >= 0 {
+			set_nonblocking(fd)
+		}
+		return fd
+	}
+}
+
 // dial_tcp starts a NON-BLOCKING IPv4 connect and returns the fd immediately.
 // The connect is usually still in flight (EINPROGRESS): park on the fd with
 // `event_loop.watch_fd(fd, .writable, ...)` + `.suspend`; when it fires, the
@@ -86,11 +101,10 @@ pub fn dial_tcp(ipv4 string, port int) !int {
 	if C.inet_pton(C.AF_INET, &char(ipv4.str), voidptr(&addr.sin_addr)) != 1 {
 		return error('dial_tcp: invalid IPv4 address ${ipv4}')
 	}
-	fd := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
+	fd := dial_socket(C.AF_INET)
 	if fd < 0 {
 		return error('dial_tcp: socket creation failed')
 	}
-	set_nonblocking(fd)
 	if C.connect(fd, voidptr(&addr), sizeof(C.transport_sockaddr_in)) < 0 {
 		if C.errno != C.EINPROGRESS {
 			C.close(fd)
@@ -114,11 +128,10 @@ pub fn dial_unix(path string) !int {
 	C.vanilla_memset(voidptr(&addr), 0, sizeof(C.transport_sockaddr_un))
 	addr.sun_family = u16(C.AF_UNIX)
 	C.vanilla_memcpy(voidptr(&addr.sun_path[0]), path.str, u64(path.len))
-	fd := C.socket(C.AF_UNIX, C.SOCK_STREAM, 0)
+	fd := dial_socket(C.AF_UNIX)
 	if fd < 0 {
 		return error('dial_unix: socket creation failed')
 	}
-	set_nonblocking(fd)
 	if C.connect(fd, voidptr(&addr), sizeof(C.transport_sockaddr_un)) < 0 {
 		e := C.errno
 		C.close(fd)

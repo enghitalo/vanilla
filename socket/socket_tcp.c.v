@@ -24,8 +24,8 @@ fn C.getpeername(fd int, addr voidptr, addrlen &u32) int
 fn C.inet_ntop(af int, src voidptr, dst &char, size int) &char
 
 $if linux {
-	// accept4 sets the client socket non-blocking atomically, saving the two
-	// fcntl() syscalls that set_blocking() would otherwise do per connection.
+	// accept4 sets the client socket non-blocking and close-on-exec atomically,
+	// saving the fcntl() syscalls that would otherwise do it per connection.
 	fn C.accept4(sockfd int, address voidptr, addrlen voidptr, flags int) int
 }
 
@@ -145,11 +145,12 @@ pub fn set_nosigpipe(fd int) {
 }
 
 // accept_client accepts a connection and returns a NON-BLOCKING client fd
-// (or <0). On Linux this is a single accept4() syscall; elsewhere it falls
-// back to accept() + fcntl (+ SO_NOSIGPIPE on darwin).
+// (or <0). On Linux this is a single accept4() syscall, and a process the
+// server starts does not inherit the fd; elsewhere it falls back to accept() +
+// fcntl (+ SO_NOSIGPIPE on darwin), and it does (#315).
 pub fn accept_client(server_fd int) int {
 	$if linux {
-		return C.accept4(server_fd, C.NULL, C.NULL, C.SOCK_NONBLOCK)
+		return C.accept4(server_fd, C.NULL, C.NULL, C.SOCK_NONBLOCK | C.SOCK_CLOEXEC)
 	} $else $if windows {
 		// Winsock SOCKET handles are 32-bit-significant, so the int fd
 		// convention holds (INVALID_SOCKET truncates to -1). The accepted
@@ -296,12 +297,10 @@ pub fn create_server_socket(port int) !int {
 	$if windows {
 		return create_server_socket_on_windows(port)
 	} $else {
-		server_fd := C.socket(C.AF_INET, C.SOCK_STREAM, 0)
+		server_fd := listener_socket(C.AF_INET)
 		if server_fd < 0 {
 			return listen_error(-1, 'socket', port)
 		}
-
-		set_blocking(server_fd, false)
 
 		opt := 1
 		// On Linux, also set SO_REUSEPORT for load balancing between threads

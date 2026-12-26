@@ -28,6 +28,21 @@ fn C.vanilla_memset(voidptr, int, u64) voidptr
 fn C.vanilla_memcpy(voidptr, voidptr, u64) voidptr
 fn C.unlink(&char) int
 
+// listener_socket opens a non-blocking stream socket of `family` for a
+// listener, or returns < 0. On Linux a process the server starts does not
+// inherit it; elsewhere it does (#315).
+fn listener_socket(family int) int {
+	$if linux {
+		return C.socket(family, C.SOCK_STREAM | C.SOCK_NONBLOCK | C.SOCK_CLOEXEC, 0)
+	} $else {
+		fd := C.socket(family, C.SOCK_STREAM, 0)
+		if fd >= 0 {
+			set_blocking(fd, false)
+		}
+		return fd
+	}
+}
+
 // fill_sockaddr_un zeroes and fills an AF_UNIX address, or errors when the
 // path cannot fit (a filesystem path, not abstract-namespace: no NUL-prefix).
 fn fill_sockaddr_un(path string, mut a C.sockaddr_un) ! {
@@ -57,11 +72,10 @@ pub fn unlink_socket_path(path string) {
 pub fn create_unix_server_socket(path string) !int {
 	mut addr := C.sockaddr_un{}
 	fill_sockaddr_un(path, mut addr)!
-	server_fd := C.socket(C.AF_UNIX, C.SOCK_STREAM, 0)
+	server_fd := listener_socket(C.AF_UNIX)
 	if server_fd < 0 {
 		return error('unix socket creation failed')
 	}
-	set_blocking(server_fd, false)
 	unlink_socket_path(path)
 	println('[socket] Binding to unix:${path}')
 	if C.bind(server_fd, voidptr(&addr), sizeof(C.sockaddr_un)) < 0 {
