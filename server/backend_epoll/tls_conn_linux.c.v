@@ -22,18 +22,10 @@ module backend_epoll
 //     that refuses it: their regions go out as bytes, the first chunk behind
 //     the headers (tls_file_lead), the rest a chunk at a time
 //     (tls_file_chunk);
-//   • the order around a file: the plain path keeps it by reading a region
-//     still pending into write_buf before the next answer is appended
-//     (materialise_file), but whole, and a large one would trip the 8 MiB
-//     pending-write cap (core.max_pending_write_bytes). A TLS connection
-//     sends the file first instead (send_file_first) ahead of the next
-//     pipelined request, and when the socket cannot take it all it is
-//     held: nothing more is read or answered until it drains
-//     (ConnState.held), as the old TLS worker did. A 100 Continue waits for
-//     the file on both paths, and holds the connection too.
-//     (Two rare paths still read the file whole, as the plain path does: a
-//     request too large to buffer, answered 413, or a streamed upload
-//     pipelined behind the file.)
+//   • the order around a file is the plain path's: the file goes first
+//     (send_file_first), and when the socket cannot take it all the
+//     connection is held: nothing more is read or answered until it drains
+//     (ConnState.held);
 //   • a parked request's client: its bytes are records, so a raw peek cannot
 //     tell a close_notify from data; they go through the session
 //     (tls_while_parked);
@@ -154,7 +146,7 @@ fn tls_send(mut cs ConnState, fd int, ptr &u8, len int) int {
 // connection (established, maybe with a request already waiting), false
 // while the handshake waits, after it failed and closed the connection, or
 // while the connection is held behind a file (send_file_first): what the
-// client sent then waits until the file is out.
+// client sent then waits until the file is out, as on the plain path.
 @[noinline]
 fn tls_on_readable(epoll_fd int, fd int, ev u32, mut cs ConnState, active_conns &core.Counter, mut st PlainState) bool {
 	fin := ev & u32(C.EPOLLRDHUP) != 0

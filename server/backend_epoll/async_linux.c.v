@@ -1064,6 +1064,11 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 				state)
 			return
 		}
+		if cs.read_buf.len > req_cap {
+			// Its 413 waited for a file (refuse_large_request).
+			refuse_large_request(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			return
+		}
 	}
 	for {
 		// Streaming-drain: a large body detected below is consumed off the socket
@@ -1159,13 +1164,7 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 			break // upgraded mid-burst — flush the 101 below, then hand the socket off
 		}
 		if cs.read_buf.len > req_cap {
-			// The 413 follows any file region still owed to an earlier response
-			// (emitted as bytes first, as drain_requests does); after a short read
-			// of it, only what is there goes out.
-			if cs.file_remaining <= 0 || materialise_file(mut cs) {
-				cs.write_buf << response.status_413_response
-			}
-			flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			refuse_large_request(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 			return
 		}
 	}
@@ -1227,6 +1226,26 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 	// Every response of this burst is out: a request boundary (arm_idle_deadline
 	// declines if anything is still pending, buffered or parked).
 	arm_idle_deadline(mut st, mut cs)
+}
+
+// refuse_large_request answers a request past max_request_bytes with a 413 and
+// closes. A file region still owed to an earlier response goes out first: the
+// connection is held if the socket cannot take it all, and serve_conn comes back
+// here once it is out.
+@[noinline]
+fn refuse_large_request(epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
+	if cs.file_remaining > 0 {
+		sent := send_file_first(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+		if sent < 0 {
+			return
+		}
+		if sent == 0 {
+			end_read_deadline(mut st, mut cs)
+			return
+		}
+	}
+	cs.write_buf << response.status_413_response
+	flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 }
 
 // end_parked_burst ends a burst whose last served request parked: reading stops
@@ -1571,11 +1590,15 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 		return 0 // head not complete in the buffer yet — grow/recv more
 	}
 	content_length := total - head_len
+	// A file region deferred by an earlier response of this burst goes out ahead
+	// of anything appended below, as in drain_requests. That also keeps drain_off
+	// honest, since everything before it answers earlier requests.
+	//
 	// Answered before its body is read, an upload would add its answer to all that
 	// a client which sends more of them than it reads has waiting (vanilla#506).
 	// Past the cap it is held until that is out: the client may well be reading,
 	// so it is not cut as in drain_requests.
-	if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
+	if cs.file_remaining > 0 || cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
 		sent := send_file_first(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 		if sent < 0 {
 			return 2
@@ -1584,14 +1607,6 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 			end_read_deadline(mut st, mut cs)
 			return 3
 		}
-	}
-	// A file region deferred by an earlier response of this burst must go out
-	// (as bytes) ahead of anything appended below: the same ordering rule as
-	// drain_requests. It also keeps drain_off honest, since everything before
-	// it answers earlier requests. A short read closes, as there.
-	if cs.file_remaining > 0 && !materialise_file(mut cs) {
-		flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
-		return 2
 	}
 	// max_body_bytes must hold on the STREAMED path too: the framed path rejects
 	// an oversized declared body with 413 (frame_request_length_lim_idx), and a
@@ -1690,9 +1705,9 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 // response to write_buf, and STOPS at the first request that suspends (it parks;
 // the rest stay buffered and are drained when the watch resumes). Mirrors the
 // synchronous drain_requests but with the async step contract. Returns false if
-// the connection was closed (the caller must not touch it), or held: a TLS
-// connection whose file did not fit the socket ahead of the next request (see
-// send_file_first), which the caller leaves as it is.
+// the connection was closed (the caller must not touch it), or held: its file
+// did not fit the socket ahead of the next request (send_file_first), and the
+// caller leaves it as it is.
 @[direct_array_access; manualfree]
 fn drain_requests(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState, state voidptr) bool {
 	mut pos := 0
@@ -1707,31 +1722,24 @@ fn drain_requests(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, lim
 		if total == -1 {
 			break // incomplete — wait for more bytes
 		}
-		// A file deferred by an earlier request in this batch must be emitted (as
-		// bytes, in order) BEFORE anything else is appended: this next response,
-		// or the error that ends the batch. A short read (the file shrank) would
-		// leave that body shorter than its Content-Length, with what follows read
-		// as its tail: stop answering, send what is there and close. A TLS
-		// connection sends the file itself first instead, and is held if the
-		// socket cannot take it all (send_file_first).
+		// A file deferred by an earlier request in this batch goes out BEFORE
+		// anything is appended: this next response, or the error that ends the
+		// batch. If the socket cannot take all of it, the connection is held
+		// (send_file_first), and this request, complete, waits with no read
+		// deadline. Read into the buffer, a large file would take its size in
+		// memory, and be cut short at the cap below (#338). A small one is read
+		// into it, and goes out with the batch (file_ahead).
 		if cs.file_remaining > 0 {
-			if cs.tls != tls_plain {
-				sent := send_file_first(epoll_fd, fd, limits, active_conns, mut st, mut cs)
-				if sent < 0 {
-					return false
+			sent := file_ahead(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			if sent < 0 {
+				return false
+			}
+			if sent == 0 {
+				compact_read_buf(mut cs, pos)
+				end_read_deadline(mut st, mut cs)
+				if pos > 0 {
+					cs.sent_100 = false
 				}
-				if sent == 0 {
-					// Held: this request, complete, waits for the file to drain,
-					// with no read deadline running meanwhile.
-					compact_read_buf(mut cs, pos)
-					end_read_deadline(mut st, mut cs)
-					if pos > 0 {
-						cs.sent_100 = false
-					}
-					return false
-				}
-			} else if !materialise_file(mut cs) {
-				flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 				return false
 			}
 		}
