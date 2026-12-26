@@ -1630,8 +1630,8 @@ fn hold_below(n int, fd int) []int {
 	return held
 }
 
-// A late reply reaches nobody (#322). The park's deadline (500 ms) passes
-// before the upstream answers (700 ms): the client gets its 504, and the
+// A late reply reaches nobody (#322). The park's deadline (2 s) passes
+// before the upstream answers (2.6 s): the client gets its 504, and the
 // connection that owes the reply is closed, not pooled. With max_conns: 1 the
 // next call dials a fresh connection and gets its own answer while the late
 // one arrives on the old connection, and a call after that reuses the fresh
@@ -1645,7 +1645,7 @@ fn test_late_reply_after_a_park_deadline_reaches_nobody() {
 			max_conns:           1
 			response_timeout_ms: deadline_long_ms
 		}, server.Limits{
-			park_timeout_ms: 500
+			park_timeout_ms: 2000 // well above the 800 ms of r2, on a busy machine too
 		}, [], probe_handler(pr)) or { panic(err) }
 		defer {
 			e.stop()
@@ -1675,9 +1675,9 @@ fn test_late_reply_after_a_park_deadline_reaches_nobody() {
 		mut buf := []u8{len: 4096}
 		sw := time.new_stopwatch()
 		testkit.fd_wait_writable(a, 1000)
-		assert testkit.fd_write_all(a, 'GET /up/late/700 HTTP/1.1\r\nHost: edge\r\n\r\n'.bytes(),
+		assert testkit.fd_write_all(a, 'GET /up/late/2600 HTTP/1.1\r\nHost: edge\r\n\r\n'.bytes(),
 			1000)
-		read_response(a, mut acc, mut buf, 3000)
+		read_response(a, mut acc, mut buf, 6000)
 		r1 := acc.bytestr()
 		ms := sw.elapsed().milliseconds()
 		eprintln('[${mode} late reply] first call: ${brief(r1)} after ${ms} ms')
@@ -1703,9 +1703,9 @@ fn test_late_reply_after_a_park_deadline_reaches_nobody() {
 			}
 		}
 		assert landed, '${mode}: no client was accepted on the freed fd ${freed}'
-		r2 := get(p, '/delay/300') // in flight when the late reply comes
+		r2 := get(p, '/delay/800') // in flight when the late reply comes
 		assert status_of(r2) == 200 && body_of(r2) == '{"status":"paid"}', '${mode}: ${r2}'
-		for sw.elapsed().milliseconds() < 900 {
+		for sw.elapsed().milliseconds() < 2800 {
 			time.sleep(10 * time.millisecond) // the late reply has come and gone
 		}
 		r3 := get(p, '/ok')
