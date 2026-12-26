@@ -171,6 +171,9 @@ mut:
 	// conn_id is the connection's identity (core.EventLoop.conn_id), drawn
 	// when this state is given to a connection (conn_for).
 	conn_id u64
+	// On a taken-over connection that is parked: where the bytes its ConnHandler
+	// has not consumed yet start in read_buf (drain_takeover). 0 otherwise.
+	read_off int
 	// The subscription (push_windows.c.v): its wake fn (nil: not subscribed)
 	// and state.
 	wake_fn   core.WakeFn = unsafe { nil }
@@ -731,6 +734,7 @@ fn (mut w WinWorker) close_conn(fd int, mut cs WinConn) {
 	cs.fd = -1
 	cs.write_off = 0
 	cs.http_end = 0
+	cs.read_off = 0
 	cs.read_deadline = 0
 	cs.write_deadline = 0
 	cs.file_fd = -1
@@ -833,7 +837,8 @@ fn (mut w WinWorker) wait_writable(fd int, mut cs WinConn) bool {
 // waits for a request and read_buf has room, else, and always with TLS, a
 // notice (see the top of this file). None after the peer's EOF, nor behind a
 // parked request once read_buf holds as much as a request may be: the rest
-// waits in the socket until the park ends. Returns false if the connection was
+// waits in the socket until the park ends, or until half of the buffer is
+// consumed (WinConn.read_off). Returns false if the connection was
 // closed: it is gone already.
 fn (mut w WinWorker) arm_recv(fd int, mut cs WinConn) bool {
 	if cs.receiving != win_recv_none || cs.eof {
@@ -842,7 +847,8 @@ fn (mut w WinWorker) arm_recv(fd int, mut cs WinConn) bool {
 	mut into := unsafe { &u8(cs.read_buf.data) }
 	mut room := 0
 	if cs.awaiting_fd >= 0 {
-		if cs.read_buf.len >= w.req_cap && cs.awaiting_fd != fd {
+		if cs.read_buf.len >= w.req_cap && cs.awaiting_fd != fd
+			&& cs.read_off < cs.read_buf.len - cs.read_off {
 			return true
 		}
 	} else if !cs.close_after_flush && cs.tls == win_tls_plain {
@@ -897,10 +903,12 @@ fn (mut w WinWorker) park(mut cs WinConn, ext_fd int) {
 // request is re-armed here with a fresh budget. A parked request has none:
 // its wait is its watch's, and what is buffered behind it is not being served.
 // A taken-over connection has one only while part of a frame is buffered: it
-// goes whenever its buffer is empty (between messages).
+// goes whenever its buffer is empty (between messages), and once its peer has
+// ended its side: the rest of the frame cannot come, and what the connection
+// still sends (takeover_eof) would be cut in the middle (#500).
 @[inline]
 fn (mut w WinWorker) update_read_deadline(mut cs WinConn) {
-	if cs.awaiting_fd < 0 && (cs.read_buf.len > 0 || cs.body_drain > 0) {
+	if cs.awaiting_fd < 0 && !cs.eof && (cs.read_buf.len > 0 || cs.body_drain > 0) {
 		if w.limits.read_timeout_ms > 0 && cs.read_deadline == 0 {
 			cs.read_deadline = w.now + u64(w.limits.read_timeout_ms) * 1_000_000
 			w.parked++
@@ -921,6 +929,7 @@ fn (mut w WinWorker) begin_close(mut cs WinConn) {
 	unsafe {
 		cs.read_buf.len = 0
 	}
+	cs.read_off = 0
 	if cs.read_deadline != 0 {
 		cs.read_deadline = 0
 		cs.idle = false
@@ -1097,7 +1106,7 @@ fn (mut w WinWorker) serve(fd int, mut cs WinConn, got int) {
 // (drain_requests) and keeps the per-request state in step; a taken-over
 // connection's bytes go to its ConnHandler instead (drain_takeover). Returns false
 // when the connection is now closing (begin_close): a framing error, a
-// .close, a flood, or a request past Limits.max_request_bytes.
+// .close, or a request past Limits.max_request_bytes.
 @[direct_array_access]
 fn (mut w WinWorker) dispatch(fd int, mut cs WinConn) bool {
 	if cs.takeover != unsafe { nil } {
@@ -1147,10 +1156,11 @@ fn (mut w WinWorker) dispatch(fd int, mut cs WinConn) bool {
 
 // drain_requests answers every complete buffered request into write_buf, in
 // order, until one parks: the requests behind a parked one wait for its
-// continuation, and those behind a large file region may have to wait for the
-// file (file_first). Returns false if the connection must close once what was
-// appended is out (a framing error, .close, a flood, or a .suspend that armed
-// no watch, which nothing would ever resume).
+// continuation, and those behind a large file region, or more than
+// core.max_pending_write_bytes unsent, may have to wait for that (file_first).
+// Returns false if the connection must close once what was appended is out (a
+// framing error, .close, or a .suspend that armed no watch, which nothing would
+// ever resume).
 @[direct_array_access]
 fn (mut w WinWorker) drain_requests(fd int, mut cs WinConn) bool {
 	mut pos := 0
@@ -1167,11 +1177,12 @@ fn (mut w WinWorker) drain_requests(fd int, mut cs WinConn) bool {
 		// A file region an earlier request queued goes ahead of anything
 		// appended from here on: this request's response, or the error that
 		// ends the batch. After a short read, what is there goes out, then the
-		// close.
-		if cs.file_remaining > 0 {
+		// close. And with more than the cap unsent, all of that goes out first:
+		// the client may be reading, so it is not cut (#512).
+		if cs.file_remaining > 0 || cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
 			sent := w.file_first(fd, mut cs, core.max_pending_write_bytes)
 			if sent == 0 {
-				break // held: this request waits for the file
+				break // held: this request waits for what is unsent
 			}
 			if sent < 0 {
 				alive = false
@@ -1223,10 +1234,6 @@ fn (mut w WinWorker) drain_requests(fd int, mut cs WinConn) bool {
 			// the write buffer first; one that came short, or is too large
 			// for that, ends the connection once what is there is out.
 			alive = win_takeover_file(mut cs)
-			break
-		}
-		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
-			alive = false // peer pipelines without reading responses
 			break
 		}
 	}
@@ -1374,16 +1381,20 @@ fn (mut w WinWorker) flush(fd int, mut cs WinConn) int {
 		cs.write_deadline = 0
 		w.parked--
 	}
+	if cs.flush_asked {
+		// Whichever pass sent it: with the deadline gone, no other sign may come.
+		w.queue_flushed(fd, mut cs)
+	}
 	return 1
 }
 
 // win_drop_sent moves the bytes that wait in write_buf to its front, over the
 // sent ones (flush, at a full socket): the epoll worker's drop_sent, which has
 // the reasons (#479). Only past core.max_pending_write_bytes, with at least as
-// much sent as waits, and no more than that cap waiting: a larger rest has the next
-// upload wait for it, and most else that adds to it cut. No send is in the kernel meanwhile
-// (they are not overlapped), and one that TLS has to retry may come from another
-// address (tls.Session.write_from).
+// much sent as waits, and no more than that cap waiting: a larger rest has the
+// next request wait for it, and an application that adds to it cut. No send is
+// in the kernel meanwhile (they are not overlapped), and one that TLS has to
+// retry may come from another address (tls.Session.write_from).
 @[inline]
 fn win_drop_sent(mut cs WinConn) {
 	waits := cs.write_buf.len - cs.write_off
@@ -1490,9 +1501,6 @@ fn (mut w WinWorker) on_writable(fd int, mut cs WinConn, failed bool) {
 			return // still waiting for room
 		}
 	}
-	if cs.flush_asked {
-		w.queue_flushed(fd, mut cs)
-	}
 	if cs.held {
 		// What held the connection is out (file_first): serve what
 		// waited behind it.
@@ -1542,6 +1550,12 @@ fn (mut w WinWorker) on_readable_parked(fd int, mut cs WinConn) {
 		return
 	}
 	for {
+		if cs.read_buf.len == cs.read_buf.cap && cs.read_off >= cs.read_buf.len - cs.read_off {
+			// What was consumed before the park is half of a full buffer: what
+			// moves is no more than that.
+			win_consume(mut cs, cs.read_off)
+			cs.read_off = 0
+		}
 		if cs.read_buf.len == cs.read_buf.cap {
 			if cs.read_buf.len >= w.req_cap {
 				return // the rest waits in the socket: no receive (arm_recv)
@@ -2011,7 +2025,7 @@ fn (mut w WinWorker) resume(fd int, mut cs WinConn, ext_fd int, ready_err bool) 
 	if step == .suspend && armed >= 0 {
 		w.park(mut cs, armed)
 		// A parked request that keeps appending to a client that does not
-		// read is cut off like a pipelining flood.
+		// read is cut off: no next request is there to hold back.
 		if w.end_burst(fd, mut cs) && win_pending_own(cs) > core.max_pending_write_bytes {
 			w.close_conn(fd, mut cs)
 		}

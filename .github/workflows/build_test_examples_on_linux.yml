@@ -119,6 +119,12 @@ jobs:
         shell: bash
         run: |
           v -cc gcc -no-parallel test http2/
+      # websocket/: the frame codec, and the Sec-WebSocket-Accept key, which
+      # allocates nothing. The examples run them behind a server.
+      - name: Run websocket module tests
+        shell: bash
+        run: |
+          v -cc gcc -no-parallel test websocket/
       # transport/: dial_addr over IPv4 and IPv6 loopback (tuning and
       # close-on-exec read back), the Resolver (lookups in parallel, asks per
       # host, stop()), and under -gc none, where mallinfo2 sees every

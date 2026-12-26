@@ -201,7 +201,9 @@ fn check_pipelined_queries_over_tls(backend server.IOBackend) ! {
 // requests than the 4 pooled connections, so queries from different clients
 // interleave on each connection's pipeline. Accept spreads the 24
 // round-robin, 12 per worker: within a worker's 2 x max_inflight (16)
-// pipeline slots, so nothing is shed (503) and every answer is exact.
+// pipeline slots, so nothing is shed (503) and every answer is exact. Not for
+// io_uring as it is: there the kernel picks the worker, and one may get more
+// than 16.
 fn drive_pipelined(backend server.IOBackend, big bool) ! {
 	mut scripts := []vtest.Script{}
 	for c in 0 .. 24 {

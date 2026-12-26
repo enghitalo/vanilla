@@ -137,8 +137,8 @@ jobs:
         shell: bash
         run: |
           failed=0
-          for t in tests/takeover_test.v server/takeover_windows_test.v \
-            tests/conn_id_test.v tests/conn_push_test.v; do
+          for t in tests/takeover_test.v tests/takeover_parks_test.v \
+            server/takeover_windows_test.v tests/conn_id_test.v tests/conn_push_test.v; do
             v -cc gcc test $t || failed=1
           done
           exit $failed

@@ -2440,6 +2440,34 @@ fn check_push_flushed_goes_on_after_half_a_frame(backend server.IOBackend) ! {
 	assert cp_until(&c.closed, 1, 5000) == 1
 }
 
+// The same client never reads: write_timeout_ms ends its connection, also if a
+// flush at the FIN had room for all that was left of a piece.
+fn check_push_flushed_ends_for_a_client_that_never_reads(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(server.ServerConfig{
+		...cp_config(backend, 1, 0, 0)
+		limits: server.Limits{
+			read_timeout_ms:  500
+			write_timeout_ms: 800
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	c := unsafe { cp }
+	mut a, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	a.send('big 64\npin')!
+	time.sleep(100 * time.millisecond)
+	C.shutdown(a.fd, C.SHUT_WR)
+	assert cp_until(&c.closed, 1, 5000) == 1, 'still open'
+}
+
 // A client that ends its side after asking, as `nc -N` does, still gets every
 // piece, then the end: its FIN comes behind the request in one read, or once
 // the connection waits for it to read.
@@ -2852,6 +2880,12 @@ fn test_epoll_push_flushed_goes_on_after_a_fin() ! {
 fn test_epoll_push_flushed_goes_on_after_half_a_frame() ! {
 	$if linux {
 		check_push_flushed_goes_on_after_half_a_frame(.epoll)!
+	}
+}
+
+fn test_epoll_push_flushed_ends_for_a_client_that_never_reads() ! {
+	$if linux {
+		check_push_flushed_ends_for_a_client_that_never_reads(.epoll)!
 	}
 }
 
@@ -3644,6 +3678,18 @@ fn test_iocp_push_flushed_once_per_ask() ! {
 fn test_iocp_push_flushed_waits_for_the_client() ! {
 	$if windows {
 		check_push_flushed_waits_for_the_client(.iocp)!
+	}
+}
+
+fn test_iocp_push_flushed_goes_on_after_half_a_frame() ! {
+	$if windows {
+		check_push_flushed_goes_on_after_half_a_frame(.iocp)!
+	}
+}
+
+fn test_iocp_push_flushed_ends_for_a_client_that_never_reads() ! {
+	$if windows {
+		check_push_flushed_ends_for_a_client_that_never_reads(.iocp)!
 	}
 }
 
