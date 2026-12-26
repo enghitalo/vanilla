@@ -102,7 +102,8 @@ fn (mut c PgConn) set_backend_key(payload []u8) {
 // err.sqlstate == '57014'`. event_loop is the worker's, as handed to a handler
 // or a continuation: the exchange runs as a background watch on it, which the
 // epoll, io_uring and kqueue workers run (elsewhere cancel fails and sends
-// nothing). A cancel already in flight on this connection makes this a no-op.
+// nothing, unless its connect is over at once: the request is out then). A cancel
+// already in flight on this connection makes this a no-op.
 pub fn (mut c PgConn) cancel(mut event_loop core.EventLoop) ! {
 	if c.state != .ready || c.fd < 0 {
 		return error('pg: cancel: the connection is not live')
