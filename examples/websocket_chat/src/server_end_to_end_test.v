@@ -201,10 +201,11 @@ fn check_chat_between_workers(backend server.IOBackend) ! {
 	defer {
 		ana.close()
 	}
-	// Accept round-robins: the next connections alternate workers.
+	// Accept round-robins, or on io_uring the kernel picks: one of the next
+	// connections lands on the other worker.
 	mut bo, bo_worker := ws_join(h.port(), 'bo')!
 	mut extra := []WsClient{}
-	for bo_worker == ana_worker && extra.len < 3 {
+	for bo_worker == ana_worker && extra.len < 31 {
 		extra << bo
 		bo, bo_worker = ws_join(h.port(), 'bo')!
 	}

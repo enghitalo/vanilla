@@ -345,7 +345,8 @@ concatenates, interpolates or allocates per request. The
   each: `core.default_max_request_bytes` (8 MiB, the request ceiling when
   `Limits.max_request_bytes` is 0; also the h2 body cap) and
   `core.max_pending_write_bytes` (8 MiB, the write-side cap, which also bounds
-  `push_watermark_bytes`).
+  `push_watermark_bytes`; past it the next request waits on poll, IOCP and
+  kqueue, and the connection is closed on epoll and io_uring, #512).
 
 ### 28. Remove Dead Code — ✅ RESOLVED
 - **Resolution:** `examples/veb_like/main.v` and its commented-out blocks were

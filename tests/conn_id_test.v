@@ -693,9 +693,9 @@ fn check_conn_id_in_tombstone_run(backend server.IOBackend, after_queue bool) ! 
 	assert d.reports(2, 3000) == [dr[0], dr[0]], d.acc.bytestr()
 }
 
-// Two workers: accept round-robins, so a number one worker's connection
-// freed goes to the next connection, on the other worker. The ids never
-// repeat across them.
+// Two workers: accept round-robins, or on io_uring the kernel picks, so a
+// number one worker's connection freed goes sooner or later to a connection
+// on the other worker. The ids never repeat across them.
 fn check_conn_id_unique_across_workers(backend server.IOBackend) ! {
 	testkit.one_cpu()
 	defer {
@@ -708,7 +708,7 @@ fn check_conn_id_unique_across_workers(backend server.IOBackend) ! {
 	}
 	mut seen := map[u64]int{}
 	mut workers_of := map[int]int{} // fd -> the workers that served it, a bit each
-	for _ in 0 .. 12 {
+	for _ in 0 .. 32 {
 		c := ci_once(h.port())!
 		assert c.id != 0
 		assert c.id !in seen, '${backend}: id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd} on worker ${c.worker}'
