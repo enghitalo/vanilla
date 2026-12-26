@@ -149,6 +149,15 @@ fn kq_pending_own(cs &KqConn) int {
 fn (mut w KqWorker) takeover_eof(fd int, mut cs KqConn) bool {
 	if cs.flush_asked {
 		cs.eof = true
+		if cs.awaiting_fd < 0 {
+			// What is left is half a frame, and the rest cannot come. Kept, it
+			// would be given a read deadline again (update_read_deadline, in the
+			// caller's end_burst), which would close the connection in the middle
+			// of the parts (#500). Behind a park there may be whole frames.
+			unsafe {
+				cs.read_buf.len = 0
+			}
+		}
 		if !cs.read_off {
 			w.read_filter(fd, mut cs, false) // it would report the EOF on every wait
 		}
