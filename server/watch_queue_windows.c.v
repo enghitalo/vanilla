@@ -8,9 +8,10 @@
 // The first waiter on a fd is its head and lives in the WinWatch fields, so a
 // fd with one waiter costs no queue and no allocation. Whoever watches the fd
 // while it has a head queues behind it (WinWatch.queue, in arrival order). The
-// fd has ONE poll in the kernel, whoever waits: when it reports,
-// on_watch_event runs the head, and for as long as heads finish, the next one
-// too, until one watches the fd again or nobody is left.
+// fd has ONE poll in the kernel, whoever waits, for what the head waits for
+// (vanilla#445): when it reports, on_watch_event runs the head, and for as
+// long as heads finish, the next one too, until one watches the fd again, the
+// next one waits for something else, or nobody is left.
 //
 // A waiter whose client goes away while it waits is not removed: its reply is
 // still due, in its place, and taking the slot out would hand that reply to
@@ -27,7 +28,8 @@ import socket
 // WinSlot is one waiter behind the head of a fd's queue (WinWatch.queue).
 struct WinSlot {
 mut:
-	client_fd int // the parked connection, win_watch_orphaned (a tombstone) or win_watch_background
+	client_fd int  // the parked connection, win_watch_orphaned (a tombstone) or win_watch_background
+	writable  bool // what the fd is polled for once this one is the head (WinWatch.writable)
 	cont      core.WakeFn = unsafe { nil }
 	udata     voidptr     = unsafe { nil }
 }
@@ -40,9 +42,10 @@ enum WinJoin {
 }
 
 // next_head ends the head of ext_fd's queue: the waiter behind it becomes the
-// head, or the fd is free. The fd's poll is left as it is: gone if it
-// reported (on_watch_event then runs the new head), still there otherwise,
-// and then the new head's.
+// head, or the fd is free. The fd's poll is gone if it reported
+// (on_watch_event then runs the new head, or arms the fd for it). One still in
+// the kernel (the head watched the fd again and is done all the same) is the
+// new head's from here on, for what that one waits for.
 @[direct_array_access]
 fn (mut w WinWorker) next_head(ext_fd int) {
 	i := win_slot(ext_fd)
@@ -53,10 +56,17 @@ fn (mut w WinWorker) next_head(ext_fd int) {
 	w.watches[i].client_fd = w.watches[i].queue[0].client_fd
 	w.watches[i].cont = w.watches[i].queue[0].cont
 	w.watches[i].udata = w.watches[i].queue[0].udata
+	writable := w.watches[i].queue[0].writable
 	// In place: the queue's buffer is kept for the next burst. array.delete
 	// moves the rest down in a buffer no slice shares, and nothing slices
 	// this one.
 	w.watches[i].queue.delete(0)
+	if w.watches[i].writable != writable {
+		w.watches[i].writable = writable
+		if unsafe { w.watches[i].poll != nil } && w.watches[i].poll.ov.Internal == status_pending {
+			w.arm_watch(ext_fd, writable)
+		}
+	}
 }
 
 // gave_up reports whether the head of ext_fd's queue, whose continuation is
@@ -169,16 +179,15 @@ fn (mut w WinWorker) take_early() {
 // join_watch records a watch for slot_client on ext_fd, which has a head
 // already: the newcomer waits behind it, on the poll the fd has.
 //   • the poll is in the kernel, or has reported and is not served yet: the
-//     newcomer is queued. An interest other than the one armed replaces it:
-//     the last one asked for wins, as on epoll;
+//     newcomer is queued. The poll stays the head's: what the newcomer waits
+//     for counts once its turn comes (vanilla#445);
 //   • the app closed the fd under its waiters, and ext_fd is a new socket
 //     under the number (retire_stale). The caller then arms it as a fresh
 //     watch.
 // A fd that has reported and whose queue is being served (drain_fd) is not
-// armed at all: the loop runs the newcomer when its turn comes, and it arms
-// the fd if its reply is not there yet. A connection that is queued already
-// (its park timed out behind the head, and its continuation keeps waiting)
-// keeps its place.
+// armed at all: the loop runs the newcomer when its turn comes, or arms the fd
+// for it. A connection that is queued already (its park timed out behind the
+// head, and its continuation keeps waiting) keeps its place.
 @[direct_array_access]
 fn (mut w WinWorker) join_watch(ext_fd int, slot_client int, writable bool, cont core.WakeFn, udata voidptr) WinJoin {
 	i := win_slot(ext_fd)
@@ -187,19 +196,16 @@ fn (mut w WinWorker) join_watch(ext_fd int, slot_client int, writable bool, cont
 			w.retire_stale(ext_fd)
 			return .fresh
 		}
-		if w.watches[i].writable != writable && w.watches[i].poll.ov.Internal == status_pending
-			&& !w.arm_watch(ext_fd, writable) {
-			return .refused
-		}
 	} else if w.watches[i].gone {
 		w.retire_stale(ext_fd)
 		return .fresh
-	} else if w.drain_fd != ext_fd && !w.arm_watch(ext_fd, writable) {
+	} else if w.drain_fd != ext_fd && !w.arm_watch(ext_fd, w.watches[i].writable) {
 		return .refused // unarmed, and no loop is about to run its waiters
 	}
 	if slot_client >= 0 {
 		q := w.queued_slot(ext_fd, slot_client)
 		if q >= 0 {
+			w.watches[i].queue[q].writable = writable
 			w.watches[i].queue[q].cont = cont
 			w.watches[i].queue[q].udata = udata
 			return .queued
@@ -208,6 +214,7 @@ fn (mut w WinWorker) join_watch(ext_fd int, slot_client int, writable bool, cont
 	// Grows to the deepest pipeline the fd has carried, then reused.
 	w.watches[i].queue << WinSlot{
 		client_fd: slot_client
+		writable:  writable
 		cont:      cont
 		udata:     udata
 	}
@@ -292,12 +299,12 @@ fn (mut w WinWorker) register_orphan_watch(mut ev core.EventLoop, ext_fd int, wr
 	if ext_fd != w.run_src && ext_fd == w.orphan_step {
 		// The tombstone this run left there: the last in line, or the head
 		// when nobody was ahead.
-		if unsafe { w.watches[i].poll != nil } && w.watches[i].writable != writable
-			&& !w.arm_watch(ext_fd, writable) {
+		last := w.watches[i].queue.len - 1
+		if last < 0 && w.watches[i].writable != writable && !w.arm_watch(ext_fd, writable) {
 			return
 		}
-		last := w.watches[i].queue.len - 1
 		if last >= 0 {
+			w.watches[i].queue[last].writable = writable
 			w.watches[i].queue[last].cont = cont
 			w.watches[i].queue[last].udata = udata
 		} else {

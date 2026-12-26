@@ -128,7 +128,7 @@ jobs:
           failed=0
           for t in tests/watch_park_test.v tests/park_deadline_test.v \
             tests/orphaned_run_test.v tests/late_detach_test.v \
-            tests/stale_watch_slot_test.v; do
+            tests/stale_watch_slot_test.v tests/shared_fd_interest_test.v; do
             v -cc gcc test $t || failed=1
           done
           exit $failed
