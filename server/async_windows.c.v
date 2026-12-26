@@ -1378,10 +1378,10 @@ fn (mut w WinWorker) flush(fd int, mut cs WinConn) int {
 // win_drop_sent moves the bytes that wait in write_buf to its front, over the
 // sent ones (flush, at a full socket): the epoll worker's drop_sent, which has
 // the reasons (#479). Only past core.max_pending_write_bytes, with at least as
-// much sent as waits, and no more than that cap waiting: a larger rest has the next
-// request wait for it, and an application that adds to it cut. No send is in the kernel meanwhile
-// (they are not overlapped), and one that TLS has to retry may come from another
-// address (tls.Session.write_from).
+// much sent as waits, and no more than that cap waiting: a larger rest has the
+// next request wait for it, and an application that adds to it cut. No send is
+// in the kernel meanwhile (they are not overlapped), and one that TLS has to
+// retry may come from another address (tls.Session.write_from).
 @[inline]
 fn win_drop_sent(mut cs WinConn) {
 	waits := cs.write_buf.len - cs.write_off
@@ -2009,7 +2009,7 @@ fn (mut w WinWorker) resume(fd int, mut cs WinConn, ext_fd int, ready_err bool) 
 	if step == .suspend && armed >= 0 {
 		w.park(mut cs, armed)
 		// A parked request that keeps appending to a client that does not
-		// read is cut off like a pipelining flood.
+		// read is cut off: no next request is there to hold back.
 		if w.end_burst(fd, mut cs) && win_pending_own(cs) > core.max_pending_write_bytes {
 			w.close_conn(fd, mut cs)
 		}

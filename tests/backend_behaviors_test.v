@@ -783,9 +783,12 @@ fn check_pipelined_requests_of_a_reader_are_all_answered(backend server.IOBacken
 }
 
 // check_a_waiting_request_ends_with_the_write_timeout: for a client that never
-// reads, write_timeout_ms is what ends the wait (vanilla#339).
+// reads, write_timeout_ms is what ends the wait, no sooner, and frees its slot
+// (vanilla#339).
 fn check_a_waiting_request_ends_with_the_write_timeout(backend server.IOBackend) ! {
-	mut h := bb_pipelined_start(backend, &core.Counter{}, &core.Counter{}, false, core.Limits{
+	served := &core.Counter{}
+	requests := 40
+	mut h := bb_pipelined_start(backend, served, &core.Counter{}, false, core.Limits{
 		write_timeout_ms: 500
 		max_connections:  1
 	})!
@@ -796,15 +799,28 @@ fn check_a_waiting_request_ends_with_the_write_timeout(backend server.IOBackend)
 	defer {
 		transport.close_fd(fd)
 	}
-	assert testkit.fd_write_all(fd, bb_pipeline(40), 5000)
-	time.sleep(100 * time.millisecond)
-	for _ in 0 .. 100 {
-		if stdatomic.load_i64(&h.server_ref().active_conns.n) == 0 {
-			return
-		}
-		time.sleep(50 * time.millisecond)
+	sw := time.new_stopwatch()
+	assert testkit.fd_write_all(fd, bb_pipeline(requests), 5000)
+	for stdatomic.load_i64(&served.n) == 0 && sw.elapsed() < 5 * time.second {
+		time.sleep(time.millisecond)
 	}
-	assert false, '${backend}: still open'
+	for stdatomic.load_i64(&h.server_ref().active_conns.n) != 0 {
+		assert sw.elapsed() < 10 * time.second, '${backend}: still open'
+		time.sleep(10 * time.millisecond)
+	}
+	open_for := sw.elapsed()
+	assert open_for > 400 * time.millisecond, '${backend}: closed after ${open_for}'
+	answered := stdatomic.load_i64(&served.n)
+	assert answered > 0 && answered < requests, '${backend}: ${answered} of ${requests} requests were served'
+	next := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(next)
+	}
+	assert testkit.fd_wait_writable(next, 5000)
+	socket.set_blocking(next, true)
+	assert testkit.fd_write_all(next, bb_pipeline(1), 5000)
+	want := i64(bb_slow_answer(0).len)
+	assert bb_read_total(next, want) == want, '${backend}: the next client was not served'
 }
 
 // bb_read_total reads until it has want bytes, or the connection ends.
