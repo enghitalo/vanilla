@@ -2500,9 +2500,14 @@ fn check_push_flushed_dies_with_its_connection(backend server.IOBackend) ! {
 	mut a, _, _ := cp_sub(h.port(), '/sub')!
 	a.send('big 64\n')!
 	time.sleep(300 * time.millisecond) // the sockets are full
-	before := stdatomic.load_i64(&c.flushes)
+	mut before := stdatomic.load_i64(&c.flushes)
 	a.close()
 	assert cp_until(&c.closed, 1, 5000) == 1
+	$if windows {
+		// The close makes room before it resets the connection: one more piece may
+		// go out, and be told, while the connection is still open.
+		before = stdatomic.load_i64(&c.flushes)
+	}
 	mut b, _, _ := cp_sub(h.port(), '/sub')!
 	defer {
 		b.close()
