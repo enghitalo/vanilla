@@ -187,6 +187,16 @@ fn test_win_trim_buf() {
 	}
 }
 
+// A request is a window on the read buffer. An append to the handler's own copy
+// of that array moves it to a new block, and leaves the read buffer alone.
+fn test_a_copy_of_the_request_can_grow() {
+	mut buf := win_conn_buf(64)
+	buf << 'GET / HTTP/1.1'.bytes()
+	mut req := win_buf_view(buf, 4, 1)
+	req << `x`
+	assert req.bytestr() == '/x' && buf.bytestr() == 'GET / HTTP/1.1'
+}
+
 // A closed connection leaves the pool buffers of their first size, whatever it
 // needed. Its read buffer stays as it is while the kernel has a receive into it
 // (vanilla#296).

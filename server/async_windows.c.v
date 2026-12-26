@@ -217,7 +217,7 @@ mut:
 	port       voidptr
 	afd        voidptr    // the AFD handle its polls go through, opened by the first one (poll)
 	conns      []&WinConn // by win_slot: nil, or the live connection on that socket
-	free_conns []&WinConn // closed connections' states, buffers kept
+	free_conns []&WinConn // closed connections' states, with buffers of their first size
 	free_ops   []&WinOp   // watches' operations that are not in the kernel
 	// Every state and operation this worker has made. The kernel's pointers
 	// into them are not references the GC sees: these are.
@@ -812,7 +812,8 @@ fn (mut w WinWorker) close_drained(fd int, mut cs WinConn) {
 // win_buf_view is a non-owning window on buf: the request a handler is given,
 // without the bookkeeping of a V slice (buf[a..b] marks the source buffer on
 // every call). The epoll backend's buf_view has the rationale
-// (server/backend_epoll/conn_state_linux.c.v).
+// (server/backend_epoll/conn_state_linux.c.v). It does not own the block, so an
+// append to a copy of it must not free that (.noslices).
 @[inline]
 fn win_buf_view(buf []u8, start int, length int) []u8 {
 	mut v := unsafe { buf }
@@ -820,7 +821,7 @@ fn win_buf_view(buf []u8, start int, length int) []u8 {
 		v.data = &u8(buf.data) + start
 		v.len = length
 		v.cap = length
-		v.flags.clear(.managed)
+		v.flags.clear(.managed | .noslices)
 	}
 	return v
 }

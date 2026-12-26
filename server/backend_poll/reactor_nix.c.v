@@ -79,7 +79,7 @@ mut:
 struct WorkerState {
 mut:
 	conns      []&PollConn        // live connections (dense — index is NOT the fd)
-	free_conns []&PollConn        // retired states, buffers kept (same pooling as epoll)
+	free_conns []&PollConn        // closed connections' states, with buffers of their first size
 	pfds       []C.vanilla_pollfd // rebuilt each iteration: the stop pipe + [listener?] + conns
 	parked     int                // armed deadlines, read + write (gates the sweep)
 	idle_ns    u64                // Limits.idle_ms() in ns; 0 = no idle deadlines
@@ -207,7 +207,8 @@ fn (mut w WorkerState) close_drained(i int, active_conns &core.Counter) {
 }
 
 // buf_view — the same non-owning window as the epoll backend's (see the
-// rationale in server/backend_epoll/conn_state_linux.c.v).
+// rationale in server/backend_epoll/conn_state_linux.c.v). It does not own the
+// block, so an append to a copy of it must not free that (.noslices).
 @[inline]
 fn buf_view(buf []u8, start int, length int) []u8 {
 	mut v := unsafe { buf }
@@ -215,7 +216,7 @@ fn buf_view(buf []u8, start int, length int) []u8 {
 		v.data = &u8(buf.data) + start
 		v.len = length
 		v.cap = length
-		v.flags.clear(.managed)
+		v.flags.clear(.managed | .noslices)
 	}
 	return v
 }

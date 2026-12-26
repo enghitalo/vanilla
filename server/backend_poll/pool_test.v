@@ -29,3 +29,13 @@ fn test_a_closed_connection_leaves_small_buffers() {
 	w.close_conn_at(0, active)
 	assert w.free_conns[0].write_buf.data == kept, 'a buffer that did not grow was replaced'
 }
+
+// A request is a window on the read buffer. An append to the handler's own copy
+// of that array moves it to a new block, and leaves the read buffer alone.
+fn test_a_copy_of_the_request_can_grow() {
+	mut buf := conn_buf(64)
+	buf << 'GET / HTTP/1.1'.bytes()
+	mut req := buf_view(buf, 4, 1)
+	req << `x`
+	assert req.bytestr() == '/x' && buf.bytestr() == 'GET / HTTP/1.1'
+}
