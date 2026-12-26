@@ -1573,9 +1573,15 @@ fn (mut w KqWorker) on_watch_event(ext_fd int, gen u64, ready_err bool) {
 		}
 		failed = ready_err
 		if w.head_differs(ext_fd) {
-			armed := w.arm_kept(ext_fd, w.watches[ext_fd].writable)
+			// The one before it may have closed the fd, and a client may have the
+			// number already: its registration is not theirs.
+			armed := if w.is_unseen(ext_fd) {
+				KqJoin.fresh
+			} else {
+				w.arm_kept(ext_fd, w.watches[ext_fd].writable)
+			}
 			if armed == .fresh {
-				w.retire_stale(ext_fd) // the one before it closed the fd
+				w.retire_stale(ext_fd)
 			}
 			if armed != .refused {
 				break

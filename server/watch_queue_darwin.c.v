@@ -132,9 +132,10 @@ fn (mut w KqWorker) arm_fd(ext_fd int, writable bool) bool {
 
 // arm_kept arms ext_fd as a new generation, for the waiters it has, by the
 // registration it has: with another interest, that is turned off, and the other
-// filter on. One kevent. Never a registration of a file that came after theirs
-// (.fresh). .refused: kqueue does not take the fd for that interest, and the
-// registration is as it was.
+// filter on. One kevent. .fresh: theirs is gone, the app closed the file. That a
+// connection which the accept thread registered under the number meanwhile is
+// not theirs, the caller must know (is_unseen). .refused: kqueue does not take
+// the fd for that interest, and the registration is as it was.
 @[direct_array_access]
 fn (mut w KqWorker) arm_kept(ext_fd int, writable bool) KqJoin {
 	held := w.watches[ext_fd].filter
