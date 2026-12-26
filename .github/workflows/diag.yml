@@ -1,0 +1,31 @@
+name: diag windows orders
+on:
+  push:
+    branches: [ 'diag/windows-orders' ]
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: vlang/setup-v@v1.7
+        with:
+          version-file: .v-version
+          clean: false
+      - shell: bash
+        run: |
+          set +e
+          git worktree add ../w_old origin/main
+          git worktree add --detach ../w_new HEAD
+          for w in old new; do (cd ../w_$w; v -cc gcc -no-parallel -run-only 'test_iocp_close_serves_nothing_more' -o c.exe tests/close_flush_test.v > b1.txt 2>&1; v -cc gcc -no-parallel -run-only 'test_iocp_push_flushed_dies_with_its_connection' -o p.exe tests/conn_push_test.v > b2.txt 2>&1; ls -la c.exe p.exe); done
+          for w in old new; do
+            for i in $(seq 1 40); do ../w_$w/c.exe > out.txt 2>&1; rc=$?; echo "DIAG close $w rc=$rc $(grep -o 'after .close: .*' out.txt | head -1)"; done
+            for i in $(seq 1 40); do ../w_$w/p.exe > out.txt 2>&1; rc=$?; echo "DIAG push $w rc=$rc $(grep -o 'fn check_.*' out.txt | head -1) $(grep -A2 'assert' out.txt | tr '\n' ' ' | cut -c1-160)"; done
+          done
+          exit 0
