@@ -964,7 +964,7 @@ fn (mut w KqWorker) dispatch(fd int, mut cs KqConn) bool {
 	}
 	if cs.read_buf.len > w.req_cap {
 		// The 413 follows a file region still owed to an earlier response.
-		out := if cs.file_remaining > 0 { w.out_first(fd, mut cs) } else { 1 }
+		out := if cs.file_remaining > 0 { w.file_ahead(fd, mut cs) } else { 1 }
 		if out == 0 {
 			return false // held
 		}
@@ -997,10 +997,10 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		if total == -1 {
 			break // incomplete — wait for more bytes
 		}
-		// A file region an earlier request queued goes out ahead of anything
-		// appended from here on: this request's response, or the error that ends
-		// the batch (#410).
-		if cs.file_remaining > 0 && w.out_first(fd, mut cs) <= 0 {
+		// A file region an earlier request queued goes ahead of anything appended
+		// from here on: this request's response, or the error that ends the batch.
+		// A large one goes out first, and the batch waits for it (#410).
+		if cs.file_remaining > 0 && w.file_ahead(fd, mut cs) <= 0 {
 			alive = false // held, or closing
 			break
 		}
@@ -1135,6 +1135,11 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 	if cs.body_drain <= 0 {
 		cs.body_drain = 0
 		cs.sent_100 = false // the whole body was buffered: complete
+	} else if cs.write_deadline != 0 {
+		// What is still to go out waits for the body now, not for the client. The
+		// flush that follows gives it a deadline again.
+		cs.write_deadline = 0
+		w.parked--
 	}
 	unsafe {
 		cs.read_buf.len = 0

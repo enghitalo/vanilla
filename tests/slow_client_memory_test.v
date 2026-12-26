@@ -352,6 +352,36 @@ fn test_a_request_that_waits_and_then_parks_outlives_the_fin() ! {
 	assert got[..read] == sc_answer(7, 100), 'the request that parked got ${read} bytes'
 }
 
+// An answer that waits while the body of the next upload arrives waits for the
+// worker, not for its client: that is no time of Limits.write_timeout_ms. A little
+// more than the cap waits when that upload comes, so some of it is sent first.
+fn test_a_slow_upload_does_not_time_the_answer_before_it_out() ! {
+	len := core.max_pending_write_bytes + 64 * 1024
+	mut r := sc_start(len, server.Limits{ write_timeout_ms: 1000 })!
+	mut upload := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${sc_body_len}\r\n\r\n'.bytes()
+	upload << []u8{len: sc_body_len}
+	mut first := upload.clone()
+	first << upload[..64 * 1024]
+	sender := spawn fn [r, first, upload] () bool {
+		if !testkit.fd_write_all(r.fd, first, 5000) {
+			return false
+		}
+		time.sleep(2500 * time.millisecond)
+		return testkit.fd_write_all(r.fd, upload[64 * 1024..], 5000)
+	}()
+	mut got := []u8{len: sc_answer(0, len).len}
+	for n in 0 .. 2 {
+		read := sc_read(r.fd, mut got)
+		assert read == got.len, 'cut in answer ${n}, after ${read} of ${got.len} bytes'
+		same := got == sc_answer(n, len)
+		assert same, 'answer ${n} is not what was sent'
+	}
+	sent := sender.wait()
+	assert sent
+	transport.close_fd(r.fd)
+	r.h.stop()
+}
+
 // A client that reads nothing is closed by the write deadline, or when it leaves.
 fn test_an_upload_does_not_wait_for_ever() ! {
 	for leaves in [false, true] {

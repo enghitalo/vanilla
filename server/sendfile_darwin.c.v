@@ -9,7 +9,8 @@
 //   • nothing is appended while a region is pending. What must follow it (the
 //     next pipelined response, an error response, an interim 100 Continue) waits
 //     until the region is out, and the connection is not read meanwhile
-//     (out_first): the region keeps sendfile(2), and none of it is buffered;
+//     (out_first): the region keeps sendfile(2), and none of it is buffered.
+//     Small regions are read in instead, for the batch to stay one (file_ahead);
 //   • a watch continuation cannot queue a file: nothing takes the slot after
 //     one, so the gate is closed around it (core.set_queue_file_allowed).
 //     Every call that is not a core.Handler call has the same: a ConnHandler
@@ -93,9 +94,15 @@ fn kq_take_file(mut cs KqConn, keep bool) {
 	}
 }
 
+// The most that waits in write_buf for a batch of responses with files in it to
+// go out in one send (file_ahead). Up to this, reading a file in costs no more than
+// a sendfile(2) of its own; the pool keeps a buffer of this size too.
+const kq_file_batch = kq_write_buf_keep
+
 // kq_materialise_file reads the connection's pending file region into
 // write_buf (core.append_file_region) and clears it, for a connection that is
-// taken over (kq_takeover_file). Returns false on a short
+// taken over (kq_takeover_file), or for the next response of a batch
+// (file_ahead). Returns false on a short
 // read (the file shrank after queue_file, or the read failed): the
 // Content-Length already in write_buf then promises bytes that do not exist,
 // and anything appended next would be read as the rest of that body, so the
@@ -165,6 +172,18 @@ fn (mut w KqWorker) send_file(fd int, mut cs KqConn) int {
 	}
 	cs.file_fd = -1 // borrowed: never closed here
 	return 1
+}
+
+// file_ahead makes room behind the pending file region for the next response of a
+// batch. As long as no more than kq_file_batch waits with it, the region is read
+// into write_buf, and one send takes the whole batch; else it goes out first
+// (out_first, whose result this returns). -1 after a short read too: what is there
+// goes out, then the close.
+fn (mut w KqWorker) file_ahead(fd int, mut cs KqConn) int {
+	if cs.write_buf.len - cs.write_off + cs.file_remaining > kq_file_batch {
+		return w.out_first(fd, mut cs)
+	}
+	return if kq_materialise_file(mut cs) { 1 } else { -1 }
 }
 
 // out_first sends what the client is owed before anything is added to it:
