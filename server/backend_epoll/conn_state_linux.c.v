@@ -55,6 +55,10 @@ fn C.vanilla_sendfile(out_fd int, in_fd int, offset &i64, count u64) i64
 // Bound a single sendfile(2) call so one connection can't monopolize the worker;
 // the remainder streams on the next writable edge.
 const sm_sendfile_chunk = 1024 * 1024
+// The largest file region read into write_buf ahead of a pipelined request's
+// answer (file_ahead), and the most that may wait in it then.
+const small_file_max = 64 * 1024
+const small_files_wait_max = core.max_pending_write_bytes / 8
 const read_buf_cap = 8 * 1024
 const write_buf_cap = 16 * 1024
 const conn_table_min = 1024
@@ -165,11 +169,11 @@ mut:
 	// one, or a kTLS socket that refused it), so a queued file region goes out
 	// as bytes (tls_file_chunk). Never set on a plain connection.
 	no_sendfile bool
-	// held: a connection whose file region did not fit the socket when a 100
-	// Continue (or, over TLS, its next request) was due, or one with more than
-	// core.max_pending_write_bytes waiting when an upload was (send_file_first);
-	// it reads and answers nothing meanwhile (handle_readable), and the
-	// worker loop serves it again once all that is out.
+	// held: a connection whose file region did not fit the socket when something
+	// was due behind it (its next request, a 100 Continue, a 413), or one with
+	// more than core.max_pending_write_bytes waiting when an upload was
+	// (send_file_first). It reads and answers nothing meanwhile (handle_readable):
+	// the worker loop serves it again once all that is out.
 	held bool
 	// write_counted: a response waits to go out, and holds a count of the
 	// worker's in-flight counter (count_response).
@@ -789,7 +793,8 @@ fn drain_file(fd int, mut cs ConnState) int {
 
 // materialise_file reads the connection's deferred file region into write_buf
 // (core.append_file_region) and clears it, for when its bytes must go out
-// ahead of a response about to be appended. Returns false on a short read (the
+// ahead of a ConnHandler's (install_takeover), or a small one's ahead of the next
+// response (file_ahead). Returns false on a short read (the
 // file shrank after queue_file, or the read failed): the Content-Length
 // already in write_buf then promises bytes that do not exist, and anything
 // appended next would be read as the rest of that body, so the caller must
@@ -804,10 +809,10 @@ fn materialise_file(mut cs ConnState) bool {
 }
 
 // send_file_first sends what the connection owes ahead of a file region an
-// earlier request queued, and the file, before anything else is appended: a
-// 100 Continue (serve_conn), an upload's answer behind too much that waits
-// (start_body_drain), or on a TLS connection the next pipelined request
-// (drain_requests). The region keeps sendfile(2), where
+// earlier request queued, and the file, before anything else is appended: the
+// next pipelined request's answer (file_ahead), an upload's, which waits
+// behind too many bytes as well (start_body_drain), a 100 Continue (serve_conn)
+// or a 413 (refuse_large_request). The region keeps sendfile(2), where
 // materialise_file would read all of it into write_buf. Returns 1 when all of
 // it went out, -1 when the connection was closed or is now closing (the file
 // came up short: what it had goes out, then the close), and 0 when the
@@ -825,6 +830,27 @@ fn send_file_first(epoll_fd int, fd int, limits core.Limits, active_conns &core.
 		return 0
 	}
 	return 1
+}
+
+// file_ahead puts a file region ahead of the next pipelined request's answer. A
+// small one is read into write_buf, while little waits there, so that a burst of
+// small files goes out in one send: 16 files of 1 KiB cost 2 to 3 us of CPU each,
+// and 17 to 20 when each is sent on its own. Between 64 and 256 KiB sendfile(2)
+// becomes the cheaper one. Returns what send_file_first does.
+@[noinline]
+fn file_ahead(epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) int {
+	waits := i64(cs.write_buf.len - cs.write_off)
+	if cs.file_remaining > small_file_max
+		|| waits + cs.file_remaining > small_files_wait_max {
+		// Not up to core.max_pending_write_bytes: the head of the next answer would
+		// go past it, and close the connection (drain_requests).
+		return send_file_first(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+	}
+	if materialise_file(mut cs) {
+		return 1
+	}
+	flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+	return -1
 }
 
 // flush_batch writes all pending response bytes then streams any deferred file
