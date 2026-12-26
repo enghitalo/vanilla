@@ -258,11 +258,12 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/takeover_test.v server/takeover_darwin_test.v
-      # #141: watch_fd_stream, and the drain that waits for a connection.
+      # #141: watch_fd_stream, and the drain that waits for a connection. #445: the
+      # head of a shared fd's queue decides what it is watched for.
       - name: Waits that do not park their connection on kqueue
         shell: bash
         run: |
-          v -cc clang test tests/stream_watch_test.v tests/shutdown_subscribed_test.v
+          v -cc clang test tests/stream_watch_test.v tests/shutdown_subscribed_test.v tests/shared_fd_interest_test.v
       # Server.shutdown() ends the workers and drain() has the acceptor close the
       # listener.
       - name: The end of a server on kqueue
