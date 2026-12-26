@@ -166,12 +166,10 @@ mut:
 	// as bytes (tls_file_chunk). Never set on a plain connection.
 	no_sendfile bool
 	// held: a connection whose file region did not fit the socket when a 100
-	// Continue (or, over TLS, its next request) was due (send_file_first);
-	// the worker loop serves it again once the file is out. A TLS one reads
-	// and answers nothing meanwhile (tls_on_readable). A plain one goes on
-	// reading: a request completed meanwhile reads the rest of the region
-	// into write_buf ahead of its answer (materialise_file), as any pipelined
-	// request does, and the 100 is then not needed.
+	// Continue (or, over TLS, its next request) was due, or one with more than
+	// core.max_pending_write_bytes waiting when an upload was (send_file_first);
+	// it reads and answers nothing meanwhile (handle_readable), and the
+	// worker loop serves it again once all that is out.
 	held bool
 	// write_counted: a response waits to go out, and holds a count of the
 	// worker's in-flight counter (count_response).

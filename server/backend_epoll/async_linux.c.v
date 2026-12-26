@@ -880,6 +880,12 @@ fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev
 		discard_while_closing(epoll_fd, fd, active_conns, mut st, mut cs)
 		return
 	}
+	// Held behind what waits to go out (send_file_first): what the client sends
+	// stays in the socket, and is read once that is out (on_writable). Nothing is
+	// served meanwhile, so nothing else empties the buffer and leaves the mark.
+	if cs.held {
+		return
+	}
 	// The conn-mode seam (issue #136): a taken-over connection's bytes belong to
 	// its ConnHandler, not the HTTP/1.1 state machine. nil for every connection
 	// that never upgraded — one predictable branch on the hot path.
@@ -1095,7 +1101,7 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 				match start_body_drain(h, mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut
 					cs, state, target) {
 					1 { continue } // draining started; keep reading the body
-					2 { return } // connection closed
+					2, 3 { return } // connection closed, or held
 					else {}
 				}
 				// head not complete yet → fall through to grow
@@ -1443,6 +1449,7 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 	cs.read_off = 0
 	for pos < cs.read_buf.len {
 		rest := cs.read_buf.len - pos
+		had := cs.write_buf.len
 		event_loop.last_watched = -1
 		// A ConnHandler runs with the sendfile gate closed, as a continuation
 		// does (on_watch_ready): nothing takes the slot after it, so a region
@@ -1478,7 +1485,9 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 		}
 		match step {
 			.done {
-				if consumed <= 0 {
+				// What it wrote with nothing consumed counts against the cap too.
+				if consumed <= 0 && (cs.write_buf.len == had
+					|| pending_own(cs) <= core.max_pending_write_bytes) {
 					compact_read_buf(mut cs, pos)
 					return true // partial frame — wait for more bytes
 				}
@@ -1553,7 +1562,8 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 // branch above). The async counterpart of start_body_drain — such handlers must
 // answer by Content-Length and complete synchronously (.done); a head handler
 // that suspends mid-large-body is not supported in v1 and drops the connection.
-// Returns 1 = draining started, 2 = connection closed, 0 = head not complete yet.
+// Returns 1 = draining started, 2 = connection closed, 3 = held until what waits
+// for the client is out (ConnState.held), 0 = head not complete yet.
 @[direct_array_access]
 fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState, state voidptr, total int) int {
 	head_len := request_parser.frame_head_len(cs.read_buf)
@@ -1561,6 +1571,20 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 		return 0 // head not complete in the buffer yet — grow/recv more
 	}
 	content_length := total - head_len
+	// Answered before its body is read, an upload would add its answer to all that
+	// a client which sends more of them than it reads has waiting (vanilla#506).
+	// Past the cap it is held until that is out: the client may well be reading,
+	// so it is not cut as in drain_requests.
+	if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
+		sent := send_file_first(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+		if sent < 0 {
+			return 2
+		}
+		if sent == 0 {
+			end_read_deadline(mut st, mut cs)
+			return 3
+		}
+	}
 	// A file region deferred by an earlier response of this burst must go out
 	// (as bytes) ahead of anything appended below: the same ordering rule as
 	// drain_requests. It also keeps drain_off honest, since everything before
