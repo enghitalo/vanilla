@@ -241,6 +241,19 @@ fn test_streams_that_wait_allocate_nothing() ! {
 	assert left < 128 * 1024, '300 connections that left grew the heap by ${left} bytes'
 	answered := churn_grown(req, 'slow done', 20)!
 	assert answered < 128 * 1024, '20 connections grew the heap by ${answered} bytes'
+	// The same with streams of events, which do not end.
+	mut events := churn_request()
+	block.clear()
+	http2.encode_literal(mut block, ':method', 'GET')
+	http2.encode_literal(mut block, ':scheme', 'http')
+	http2.encode_literal(mut block, ':path', '/events')
+	for i in 1 .. 21 {
+		http2.write_frame_header(mut events, .headers,
+			http2.flag_end_headers | http2.flag_end_stream, u32(2 * i + 1), block.len)
+		events << block
+	}
+	streamed := churn_grown(events, 'data: tick', 300)!
+	assert streamed < 128 * 1024, '300 connections with events grew the heap by ${streamed} bytes'
 }
 
 // The preface as an HTTP/2 request, 20 streams of it on each connection: each

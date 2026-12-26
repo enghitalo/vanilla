@@ -15,9 +15,10 @@ module main
 // buffer) to `http2_takeover_conn`.
 //
 // How requests are served: the http2.ServerConn state machine surfaces each
-// COMPLETE request; this file translates it to HTTP/1.1 bytes, calls the SAME
-// `handle` the h1 path uses (a core.Handler is bytes-in/bytes-out — nothing
-// http1-specific about the contract), then re-frames the h1 response as
+// COMPLETE request. native.v answers the ones that are worth it as they are. For
+// the others the bridge (bridge.v) translates the request to HTTP/1.1 bytes,
+// calls the SAME `handle` the h1 path uses (a core.Handler is bytes-in/bytes-out:
+// nothing http1-specific about the contract), then re-frames the h1 response as
 // HEADERS + DATA with the http1_1.client response codec doing the parsing.
 // The translation and the re-framing run in per-connection buffers that are
 // reused for every request (BridgeState), and what a stream that waits has
@@ -40,6 +41,7 @@ module main
 //   curl --http2-prior-knowledge http://localhost:3000/
 //   curl --http2-prior-knowledge -d 'ping' http://localhost:3000/echo
 //   curl --http2-prior-knowledge http://localhost:3000/slow
+//   curl -N --http2-prior-knowledge http://localhost:3000/events
 // and over TLS, negotiated with ALPN, in a -d vanilla_tls build:
 //   curl -k --http2 https://localhost:3443/
 import core
@@ -49,6 +51,7 @@ import http2
 import server
 import strconv
 import tls
+import transport
 
 // https_port is the HTTPS listener's (serve_https): HTTP/2 over TLS, negotiated
 // with ALPN, beside the cleartext one on :3000.
@@ -108,8 +111,8 @@ fn write_int(mut out []u8, n i64) {
 }
 
 // handle serves BOTH protocols: h1 requests directly, and the http2
-// connection preface by flipping the connection's mode. The http2 bridge
-// below calls this same function for every http2 request.
+// connection preface by flipping the connection's mode. The http2 bridge calls
+// this same function for every http2 request that native_route leaves to it.
 fn handle(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	hr := request_parser.decode_http_request(req) or {
 		res << response.tiny_bad_request_response
@@ -181,19 +184,25 @@ fn app_route(hr request_parser.HttpRequest, mut res []u8, mut event_loop core.Ev
 	return .done
 }
 
-// slow_route parks the request on a one-shot 30 ms timer fd — the async_timer
-// idiom: a timerfd on Linux (slow_linux.c.v), a kqueue holding one timer on
-// macOS (slow_darwin.c.v). Served over h1 the ENGINE parks the request; served
+// slow_route parks the request on a one-shot 30 ms timer fd (timer_linux.c.v):
+// the async_timer idiom. Served over h1 the ENGINE parks the request; served
 // over http2 the BRIDGE captures the watch and parks the stream. Same handler,
-// both protocols. Elsewhere the route degrades to a sync 501.
+// both protocols. Without timer fds the route degrades to a sync 501.
 fn slow_route(mut res []u8, mut event_loop core.EventLoop) core.Step {
-	$if linux {
-		return slow_route_linux(mut res, mut event_loop)
+	timer := open_timer(30, false)
+	if timer < 0 {
+		core.append_str(mut res, slow_unavailable_response)
+		return .done
 	}
-	$if macos {
-		return slow_route_darwin(mut res, mut event_loop)
-	}
-	core.append_str(mut res, slow_unavailable_response)
+	event_loop.watch_fd(timer, .readable, slow_done, unsafe { nil })
+	return .suspend
+}
+
+// slow_done runs when the timer has fired: close it (the request owns it),
+// append the response, and finish.
+fn slow_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	transport.close_fd(ready_fd)
+	core.append_str(mut out, slow_response)
 	return .done
 }
 
