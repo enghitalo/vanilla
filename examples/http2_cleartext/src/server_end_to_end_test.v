@@ -389,3 +389,82 @@ fn test_http2_shutdown_waits_for_every_stream() ! {
 		_ := <-stopped
 	}
 }
+
+// GET /events over a real worker: the events come one by one, with another
+// request answered between them, until the client resets the stream. A stream of
+// events does not hold a shutdown: it ends with its next tick.
+fn test_http2_events_end_to_end() ! {
+	$if tinyc {
+		eprintln('[test] takeover is inert under tcc; skipping')
+		return
+	}
+	$if linux || macos {
+		mut h := vtest.start(server.ServerConfig{
+			handler:    handle
+			make_state: fn () voidptr {
+				return &Worker{
+					native:  native_route
+					tick_ms: 20
+				}
+			}
+		})!
+		defer {
+			h.stop()
+		}
+		mut block := []u8{}
+		http2.encode_indexed(mut block, 2)
+		http2.encode_indexed(mut block, 6)
+		http2.encode_literal_name_idx(mut block, 4, '/events')
+		mut opening := []u8{}
+		opening << http2.preface
+		http2.write_settings(mut opening, [])
+		mut again := []u8{}
+		http2.write_rst_stream(mut again, 1, .cancel)
+		http2.write_frame_header(mut opening, .headers,
+			http2.flag_end_headers | http2.flag_end_stream, 1, block.len)
+		opening << block
+		http2.write_frame_header(mut again, .headers,
+			http2.flag_end_headers | http2.flag_end_stream, 3, block.len)
+		again << block
+		sent := h.fire([
+			vtest.Script{
+				rounds: [
+					vtest.Round{
+						send:  opening
+						until: vtest.count('data: tick\n\n', 3)
+					},
+					vtest.Round{
+						send:  e2e_ping()
+						until: e2e_until_bytes(e2e_ping_ack())
+					},
+					vtest.Round{
+						send:  again
+						until: vtest.count('data: tick\n\n', 8)
+					},
+				]
+			},
+		])!
+		assert !sent.conns[0].unmet, sent.conns[0].raw.bytestr()
+		mut srv := h.server_ref()
+		stopped := chan bool{cap: 1}
+		spawn fn [mut srv, stopped] () {
+			srv.shutdown(10_000)
+			stopped <- true
+		}()
+		out := h.wait(sent.group, fn (acc []u8) bool {
+			return false // until the server closes
+		})!
+		c := out.conns[0]
+		assert c.eof && !c.reset
+		mut end := []u8{}
+		http2.write_data_header(mut end, 3, 0, true)
+		assert e2e_index_bytes(c.raw, end) >= 0, 'the events of stream 3 had no end'
+		select {
+			_ := <-stopped {
+			}
+			5 * time.second {
+				assert false, 'shutdown() waited for the events'
+			}
+		}
+	}
+}

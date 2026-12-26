@@ -106,15 +106,18 @@ pub fn serialize_frame_header(header FrameHeader) []u8 {
 
 // write_frame_header appends a 9-byte frame header (RFC 9113 §4.1).
 pub fn write_frame_header(mut out []u8, type_ FrameType, flags u8, stream_id u32, length int) {
-	out << u8((length >> 16) & 0xff)
-	out << u8((length >> 8) & 0xff)
-	out << u8(length & 0xff)
-	out << u8(type_)
-	out << flags
-	out << u8((stream_id >> 24) & 0x7f) // reserved bit is 0
-	out << u8((stream_id >> 16) & 0xff)
-	out << u8((stream_id >> 8) & 0xff)
-	out << u8(stream_id & 0xff)
+	header := [
+		u8((length >> 16) & 0xff),
+		u8((length >> 8) & 0xff),
+		u8(length & 0xff),
+		u8(type_),
+		flags,
+		u8((stream_id >> 24) & 0x7f), // reserved bit is 0
+		u8((stream_id >> 16) & 0xff),
+		u8((stream_id >> 8) & 0xff),
+		u8(stream_id & 0xff),
+	]!
+	unsafe { out.push_many(&header[0], frame_header_len) }
 }
 
 fn write_u32(mut out []u8, v u32) {

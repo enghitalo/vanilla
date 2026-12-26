@@ -6,6 +6,7 @@ module main
 import core
 import http2
 import server
+import transport
 import vtest
 
 fn serve_h1(req string) (core.Step, string) {
@@ -1005,4 +1006,181 @@ fn split_whole(acc []u8) []TestFrame {
 		end += 9 + int(fh.length)
 	}
 	return split_frames(acc[..end])
+}
+
+// answer_of is what a client reads of a stream's answer: its fields and body.
+fn answer_of(out []u8, stream_id u32) !([]http2.HeaderField, string) {
+	mut fields := []http2.HeaderField{}
+	mut body := ''
+	for f in split_frames(out).filter(it.fh.stream_id == stream_id) {
+		if f.fh.type_ == .headers {
+			mut dec := http2.new_decoder(http2.hpack_default_table_size)
+			fields = dec.decode(f.payload)!
+		} else {
+			body += f.payload.bytestr()
+		}
+	}
+	return fields, body
+}
+
+// The native path and the bridge answer GET / alike, and what is not the native
+// path's goes to the bridge.
+fn test_the_native_path_answers_as_the_bridge_does() ! {
+	w := make_worker()
+	mut native := opened_bridge(w)
+	mut bridged := opened_bridge(unsafe { nil })
+	mut el := core.EventLoop{}
+	mut a := []u8{}
+	mut b := []u8{}
+	http2_takeover_conn(get_frame(1, get_block(4)), mut a, 99, voidptr(native), w, mut el)
+	http2_takeover_conn(get_frame(1, get_block(4)), mut b, 99, voidptr(bridged), unsafe { nil }, mut
+		el)
+	assert native.h1_req.len == 0 && bridged.h1_req.len > 0
+	fields, body := answer_of(a, 1)!
+	assert fields == [hf(':status', '200'), hf('content-type', 'text/plain'),
+		hf('content-length', '23')]
+	bridged_fields, bridged_body := answer_of(b, 1)!
+	assert fields == bridged_fields && body == bridged_body && body.len == 23
+	assert split_frames(a).last().fh.flags & http2.flag_end_stream != 0
+
+	mut out := []u8{}
+	http2_takeover_conn(get_frame(3, get_block_path('/nothing')), mut out, 99, voidptr(native), w, mut
+		el)
+	other, _ := answer_of(out, 3)!
+	assert other[0] == hf(':status', '404') && native.h1_req.len > 0
+	mut post := []u8{}
+	http2.encode_indexed(mut post, 3) // :method POST
+	http2.encode_indexed(mut post, 6)
+	http2.encode_indexed(mut post, 4)
+	out.clear()
+	http2_takeover_conn(get_frame(5, post), mut out, 99, voidptr(native), w, mut el)
+	posted, _ := answer_of(out, 5)!
+	assert posted[0] == hf(':status', '404')
+}
+
+// events_opened is a connection with GET /events open on stream 1.
+fn events_opened(w voidptr, mut engine Engine, first_window u32) !&BridgeState {
+	mut bridge := opened_bridge(w)
+	mut el := engine.loop(.ready)
+	mut input := []u8{}
+	http2.write_settings(mut input, [
+		http2.Setting{
+			id:  http2.setting_initial_window_size
+			val: first_window
+		},
+	])
+	input << get_frame(1, get_block_path('/events'))
+	mut out := []u8{}
+	_, step := http2_takeover_conn(input, mut out, 99, voidptr(bridge), w, mut el)
+	assert step == .done
+	fields, body := answer_of(out, 1)!
+	assert fields == [hf(':status', '200'), hf('content-type', 'text/event-stream'),
+		hf('cache-control', 'no-cache')]
+	assert body == if first_window > 0 { tick_event.bytestr() } else { '' }
+	assert bridge.waits.len == 1 && bridge.conn.is_open(1)
+	return bridge
+}
+
+// GET /events: an event per tick for as long as the client is there. One that
+// takes nothing is not written to again, and gets the next when it does.
+fn test_events_are_sent_in_parts() ! {
+	$if linux || macos {
+		w := &Worker{
+			native:  native_route
+			tick_ms: 5
+		}
+		mut engine := Engine{}
+		mut bridge := events_opened(w, mut engine, http2.default_window_size)!
+		mut el := engine.loop(.ready)
+		mut out := []u8{}
+		for _ in 0 .. 3 {
+			out.clear()
+			assert engine.cont(mut out, engine.fd, false, engine.payload, w, mut el) == .done
+			frames := split_frames(out)
+			assert frames.len == 1 && frames[0].payload == tick_event
+			assert frames[0].fh.flags & http2.flag_end_stream == 0
+		}
+		// The client resets the stream: the wait is cancelled, and given back at
+		// its last call.
+		mut reset := []u8{}
+		http2.write_rst_stream(mut reset, 1, .cancel)
+		http2_takeover_conn(reset, mut out, 99, voidptr(bridge), w, mut el)
+		assert engine.cancelled == engine.payload && bridge.waits.len == 0
+		el.reason = .cancelled
+		engine.cont(mut out, -1, false, engine.payload, w, mut el)
+		assert w.free_waits.len == 1
+		transport.close_fd(engine.fd) // the worker's to do
+
+		// No window: the first event waits, and no other joins it.
+		bridge = events_opened(w, mut engine, 0)!
+		el.reason = .ready
+		for _ in 0 .. 3 {
+			out.clear()
+			engine.cont(mut out, engine.fd, false, engine.payload, w, mut el)
+			assert out.len == 0 && bridge.conn.unsent(1) == tick_event.len
+		}
+		mut window := []u8{}
+		http2.write_window_update(mut window, 1, 1000)
+		http2_takeover_conn(window, mut out, 99, voidptr(bridge), w, mut el)
+		assert split_frames(out)[0].payload == tick_event && bridge.conn.unsent(1) == 0
+		out.clear()
+		engine.cont(mut out, engine.fd, false, engine.payload, w, mut el)
+		assert split_frames(out)[0].payload == tick_event
+
+		// A shutdown ends the stream at the next tick, and the connection.
+		out.clear()
+		el.reason = .shutdown
+		assert bridge_event(mut out, -1, false, voidptr(bridge), w, mut el) == .suspend
+		out.clear()
+		el.reason = .ready
+		assert engine.cont(mut out, engine.fd, false, engine.payload, w, mut el) == .close
+		last := split_frames(out)
+		assert last.len == 1 && last[0].payload.len == 0
+		assert last[0].fh.flags & http2.flag_end_stream != 0
+		assert bridge.waits.len == 0 && w.free_waits.len == 1
+	}
+}
+
+// An event that finds the output full goes out at the .flushed that its tick asks
+// for: with its windows open, the client may have nothing to send that would.
+// And the wait of a stream that is over by the server's doing ends at the tick.
+fn test_events_behind_a_full_output() ! {
+	$if linux || macos {
+		w := &Worker{
+			native: native_route
+		}
+		mut engine := Engine{}
+		mut bridge := events_opened(w, mut engine, http2.default_window_size)!
+		bridge.conn.limit_output(output_limit)
+		mut el := engine.loop(.ready)
+		mut full := []u8{len: output_limit}
+		assert engine.cont(mut full, engine.fd, false, engine.payload, w, mut el) == .done
+		assert full.len == output_limit && bridge.conn.unsent(1) == tick_event.len
+		assert engine.flush
+		mut out := []u8{}
+		assert engine.flushed(mut bridge, w, mut out) == .done
+		assert split_frames(out)[0].payload == tick_event && bridge.conn.unsent(1) == 0
+
+		bridge.conn.abort_stream(mut out, 1, .enhance_your_calm)
+		out.clear()
+		el.reason = .ready
+		assert engine.cont(mut out, engine.fd, false, engine.payload, w, mut el) == .done
+		assert out.len == 0 && bridge.waits.len == 0 && w.free_waits.len == 1
+	}
+}
+
+// Where a stream cannot wait, GET /events says so, and keeps nothing.
+fn test_events_without_waits_are_a_501() ! {
+	w := make_worker()
+	mut bridge := opened_bridge(w)
+	mut engine := Engine{
+		refuses: true
+	}
+	mut el := engine.loop(.ready)
+	mut out := []u8{}
+	http2_takeover_conn(get_frame(1, get_block_path('/events')), mut out, 99, voidptr(bridge), w, mut
+		el)
+	fields, _ := answer_of(out, 1)!
+	assert fields == [hf(':status', '501')]
+	assert bridge.waits.len == 0 && !bridge.conn.is_open(1)
 }

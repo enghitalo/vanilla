@@ -74,6 +74,7 @@ fn give_back_wait(worker_state voidptr, mut w StreamWait) {
 	w.leave_bridge()
 	w.stream_id = 0
 	w.fd = -1
+	w.persistent = false
 	w.cont = unsafe { nil }
 	w.udata = unsafe { nil }
 	http2.clear_buffer(mut w.res)
