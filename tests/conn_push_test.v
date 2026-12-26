@@ -2443,6 +2443,51 @@ fn check_push_flushed_goes_on_after_a_fin(backend server.IOBackend, late bool) !
 	assert other.until('pong\n', 2000)
 }
 
+// The same with a request that waits for something behind the one for the parts:
+// neither the FIN, read with them or during the wait (late), nor the end of the
+// wait is the end of the connection.
+fn check_push_flushed_goes_on_after_a_park(backend server.IOBackend, late bool) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 0, 0))!
+	defer {
+		h.stop()
+	}
+	c := unsafe { cp }
+	mut a, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	mut other, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		other.close()
+	}
+	if !late {
+		other.send('stall 100\n')! // the requests and the FIN reach the worker as one
+		time.sleep(20 * time.millisecond)
+	}
+	pieces := 64
+	a.send('big ${pieces}\npark\n')!
+	if late {
+		time.sleep(300 * time.millisecond) // the sockets are full
+	}
+	C.shutdown(a.fd, C.SHUT_WR)
+	time.sleep(300 * time.millisecond)
+	assert stdatomic.load_i64(&c.closed) == 0, 'late ${late}: the FIN closed it'
+	x := u8(`x`)
+	C.vanilla_write(int(stdatomic.load_i64(&c.park_w)), &x, 1)
+	assert cp_until(&c.park_runs, 1, 2000) == 1
+	want := pieces * cp_piece_len + 'resumed\n'.len
+	assert a.take(want, 20_000), 'late ${late}: cut after ${a.acc.len} of ${want} bytes'
+	assert a.eof(5000), 'the connection did not close'
+	assert a.acc.len == want
+	assert cp_until(&c.closed, 1, 5000) == 1
+	assert stdatomic.load_i64(&c.flushes) == pieces - 1
+	cp_close_park()
+}
+
 // A client that leaves while its .flushed is due: .closed comes, .flushed does
 // not, nor for the next connection on the fd number.
 fn check_push_flushed_dies_with_its_connection(backend server.IOBackend) ! {
@@ -3405,6 +3450,14 @@ fn test_kqueue_push_flushed_goes_on_after_a_fin() ! {
 	$if macos {
 		for late in [false, true] {
 			check_push_flushed_goes_on_after_a_fin(unsafe { server.IOBackend(0) }, late)!
+		}
+	}
+}
+
+fn test_kqueue_push_flushed_goes_on_after_a_park() ! {
+	$if macos {
+		for late in [false, true] {
+			check_push_flushed_goes_on_after_a_park(unsafe { server.IOBackend(0) }, late)!
 		}
 	}
 }
