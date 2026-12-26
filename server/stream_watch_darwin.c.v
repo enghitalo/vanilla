@@ -131,7 +131,7 @@ fn kq_watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInteres
 		w.watches[ext_fd].client_fd = kq_watch_free
 	}
 	if w.watches[ext_fd].client_fd != kq_watch_free
-		&& (!opts.persistent || (!again && !w.watches[ext_fd].persistent))
+		&& (!opts.persistent || !w.watches[ext_fd].persistent)
 		&& !w.closed_under(ext_fd) {
 		return false // one wait's own fd, and another's: whose would it be to close?
 	}

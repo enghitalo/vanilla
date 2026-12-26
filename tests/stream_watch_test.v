@@ -37,7 +37,9 @@
 // N+1; `e`: it closes its pipe, and makes the wait N+1 on one that takes the
 // number; `w`: it tries to park its connection; `q`: it closes the connection;
 // `g`: it closes the pipe of the wait N+1 under it, makes the wait N+2 on one
-// that takes the number, and waits on), or `N!` when its deadline passed.
+// that takes the number, and waits on; `f`: on its own pipe, it gives it to the
+// wait N+1 and tries to stay on it too; on the shared fd, it tries to keep it as
+// its own, and waits on), or `N!` when its deadline passed.
 //
 // What is checked:
 //   - the connection keeps reading while its waits are open, and each is
@@ -262,6 +264,32 @@ fn sw_wake(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload voidp
 		) {
 			stdatomic.add_i64(&s.bad, 1)
 		}
+		return .done
+	}
+	if b == `f` && w.shared {
+		// Others wait behind it: the fd cannot become its own.
+		if event_loop.watch_fd_stream(ready_fd, .readable, sw_wake, watch_payload)
+			|| !event_loop.watch_fd_stream(ready_fd, .readable, sw_wake, watch_payload,
+				persistent: true
+			) {
+			stdatomic.add_i64(&s.bad, 1)
+		}
+		return .done
+	}
+	if b == `f` {
+		mut next := unsafe { &s.waits[w.n + 1] }
+		next.r = ready_fd
+		stdatomic.store_i64(&next.w, stdatomic.load_i64(&w.w))
+		stdatomic.store_i64(&w.w, -1)
+		sw_put(&next.w, `F`) // the next one runs right after this one
+		if !event_loop.watch_fd_stream(ready_fd, .readable, sw_wake, voidptr(next))
+			|| event_loop.watch_fd_stream(ready_fd, .readable, sw_wake, watch_payload,
+				persistent: true
+			) {
+			stdatomic.add_i64(&s.bad, 1)
+		}
+		stdatomic.add_i64(&s.accepted, 1)
+		sw_last(mut w, &s.ready)
 		return .done
 	}
 	if b == `v` {
@@ -927,11 +955,24 @@ fn check_replies_that_come_together(backend server.IOBackend) ! {
 	h.send(b, 'o4\nj5\n'.bytes(), vtest.count('ed\n', 1))!
 	assert sw_answer(4, `E`)
 	h.wait(b, vtest.count('4:E\n', 1))!
-	h.send(b, 's6\nk7\n'.bytes(), vtest.count('refused\n', 2))!
+	h.send(b, 's6\nk7\n'.bytes(), vtest.count('ed\n', 2))!
 	time.sleep(2 * sw_deadline_ms * time.millisecond) // it is not there to expire
 	assert sw_reply(`F`)
 	o := h.wait(b, vtest.count('6:F\n', 1))!
 	assert sw_after(o) == '+1\n1:B\n+4\nrefused\n4:E\n+6\nrefused\n6:F\n', '${backend}: ${sw_after(o)}'
+	// The same from a continuation, about the fd it runs for.
+	h.send(b, 'o8\ns10\ns11\n'.bytes(), vtest.count('+11\n', 1))!
+	assert sw_answer(8, `f`)
+	h.wait(b, vtest.count('8:f\n', 1))!
+	assert stdatomic.load_i64(&s.bad) == 0, '${backend}: two waits have the same fd as their own'
+	h.wait(b, vtest.count('9:F\n', 1))!
+	assert sw_reply(`f`)
+	h.wait(b, vtest.count('10:f\n', 1))!
+	assert stdatomic.load_i64(&s.bad) == 0, '${backend}: a wait has a fd that others wait on as its own'
+	assert sw_reply(`H`)
+	h.wait(b, vtest.count('10:H\n', 1))!
+	assert sw_reply(`I`)
+	h.wait(b, vtest.count('11:I\n', 1))!
 	sw_balanced(backend)
 }
 
