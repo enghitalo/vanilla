@@ -30,11 +30,9 @@
 //     appended goes out first (takeover_eof): the switching response of an
 //     upgrade request that arrived with its FIN, the answers to the frames
 //     before it. Read while its ConnHandler is parked (on_readable_parked),
-//     the connection closes at once: the park ends, the frames ahead of the
-//     FIN are dropped, and what was still owed is cut, an answer not yet
-//     sent or the rest of the upgrade response's file. That is the rule of
-//     both workers for a connection that is parked (the epoll worker's
-//     read_while_parked);
+//     it is the same, and the park ends and the frames ahead of the FIN are
+//     dropped. One with more to send in parts (wake_on_flush) stays, and its
+//     park goes on, until the last is out;
 //   • a ConnHandler cannot hand anything off: core.queue_file is refused
 //     while it runs, and a takeover it queues is dropped after the call
 //     (both slots are the thread's, and nothing takes them for it);
