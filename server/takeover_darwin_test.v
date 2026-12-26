@@ -265,3 +265,27 @@ fn test_half_a_frame_before_the_fin_does_not_cut_the_parts() ! {
 	}
 	assert srv.shutdown(1000)
 }
+
+// What a flush at a full socket leaves in the buffer (drop_sent): every place in
+// it moves with the bytes that wait, and none before its start.
+fn test_drop_sent_takes_every_place_with_it() {
+	sent := core.max_pending_write_bytes
+	mut cs := KqConn{
+		write_buf: []u8{len: sent + 1000, init: u8(index % 251)}
+		write_off: sent
+		drain_off: sent - 1
+		http_end:  sent + 200
+	}
+	drop_sent(mut cs)
+	assert [cs.write_off, cs.drain_off, cs.http_end] == [0, 0, 200]
+	same := cs.write_buf == []u8{len: 1000, init: u8((sent + index) % 251)}
+	assert same
+	// Not while more waits than was sent, nor while more than the cap does, nor in
+	// a buffer that is not past the cap.
+	for at in [[sent / 2, sent + 2], [sent + 1, 2 * sent + 2], [sent - 1, sent]] {
+		cs.write_buf = []u8{len: at[1]}
+		cs.write_off = at[0]
+		drop_sent(mut cs)
+		assert cs.write_off == at[0] && cs.write_buf.len == at[1]
+	}
+}
