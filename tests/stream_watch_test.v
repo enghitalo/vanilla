@@ -24,6 +24,9 @@
 //         park also makes the wait N there
 //   i N — parks the connection on the shared fd, where its wake fn makes the
 //         wait N a moment later, behind the park
+//   a N — parks the connection on the shared fd, and its deadline makes another of
+//         it, which takes the number, and the wait N there (N > 0)
+//   A N — the same, with time to close the shared fd before the deadline
 //   l   — keeps the worker busy for a while
 //   b N — closes the read end of the wait N's own pipe under it, and makes
 //         the wait N+1 on the pipe that takes the number
@@ -339,10 +342,16 @@ fn sw_dial_anew() {
 	mut fds := [2]i32{}
 	C.pipe(&fds[0])
 	C.fcntl(int(fds[0]), C.F_SETFL, C.O_NONBLOCK)
-	assert C.dup2(int(fds[0]), old) == old // see sw_pipe_at
-	C.close(int(fds[0]))
+	mut w := int(fds[1])
+	if w == old { // it was closed already
+		w = C.fcntl(w, C.F_DUPFD, 0)
+	}
+	if int(fds[0]) != old {
+		assert C.dup2(int(fds[0]), old) == old // see sw_pipe_at
+		C.close(int(fds[0]))
+	}
 	stdatomic.store_i64(&s.old_w, stdatomic.load_i64(&s.pool_w))
-	stdatomic.store_i64(&s.pool_w, i64(fds[1]))
+	stdatomic.store_i64(&s.pool_w, i64(w))
 }
 
 // sw_pipe gives a wait a pipe of its own.
@@ -481,10 +490,11 @@ fn sw_lines(buf []u8, mut out []u8, client_fd int, _takeover_state voidptr, _wor
 				stdatomic.add_i64(&s.parked, 1)
 				return pos, core.Step.suspend
 			}
-			`a` {
+			`a`, `A` {
 				mut s := unsafe { sw }
+				wait_ms := if cmd == `A` { 10 * sw_deadline_ms } else { sw_deadline_ms }
 				event_loop.watch_fd_persistent_deadline(int(stdatomic.load_i64(&s.pool_r)),
-					.readable, sw_gives_up, unsafe { voidptr(&s.waits[n]) }, sw_deadline_ms)
+					.readable, sw_gives_up, unsafe { voidptr(&s.waits[n]) }, wait_ms)
 				stdatomic.add_i64(&s.parked, 1)
 				return pos, core.Step.suspend
 			}
@@ -529,7 +539,7 @@ fn sw_hands_over(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload
 	return .done
 }
 
-// sw_gives_up is the continuation of the park of `a`: with a number, it makes
+// sw_gives_up is the continuation of the park of `a` and `A`: with a number, it makes
 // that wait on the new shared fd at once.
 fn sw_gives_up(mut out []u8, _ready_fd int, _ready_fd_error bool, payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	if event_loop.reason() == .timeout {
@@ -1227,6 +1237,22 @@ fn check_a_shared_fd_given_up(backend server.IOBackend) ! {
 	h.wait(j, vtest.count('1:Z\n', 1))!
 	assert sw_answer(0, `c`)
 	h.wait(j, vtest.count('0:c\n', 1))!
+	// The app closed it before the deadline.
+	h.stop()
+	h = sw_start(backend)!
+	k := sw_open(mut h, 'o0\n', 1)!
+	h.send(k, 'A1\n'.bytes(), fn (_ []u8) bool {
+		return true
+	})!
+	assert sw_until(&s.parked, 1)
+	C.close(int(stdatomic.load_i64(&s.pool_r)))
+	h.wait(k, vtest.count('+1\n', 1))!
+	time.sleep(20 * time.millisecond)
+	assert stdatomic.load_i64(&s.cancelled) == 0, '${backend}: the wait on the new fd ended with the closed one'
+	assert sw_reply(`W`)
+	h.wait(k, vtest.count('1:W\n', 1))!
+	assert sw_answer(0, `d`)
+	h.wait(k, vtest.count('0:d\n', 1))!
 	sw_balanced(backend)
 }
 
