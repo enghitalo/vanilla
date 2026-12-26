@@ -158,7 +158,6 @@ fn sd_check_a_stale_watch_hides_no_connection(path string, kind SdClient, over b
 	}
 }
 
-// Its address is the connections' own, and it is a stream socket too.
 struct SdSwap {
 mut:
 	kq       int
@@ -218,6 +217,7 @@ fn test_the_next_watch_leaves_a_clients_registration_alone() ! {
 	}
 }
 
+// Its address is the connections' own, and it is a stream socket too.
 fn test_a_watched_listener_is_no_connection() ! {
 	for path in ['', sd_path()] {
 		listener := sd_listen(path)!

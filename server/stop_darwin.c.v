@@ -100,7 +100,8 @@ fn (mut w KqWorker) stop() {
 
 // is_unseen reports whether fd is a connection of the server that this worker
 // did not hear of (close_unseen): a watch on it is on a file that the program
-// closed, whose number the accept thread got. As epoll's leftover_fd tells.
+// closed, whose number the accept thread got. As epoll's leftover_fd tells. A
+// dup(2) of a client's socket that the program watches looks the same.
 fn (w &KqWorker) is_unseen(fd int) bool {
 	mut kind := i32(0)
 	mut len := u32(4)
