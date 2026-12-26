@@ -1337,7 +1337,8 @@ fn (mut w KqWorker) discard_while_closing(fd int, mut cs KqConn) {
 // it (watch_queue_darwin.c.v). last_watched stays -1 when nothing was armed:
 //   • a fd kqueue refuses (a fd below 0 is no watch at all: last_watched
 //     keeps the call's earlier watch, which stays as it was);
-//   • a tombstone's run watching a number that is a connection's;
+//   • a watch on a connection's socket that is not its own request's: another
+//     connection's, a clientless one, a tombstone's run (vanilla#510);
 //   • the caller's own number once its connection is closed (a wake fn whose
 //     earlier watch closed it, deliver_wake).
 // A watch on the client's own socket uses the connection's own filters. A
@@ -1413,6 +1414,9 @@ fn kqueue_async_register(mut ev core.EventLoop, ext_fd int, interest core.WatchI
 		w.register_orphan_watch(mut ev, ext_fd, writable, cont, udata)
 		w.orphan_refused = ev.last_watched < 0
 		return
+	}
+	if w.is_conn(ext_fd) {
+		return // a client's socket, and not of this call's request (above)
 	}
 	// The slot's value for this caller: its connection, or a clientless watch.
 	slot_client := if client_fd < 0 { kq_watch_background } else { client_fd }
