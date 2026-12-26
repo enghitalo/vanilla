@@ -1,4 +1,3 @@
-// vtest build: !windows
 // A taken-over connection whose ConnHandler parks on every small frame
 // (vanilla#498): what its client has sent meanwhile stays where it is in the
 // read buffer. Moved to the front at each park, a full buffer cost the square of
@@ -13,24 +12,23 @@ import time
 import transport
 import vtest
 
-#include <unistd.h>
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
-fn C.pipe(fds &i32) int
+fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.close(fd int) int
 fn C.shutdown(fd int, how int) int
 fn C.clock() i64 // CPU time of the process, in us
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 
-const pk_backend = unsafe { server.IOBackend(0) } // epoll, or kqueue
+const pk_backend = unsafe { server.IOBackend(0) } // epoll, kqueue or IOCP
 const pk_frame = 5 // a number, then a `;`
 const pk_frames = 100_000
 
 struct PkState {
 mut:
-	ready i64  // the read end of a pipe that holds a byte: a park there ends at once
+	ready i64  // one end of a socket pair that holds a byte: a park there ends at once
 	gate  i64  // of one that the test writes: the first frame parks there
 	step  bool // every frame parks on the gate, and takes a byte of it
 	at    i64  // the address of the next frame, if nothing moves
@@ -109,8 +107,8 @@ fn check_parks(max_request_bytes int, step bool) ! {
 	mut s := unsafe { pk }
 	mut a := [2]i32{}
 	mut b := [2]i32{}
-	C.pipe(&a[0])
-	C.pipe(&b[0])
+	C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &a[0])
+	C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &b[0])
 	unsafe {
 		*s = PkState{
 			ready: i64(a[0])
@@ -145,10 +143,9 @@ fn check_parks(max_request_bytes int, step bool) ! {
 			assert testkit.fd_write_all(fd, frames[ahead..ahead + 100 * pk_frame], 5000)
 			ahead += 100 * pk_frame
 			C.vanilla_write(int(b[1]), hundred.data, 100)
-			for _ in 0 .. 5000 {
-				if stdatomic.load_i64(&s.next) > n {
-					break
-				}
+			sw := time.new_stopwatch()
+			for stdatomic.load_i64(&s.next) <= n {
+				assert sw.elapsed() < 5 * time.second, 'stopped at frame ${s.next}'
 				time.sleep(20 * time.microsecond)
 			}
 		}
@@ -201,6 +198,9 @@ fn test_a_client_that_stays_ahead_does_not_grow_the_buffer() ! {
 // more in the socket: the connection ends then, not with the park, and no frame
 // behind it is served.
 fn test_a_client_that_leaves_behind_a_full_buffer() ! {
+	$if windows {
+		return // no receive waits there for the FIN (arm_recv): it is seen when the park ends
+	}
 	$if tinyc {
 		return
 	}
@@ -217,7 +217,7 @@ fn test_kqueue_a_client_that_leaves_behind_a_buffer_full_since_http() ! {
 fn check_leaves_behind_a_full_buffer(late bool) ! {
 	mut s := unsafe { pk }
 	mut b := [2]i32{}
-	C.pipe(&b[0])
+	C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &b[0])
 	unsafe {
 		*s = PkState{
 			gate: i64(b[0])
