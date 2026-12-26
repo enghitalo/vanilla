@@ -199,7 +199,8 @@ fn negotiated(srv_cfg &Config, proto string) string {
 }
 
 // set_alpn holds 4 protocols, and each one can be agreed on. A 5th is an error
-// that leaves the list as it was: it used to be merged into the 4th (#297).
+// that leaves the list as it was: it used to be merged into the 4th (#297). So
+// is an empty name, which used to replace the list before it was refused.
 fn test_alpn_takes_four_protocols_and_refuses_a_fifth() {
 	$if vanilla_tls ? {
 		cfg := new_self_signed() or { panic(err) }
@@ -210,11 +211,13 @@ fn test_alpn_takes_four_protocols_and_refuses_a_fifth() {
 		for proto in ['p1', 'p2', 'p3', 'p4'] {
 			assert negotiated(cfg, proto) == proto
 		}
-		if _ := cfg.set_alpn('q1,q2,q3,q4,q5') {
-			assert false, 'a 5th protocol was accepted'
+		for refused in ['q1,q2,q3,q4,q5', 'q1,', ',q1', 'q1,,q2'] {
+			if _ := cfg.set_alpn(refused) {
+				assert false, '"${refused}" was accepted'
+			}
+			assert negotiated(cfg, 'p4') == 'p4', refused
+			assert negotiated(cfg, 'q1') == '', refused
 		}
-		assert negotiated(cfg, 'p4') == 'p4'
-		assert negotiated(cfg, 'q4') == ''
 	}
 }
 

@@ -53,8 +53,8 @@ int vtls_setup(vtls_ctx *ctx);
 
 // Configure the ALPN protocol list from a comma-separated string, in preference
 // order (e.g. "http/1.1" or "h2,http/1.1"). Returns 0 on success; more than 63
-// bytes or 4 protocols is an error. Call after vtls_setup, before creating
-// sessions. Only advertise protocols you can serve.
+// bytes or 4 protocols, or an empty name, is an error. Call after vtls_setup,
+// before creating sessions. Only advertise protocols you can serve.
 int vtls_set_alpn(vtls_ctx *ctx, const char *list);
 
 // The generated/loaded certificate as PEM (NUL-terminated), or NULL. Useful to

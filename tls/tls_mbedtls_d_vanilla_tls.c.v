@@ -198,9 +198,9 @@ pub fn new_from_pem(cert []u8, key []u8) !&Config {
 
 // set_alpn overrides the advertised ALPN list (comma-separated, preference
 // order — e.g. 'h2,http/1.1'). Defaults to `http/1.1`. Only advertise protocols
-// the server can actually serve. At most 63 bytes and 4 protocols: past either
-// it errors and the list stays as it was. Not atomic: call it before accepting
-// connections.
+// the server can actually serve. At most 63 bytes and 4 protocols: past either,
+// and with an empty name, it errors and the list stays as it was. Not atomic:
+// call it before accepting connections.
 pub fn (c &Config) set_alpn(protos string) ! {
 	if C.vtls_set_alpn(c.ctx, &char(protos.str)) != 0 {
 		return error('vtls: failed to set ALPN to "${protos}"')
