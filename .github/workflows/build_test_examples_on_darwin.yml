@@ -208,6 +208,11 @@ jobs:
         shell: bash
         run: |
           v test tests/close_flush_test.v
+      # #315: a process that a handler starts has none of the server's sockets.
+      - name: What a child inherits on kqueue
+        shell: bash
+        run: |
+          v test tests/child_fds_test.v
       - name: Shutdown drain on kqueue
         shell: bash
         run: |
@@ -257,7 +262,7 @@ jobs:
       - name: Takeover suite on kqueue
         shell: bash
         run: |
-          v -cc clang test tests/takeover_test.v server/takeover_darwin_test.v
+          v -cc clang test tests/takeover_test.v server/takeover_darwin_test.v tests/takeover_parks_test.v
       # #141: watch_fd_stream, and the drain that waits for a connection. #445: the
       # head of a shared fd's queue decides what it is watched for.
       - name: Waits that do not park their connection on kqueue
@@ -300,6 +305,11 @@ jobs:
         shell: bash
         run: |
           v -cc clang -gc none -run-only 'test_kqueue_push_posts_allocate_nothing' test tests/conn_push_test.v
+      # Only there do a connection's buffers free the block they outgrow.
+      - name: Buffers of closed connections under -gc none
+        shell: bash
+        run: |
+          v -cc clang -gc none test server/takeover_darwin_test.v
       - name: WebSocket echo on kqueue
         shell: bash
         run: |
