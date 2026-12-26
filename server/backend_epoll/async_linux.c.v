@@ -1727,9 +1727,10 @@ fn drain_requests(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, lim
 		// batch. If the socket cannot take all of it, the connection is held
 		// (send_file_first), and this request, complete, waits with no read
 		// deadline. Read into the buffer, a large file would take its size in
-		// memory, and be cut short at the cap below (#338).
+		// memory, and be cut short at the cap below (#338). A small one is read
+		// into it, and goes out with the batch (file_ahead).
 		if cs.file_remaining > 0 {
-			sent := send_file_first(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			sent := file_ahead(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 			if sent < 0 {
 				return false
 			}

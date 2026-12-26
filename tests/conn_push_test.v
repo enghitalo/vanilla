@@ -1945,6 +1945,17 @@ fn check_push_while_a_file_is_going_out(backend server.IOBackend) ! {
 	cp_region_run(backend, h.port(), 'GET /sub?small-file' + end, true, '')!
 	$if linux {
 		if backend == .epoll {
+			idx := cp_reg_next()
+			mut a := cp_dial(h.port(), 'GET /file' + end + 'GET /sub?small' + end)!
+			time.sleep(200 * time.millisecond)
+			assert cp_reg_next() == idx, 'subscribed ahead of the file'
+			assert a.until('sub ' + idx.str() + ' 0 y\n', 15000), '${a.acc.len} bytes, and no subscription'
+			want := cp_ok_head + cp_region_len.str() + '\r\n\r\n' + 'f'.repeat(cp_region_len) +
+				cp_101 + 'sub ' + idx.str() + ' 0 y\n'
+			assert a.acc.bytestr() == want, 'the region is not whole, or something is inside it'
+			assert cp_reg_get(idx).post_bytes(1, 'after'.bytes()) == .ok
+			assert a.until('push:after\n', 3000), 'no post'
+			a.close()
 			return
 		}
 	}
