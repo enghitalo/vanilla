@@ -96,6 +96,8 @@ const ta_waited = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-aliv
 const ta_504 = 'HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n'
 const ta_pooled_head = 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n'
 const ta_much_len = 5 * 1024 * 1024
+const ta_parts = 32
+const ta_a_part_len = 256 * 1024 // of `parts`
 const ta_much_upload = 1_200_000 // streamed, and small enough to wait in the sockets
 const ta_much_head = 'HTTP/1.1 200 OK\r\nContent-Length: ${ta_much_len}\r\n\r\n'
 const ta_up = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nup'
@@ -152,6 +154,7 @@ mut:
 	timeouts i64 // continuation runs of GET /hang with event_loop.timed_out()
 	closed   i64 // .closed notifications of push subscriptions
 	more     i64 // bytes that `more` lines were answered with
+	parts    i64 // left to send, of the last `parts`
 	big      i64 // POST /big answered
 	mu       &sync.Mutex = sync.new_mutex()
 	handle   core.ConnHandle // the latest subscription, for the test to post to
@@ -528,6 +531,9 @@ fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 			stdatomic.store_i64(&s.wait_w, i64(fds[1]))
 			event_loop.watch_fd(int(fds[0]), .readable, ta_held, unsafe { nil })
 			return consumed, core.Step.suspend
+		} else if line.len == 5 && ta_prefix(line, 'parts') {
+			stdatomic.store_i64(&unsafe { ta }.parts, ta_parts)
+			ta_part(mut out, mut event_loop)
 		} else if line.len == 4 && ta_prefix(line, 'more') {
 			small := 64 * 1024 // what waits does so in the write buffer
 			C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &small, 4)
@@ -542,6 +548,19 @@ fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 		}
 	}
 	return consumed, core.Step.done
+}
+
+// ta_part sends one of the parts that `parts` asked for, and the next one once it
+// is out.
+fn ta_part(mut out []u8, mut event_loop core.EventLoop) {
+	old := out.len
+	unsafe {
+		out.grow_len(ta_a_part_len)
+		vmemset(&out[old], `p`, ta_a_part_len)
+	}
+	if stdatomic.sub_i64(&unsafe { ta }.parts, 1) > 0 {
+		event_loop.wake_on_flush()
+	}
 }
 
 // ta_held ends a `hold`.
@@ -571,6 +590,9 @@ fn ta_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 			data := event_loop.post_data()
 			unsafe { out.push_many(data.data, data.len) }
 			out << `\n`
+		}
+		.flushed {
+			ta_part(mut out, mut event_loop)
 		}
 		.closed {
 			mut s := unsafe { ta }
@@ -1475,6 +1497,32 @@ fn check_tls_uploads_wait_for_the_client(backend server.IOBackend) ! {
 	}
 }
 
+// A connection that sends in parts and waits for something meanwhile, whose client
+// ends its side: it gets every part, what the wait gives and the answer to the line
+// behind it, and then the connection closes (vanilla#536).
+fn check_tls_parts_go_on_after_a_park(backend server.IOBackend, bare bool) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_slow_dial(h.port())!
+		c.write_string('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+		ta_read_n(mut c, ta_101.len + 'sub\n'.len)
+		c.write_string('parts\nhold\nping\n')!
+		time.sleep(200 * time.millisecond) // the sockets are full
+		if !bare {
+			C.SSL_shutdown(voidptr(c.ssl)) // the close_notify ahead of the FIN
+		}
+		C.shutdown(c.handle, C.SHUT_WR)
+		time.sleep(100 * time.millisecond)
+		C.close(int(stdatomic.load_i64(&unsafe { ta }.wait_w)))
+		time.sleep(100 * time.millisecond)
+		got := ta_read_until_close(mut c)
+		h.stop()
+		want := ta_parts * ta_a_part_len + 'held\n'.len + 'pong\n'.len
+		assert got.len == want, 'ktls=${ktls}, bare ${bare}: ${got.len} of ${want} bytes before the close'
+		assert got.contains('held\npong\n')
+	}
+}
+
 // The client ends its side in the middle of an upload: the answer before it, still
 // going out, arrives whole, and then the connection closes (vanilla#538).
 fn check_tls_cut_upload_keeps_the_answer_before_it(backend server.IOBackend) ! {
@@ -1725,6 +1773,13 @@ fn test_kqueue_tls_close_sends_everything() ! {
 fn test_kqueue_tls_large_upload_and_expect_100() ! {
 	$if macos {
 		check_tls_large_upload_and_expect_100(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_parts_go_on_after_a_park() ! {
+	$if macos {
+		check_tls_parts_go_on_after_a_park(unsafe { server.IOBackend(0) }, true)!
+		check_tls_parts_go_on_after_a_park(unsafe { server.IOBackend(0) }, false)!
 	}
 }
 
