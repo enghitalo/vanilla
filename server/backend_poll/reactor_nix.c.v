@@ -97,8 +97,8 @@ fn (mut w WorkerState) conn_for(fd int) &PollConn {
 		w.free_conns.pop()
 	} else {
 		&PollConn{
-			read_buf:  []u8{len: 0, cap: pl_read_buf_cap}
-			write_buf: []u8{len: 0, cap: pl_write_buf_cap}
+			read_buf:  conn_buf(pl_read_buf_cap)
+			write_buf: conn_buf(pl_write_buf_cap)
 		}
 	}
 	cs.fd = fd
@@ -156,6 +156,8 @@ fn (mut w WorkerState) close_conn_at(i int, active_conns &core.Counter) {
 		cs.read_buf.len = 0
 		cs.write_buf.len = 0
 	}
+	trim_buf(mut cs.read_buf, pl_read_buf_cap)
+	trim_buf(mut cs.write_buf, pl_write_buf_cap)
 	cs.fd = -1
 	cs.write_off = 0
 	cs.read_deadline = 0
@@ -168,6 +170,29 @@ fn (mut w WorkerState) close_conn_at(i int, active_conns &core.Counter) {
 	cs.eof = false
 	w.conns.delete(i)
 	w.free_conns << cs
+}
+
+// trim_buf replaces a buffer that grew past `size`, its first capacity, with an
+// empty one, and frees the old one: a pooled state would keep it for the life of
+// the process (vanilla#296).
+@[inline]
+fn trim_buf(mut buf []u8, size int) {
+	if buf.cap > size {
+		unsafe { buf.free() }
+		buf = conn_buf(size)
+	}
+}
+
+// conn_buf is an empty buffer of a connection. As it grows it frees the block it
+// had (.noslices), which V otherwise leaves to the garbage collector: without
+// one, every connection that needs a larger buffer would leak a block.
+@[inline]
+fn conn_buf(size int) []u8 {
+	mut buf := []u8{len: 0, cap: size}
+	$if !gcboehm ? {
+		unsafe { buf.flags.set(.noslices) }
+	}
+	return buf
 }
 
 // close_drained closes a closing connection once its last response has been
