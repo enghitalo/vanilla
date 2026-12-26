@@ -10,6 +10,7 @@
 //     not keep the worker busy.
 //   - So does any request behind a file (vanilla#410): the rest of the file is not
 //     read into the write buffer, and the connection stays open.
+//   - And any request at all, with more than that cap waiting (vanilla#512).
 import core
 import os
 import server
@@ -24,6 +25,7 @@ import vtest
 #include "@VMODROOT/core/libc_shim.h"
 
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
+fn C.shutdown(fd int, how int) int
 fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
 fn C.clock() i64 // CPU time of the process, in us
 
@@ -40,6 +42,9 @@ mut:
 	len    int // of an answer's body
 	file   int = -1
 	nap    i64
+	ready  int = -1 // a fd that stays ready
+	rests  int
+	work   time.Duration
 }
 
 const sc = &Sc{}
@@ -67,6 +72,19 @@ fn sc_handler(req []u8, mut out []u8, _fd int, _state voidptr, mut el core.Event
 		stdatomic.add_i64(&s.served, 1)
 		return .suspend
 	}
+	if req[5] == `s` { // GET /slow
+		time.sleep(s.work)
+	}
+	if req[5] == `2` { // GET /2: most of the answer, a park, and its last 100 bytes
+		answer := sc_answer(stdatomic.load_i64(&s.served), s.len)
+		out << answer[..answer.len - 100]
+		el.watch_fd_persistent(s.ready, .readable, sc_rest, unsafe { nil })
+		return .suspend
+	}
+	if req[5] == `w` { // GET /wait
+		el.watch_fd_persistent(s.ready, .readable, sc_waited, unsafe { nil })
+		return .suspend
+	}
 	if req[5] == `f` { // GET /file
 		core.append_str(mut out, 'HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n')
 		assert core.queue_file(s.file, 0, sc_file_len)
@@ -80,6 +98,31 @@ fn sc_handler(req []u8, mut out []u8, _fd int, _state voidptr, mut el core.Event
 fn sc_parked(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut _el core.EventLoop) core.Step {
 	transport.close_fd(fd)
 	out << sc_answer(7, 100)
+	return .done
+}
+
+fn sc_waited(mut out []u8, _fd int, _failed bool, _payload voidptr, _state voidptr, mut _el core.EventLoop) core.Step {
+	mut s := unsafe { sc }
+	if i64(out.len) > stdatomic.load_i64(&s.most) {
+		stdatomic.store_i64(&s.most, i64(out.len))
+	}
+	out << sc_answer(stdatomic.load_i64(&s.served), s.len)
+	stdatomic.add_i64(&s.served, 1)
+	return .done
+}
+
+// sc_rest parks once more before it writes: what the request wrote so far is looked
+// at then.
+fn sc_rest(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut el core.EventLoop) core.Step {
+	mut s := unsafe { sc }
+	s.rests++
+	if s.rests % 2 == 1 {
+		el.watch_fd_persistent(fd, .readable, sc_rest, unsafe { nil })
+		return .suspend
+	}
+	answer := sc_answer(stdatomic.load_i64(&s.served), s.len)
+	out << answer[answer.len - 100..]
+	stdatomic.add_i64(&s.served, 1)
 	return .done
 }
 
@@ -207,6 +250,129 @@ fn test_an_upload_waits_for_the_answers_before_it() ! {
 	assert testkit.fd_write_all(r.fd, sc_get.bytes(), 5000)
 	read := sc_read(r.fd, mut got)
 	assert read == got.len, 'a request behind the uploads got ${read} bytes'
+	transport.close_fd(r.fd)
+	r.h.stop()
+}
+
+// The same for a burst of small requests, answered at once, after a park, or partly
+// before one: the answers before that one do not count as its own. The client has
+// ended its side by the time it reads.
+fn test_pipelined_requests_wait_for_the_answers_before_them() ! {
+	mut s := unsafe { sc }
+	s.ready = testkit.signal_fd(true)
+	for path in ['/', '/wait', '/2'] {
+		mut r := sc_start(sc_mib, server.Limits{})!
+		requests := 40
+		assert testkit.fd_write_all(r.fd, 'GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(requests).bytes(),
+			5000)
+		C.shutdown(r.fd, C.SHUT_WR)
+		answered := sc_settled()
+		most := stdatomic.load_i64(&sc.most)
+		assert r.open() == 1, '${path}: the client was closed after ${answered} answers'
+		assert answered < requests && most < 2 * core.max_pending_write_bytes + sc_mib, '${path}: ${answered} of ${requests} requests were answered, with up to ${most} bytes in the write buffer before one'
+		cpu0 := C.clock()
+		time.sleep(300 * time.millisecond)
+		cpu_us := C.clock() - cpu0
+		assert cpu_us < 100_000, '${path}: the worker spun on the request that waits: ${cpu_us} us of CPU in 300 ms'
+		mut got := []u8{len: sc_answer(0, sc_mib).len}
+		for n in 0 .. requests {
+			read := sc_read(r.fd, mut got)
+			assert read == got.len, '${path}: cut in answer ${n}, after ${read} bytes'
+			same := got == sc_answer(n, sc_mib)
+			assert same, '${path}: answer ${n} is not what was sent'
+		}
+		mut more := [u8(0)]
+		assert sc_read(r.fd, mut more) == 0, '${path}: more than the answers came'
+		transport.close_fd(r.fd)
+		r.h.stop()
+	}
+}
+
+// The client sends the burst and reads at the same time: the worker gets ahead of
+// it all the same.
+fn test_pipelined_requests_of_a_client_that_reads() ! {
+	mut s := unsafe { sc }
+	s.ready = testkit.signal_fd(true)
+	for path in ['/', '/wait', '/2'] {
+		mut r := sc_start(sc_mib, server.Limits{})!
+		requests := 100
+		burst := 'GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(requests).bytes()
+		sender := spawn testkit.fd_write_all(r.fd, burst, 20_000)
+		mut got := []u8{len: requests * sc_answer(0, sc_mib).len}
+		read := sc_read(r.fd, mut got)
+		assert read == got.len, '${path}: cut after ${read} of ${got.len} bytes'
+		sent := sender.wait()
+		assert sent
+		transport.close_fd(r.fd)
+		r.h.stop()
+	}
+}
+
+// The handler takes its time, and the client reads faster than it answers, so there
+// is always some room in the socket. The burst does not keep the worker from its
+// other clients, nor does the time its handlers took count as the client's.
+fn test_a_burst_of_a_client_that_reads_takes_turns() ! {
+	mut s := unsafe { sc }
+	for work, requests in {
+		1:  1500
+		10: 100 // answers that stay below the cap
+	} {
+		s.work = work * time.millisecond
+		mut r := sc_start(64 * 1024, server.Limits{ write_timeout_ms: 500 })!
+		port := r.h.port()
+		burst := 'GET /slow HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(requests).bytes()
+		sender := spawn testkit.fd_write_all(r.fd, burst, 20_000)
+		other := spawn fn [port] () i64 {
+			time.sleep(100 * time.millisecond)
+			fd := transport.dial_tcp('127.0.0.1', port) or { return -1 }
+			testkit.fd_wait_writable(fd, 5000)
+			sw := time.new_stopwatch()
+			testkit.fd_write_all(fd, sc_get.bytes(), 5000)
+			mut got := []u8{len: 100}
+			read := sc_read(fd, mut got)
+			transport.close_fd(fd)
+			return if read == got.len { sw.elapsed().milliseconds() } else { i64(-1) }
+		}()
+		mut got := []u8{len: requests * sc_answer(0, 64 * 1024).len}
+		read := sc_read(r.fd, mut got)
+		waited := other.wait()
+		sent := sender.wait()
+		transport.close_fd(r.fd)
+		r.h.stop()
+		assert read == got.len, '${work} ms each: cut after ${read} of ${got.len} bytes'
+		assert sent
+		// The answers that fit below the cap are one turn.
+		assert waited >= 0 && waited < 1500, '${work} ms each: another client waited ${waited} ms'
+	}
+}
+
+// A client that never reads ends with the write deadline, no sooner, and its
+// place under max_connections is free for the next one (vanilla#339).
+fn test_a_request_that_waits_ends_with_the_write_deadline() ! {
+	mut r := sc_start(sc_mib, server.Limits{
+		write_timeout_ms: 1000
+		max_connections:  1
+	})!
+	sw := time.new_stopwatch()
+	requests := 40
+	assert testkit.fd_write_all(r.fd, sc_get.repeat(requests).bytes(), 5000)
+	for i := 0; stdatomic.load_i64(&sc.served) == 0 && i < 5000; i++ {
+		time.sleep(time.millisecond)
+	}
+	for r.open() != 0 && sw.elapsed() < 10 * time.second {
+		time.sleep(5 * time.millisecond)
+	}
+	ms := sw.elapsed().milliseconds()
+	answered := stdatomic.load_i64(&sc.served)
+	assert ms >= 900 && ms < 10_000, 'closed after ${ms} ms'
+	assert answered < requests, 'all ${answered} requests were answered'
+	next := transport.dial_tcp('127.0.0.1', r.h.port())!
+	assert testkit.fd_wait_writable(next, 5000)
+	assert testkit.fd_write_all(next, sc_get.bytes(), 5000)
+	mut got := []u8{len: sc_answer(0, sc_mib).len}
+	read := sc_read(next, mut got)
+	assert read == got.len, 'the next client got ${read} bytes'
+	transport.close_fd(next)
 	transport.close_fd(r.fd)
 	r.h.stop()
 }
