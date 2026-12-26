@@ -2192,6 +2192,9 @@ fn check_push_wake_fn_cannot_queue_a_file(backend server.IOBackend) ! {
 // cp_region_len is the file region of check_push_while_a_file_is_going_out:
 // well above its push watermark, and more than the two sockets hold.
 const cp_region_len = 4 * 1024 * 1024
+// The one ahead of the upgrade. On kqueue a request behind more than 1 MiB of
+// file waits for all of it (check_upgrade_behind_a_large_file).
+const cp_region_ahead_len = $if macos { 1000 * 1024 } $else { cp_region_len }
 
 // cp_region_run sends `reqs`, whose last request subscribes on a connection
 // that still owes a file region (reads nothing meanwhile, so the region
@@ -2199,8 +2202,9 @@ const cp_region_len = 4 * 1024 * 1024
 // `between` and the subscription's line, whichever comes first on the wire,
 // then the post and one more. The post must neither close the connection
 // nor reach the client ahead of the file's last byte.
-fn cp_region_run(backend server.IOBackend, port int, reqs string, sub_first bool, before string) ! {
+fn cp_region_run(backend server.IOBackend, port int, reqs string, sub_first bool, before string, region_len int) ! {
 	mut c := unsafe { cp }
+	stdatomic.store_i64(&c.file_len, region_len)
 	idx := cp_reg_next()
 	gone := stdatomic.load_i64(&c.closed)
 	mut a := cp_dial(port, '')!
@@ -2224,7 +2228,7 @@ fn cp_region_run(backend server.IOBackend, port int, reqs string, sub_first bool
 	assert handle.post_bytes(1, 'later'.bytes()) == .ok
 	assert a.until('push:later\n', 3000), '${backend}: the subscription ended with the region'
 	sub_line := cp_101 + 'sub ' + idx.str() + ' 0 y\n'
-	region := 'f'.repeat(cp_region_len)
+	region := 'f'.repeat(region_len)
 	want := if sub_first { sub_line + region } else { before + region + sub_line }
 	got := a.acc.bytestr()
 	posts := 'push:during\npush:later\n'
@@ -2255,13 +2259,12 @@ fn check_push_while_a_file_is_going_out(backend server.IOBackend) ! {
 	}
 	mut c := unsafe { cp }
 	stdatomic.store_i64(&c.file_fd, f.fd)
-	stdatomic.store_i64(&c.file_len, cp_region_len)
 	mut h := vtest.start(cp_config(backend, 1, 64, 64 * 1024))!
 	defer {
 		h.stop()
 	}
 	end := ' HTTP/1.1\r\nHost: x\r\n\r\n'
-	cp_region_run(backend, h.port(), 'GET /sub?small-file' + end, true, '')!
+	cp_region_run(backend, h.port(), 'GET /sub?small-file' + end, true, '', cp_region_len)!
 	$if linux {
 		if backend == .epoll {
 			idx := cp_reg_next()
@@ -2279,7 +2282,46 @@ fn check_push_while_a_file_is_going_out(backend server.IOBackend) ! {
 		}
 	}
 	cp_region_run(backend, h.port(), 'GET /file' + end + 'GET /sub?small' + end, false,
-		cp_ok_head + cp_region_len.str() + '\r\n\r\n')!
+		cp_ok_head + cp_region_ahead_len.str() + '\r\n\r\n', cp_region_ahead_len)!
+}
+
+// An upgrade that waits for the file ahead of it: the connection is handed over
+// once the file is out, with what its client sent behind the upgrade.
+fn check_upgrade_behind_a_large_file(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	path := os.join_path(os.temp_dir(), 'vanilla_cp_wait_${os.getpid()}.bin')
+	os.write_file(path, 'f'.repeat(cp_region_len))!
+	mut f := os.open(path)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut c := unsafe { cp }
+	stdatomic.store_i64(&c.file_fd, f.fd)
+	stdatomic.store_i64(&c.file_len, cp_region_len)
+	mut h := vtest.start(cp_config(backend, 1, 64, 64 * 1024))!
+	defer {
+		h.stop()
+	}
+	idx := cp_reg_next()
+	mut a := cp_dial(h.port(), '')!
+	small := 64 * 1024
+	C.setsockopt(a.fd, C.SOL_SOCKET, C.SO_RCVBUF, &small, 4)
+	end := ' HTTP/1.1\r\nHost: x\r\n\r\n'
+	a.send('GET /file' + end + 'GET /sub?small' + end + 'ping\n')!
+	time.sleep(200 * time.millisecond)
+	assert cp_reg_next() == idx, '${backend}: the upgrade was answered with the file still owed'
+	want := cp_ok_head + cp_region_len.str() + '\r\n\r\n' + 'f'.repeat(cp_region_len) + cp_101 +
+		'sub ' + idx.str() + ' 0 y\n' + 'pong\n'
+	assert a.until('pong\n', 15000), '${backend}: ${a.acc.len} bytes, and no answer to the ping'
+	assert a.acc.bytestr() == want, '${backend}: ${a.acc.len} bytes, not the ${want.len} expected'
+	assert cp_reg_get(idx).post_bytes(1, 'later'.bytes()) == .ok
+	assert a.until('push:later\n', 3000), '${backend}: no post after it'
+	a.close()
+	assert cp_until(&c.closed, 1, 3000) == 1
 }
 
 // The unsupported paths: a plain EventLoop (unit tests) and an HTTP/1.1
@@ -3507,6 +3549,12 @@ fn test_kqueue_push_wake_fn_cannot_queue_a_file() ! {
 fn test_kqueue_push_while_a_file_is_going_out() ! {
 	$if macos {
 		check_push_while_a_file_is_going_out(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_upgrade_behind_a_large_file() ! {
+	$if macos {
+		check_upgrade_behind_a_large_file(unsafe { server.IOBackend(0) })!
 	}
 }
 

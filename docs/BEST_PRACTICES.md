@@ -101,7 +101,9 @@ Reach for the bytes you already have before allocating new ones.
   `cap = 0`) instead of keeping its capacity: every later request regrows it,
   and under `-gc none` each dropped block leaks. Pass `start` as an offset, take
   `unsafe { (&out[start]).vbytes(out.len - start) }`, and roll back with
-  `unsafe { out.len = mark }`, never `out.trim(mark)`
+  `unsafe { out.len = mark }`, never `out.trim(mark)`. An append may move `out`
+  and free the block it had, so take the view again after one, and do not append
+  a view of `out` to `out` itself
   ([examples/security_headers](../examples/security_headers/src/main.v)
   splices headers in place this way).
 - Take a view as `&req.buffer[i]` when it leaves the handler (returned, or
