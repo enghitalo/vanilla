@@ -23,9 +23,9 @@ the routes that are worth it from the decoded request itself.
 v -prod run examples/http2_cleartext/src
 ```
 
-It listens on `:3000` (fixed in [main.v](src/main.v)). The epoll (Linux),
-kqueue (macOS) and IOCP (Windows) workers can take a connection over. On other
-backends, and in a build compiled with tcc (the usual compiler without
+It listens on `:3000` (fixed in [main.v](src/main.v)). The epoll and
+io_uring (Linux), kqueue (macOS) and IOCP (Windows) workers can take a
+connection over. On the poll backend, and in a build compiled with tcc (the usual compiler without
 `-prod`), the preface gets `501 Not Implemented`. The client needs HTTP/2
 support (`curl -V` lists `HTTP2`).
 
@@ -282,7 +282,7 @@ that parking and resuming a stream allocate nothing, and that a shutdown lets a
 parked stream finish. One test uses a server: 128 uploads of 112 KiB that end
 together.
 [server_end_to_end_test.v](src/server_end_to_end_test.v) drives a real
-server (epoll on Linux, kqueue on macOS, IOCP on Windows) through `vtest`: the
+server (epoll and io_uring on Linux, kqueue on macOS, IOCP on Windows) through `vtest`: the
 preface, requests and a PING on one connection, HTTP/1.1 on another connection
 to the same port, and (not on Windows) `/slow` over both protocols, with `/` on
 another stream not waiting behind the parked one, `/slow` on 3 and on 128
