@@ -439,8 +439,8 @@ fn check_close_serves_nothing_more(backend server.IOBackend) ! {
 			then_eof: true
 		},
 	])!
-	// The answer and the end may come in one read, before the second request is
-	// sent (Windows takes the whole answer at once): that round is then unmet.
+	// The answer and the end may come before the second request is sent, on
+	// Windows most of the time: that round is then unmet.
 	cf_assert_big(backend, 'request after .close', vtest.ConnResult{
 		...out.conns[0]
 		unmet: false
