@@ -1260,12 +1260,14 @@ fn update_read_deadline(limits core.Limits, mut st PlainState, mut cs ConnState)
 // write half, and so does the upgrade response's file region, in the buffer too
 // (install_takeover). With more of it to come (wake_on_flush), the connection
 // stays for that: notify_flushed calls this again after each part, until none
-// asks for another.
+// asks for another. The rest of a frame that was cut short is not waited for:
+// its read deadline would close the connection in the middle (#500).
 @[noinline]
 fn takeover_eof(epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
 	waiting := cs.write_buf.len > cs.write_off
 	if cs.flush_fd >= 0 {
 		cs.eof = true
+		end_read_deadline(mut st, mut cs)
 		// Not once it waits for the socket to have room: park_write's
 		// EPOLL_CTL_MOD would report the FIN again at once, for as long as the
 		// client reads nothing.

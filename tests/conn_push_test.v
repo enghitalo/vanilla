@@ -2076,6 +2076,38 @@ fn check_push_flushed_goes_on_after_a_fin(backend server.IOBackend, late bool) !
 	assert other.until('pong\n', 2000)
 }
 
+// The client ends its side in the middle of a frame, which has a deadline by
+// then (read_timeout_ms), and begins to read long after it.
+fn check_push_flushed_goes_on_after_half_a_frame(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(server.ServerConfig{
+		...cp_config(backend, 1, 0, 0)
+		limits: server.Limits{
+			read_timeout_ms: 500
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	c := unsafe { cp }
+	mut a, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	pieces := 64
+	a.send('big ${pieces}\npin')!
+	time.sleep(100 * time.millisecond) // the worker has read that much
+	C.shutdown(a.fd, C.SHUT_WR)
+	time.sleep(1200 * time.millisecond)
+	assert a.take(pieces * cp_piece_len, 20_000), 'cut after ${a.acc.len} bytes'
+	assert a.eof(5000), 'the connection did not close'
+	assert a.acc.len == pieces * cp_piece_len
+	assert cp_until(&c.closed, 1, 5000) == 1
+}
+
 // A client that leaves while its .flushed is due: .closed comes, .flushed does
 // not, nor for the next connection on the fd number.
 fn check_push_flushed_dies_with_its_connection(backend server.IOBackend) ! {
@@ -2429,6 +2461,12 @@ fn test_epoll_push_flushed_goes_on_after_a_fin() ! {
 		for late in [false, true] {
 			check_push_flushed_goes_on_after_a_fin(.epoll, late)!
 		}
+	}
+}
+
+fn test_epoll_push_flushed_goes_on_after_half_a_frame() ! {
+	$if linux {
+		check_push_flushed_goes_on_after_half_a_frame(.epoll)!
 	}
 }
 
