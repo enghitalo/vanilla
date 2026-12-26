@@ -107,8 +107,9 @@ fn iou_begin(srv &Server, workers int) ?&IouLife {
 	return life
 }
 
-// iou_signal_drain wakes the workers for their part of drain(). If run() was
-// not called yet there is none to wake, and they will look at `draining`.
+// iou_signal_drain wakes the workers for their part of drain(), or epoll's
+// accept thread. If there is no fd, run() was not called yet, or is over: one
+// that comes later looks at `draining`.
 fn iou_signal_drain(drain_fd &core.Counter) {
 	fd := int(stdatomic.load_i64(&drain_fd.n)) - 1
 	if fd >= 0 {

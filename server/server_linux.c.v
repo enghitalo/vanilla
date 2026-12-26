@@ -56,14 +56,23 @@ fn run_epoll(srv Server, mut threads []thread) {
 	if !srv.listeners.hold() {
 		return
 	}
+	drain_fd := backend_epoll.new_stop_fd()
+	stdatomic.store_i64(&srv.drain_fd.n, drain_fd + 1) // 0 is a fd, and no fd yet
+	// Looked at after that store, while drain() sets `draining` and then looks
+	// for the fd: one of the two writes it.
+	if stdatomic.load_i64(&srv.draining.n) != 0 {
+		iou_signal_drain(srv.drain_fd)
+	}
 	stop_fd := backend_epoll.new_stop_fd()
 	stdatomic.store_i64(&srv.stop_fd.n, stop_fd)
 	stdatomic.store_i64(&srv.life.n, life_serving)
 	backend_epoll.run_epoll_backend(srv.socket_fd, srv.handler, srv.make_state, srv.on_worker_start,
 		srv.after_server_start, srv.port, srv.limits, srv.inflight, srv.active_conns, srv.listeners,
-		srv.tls_config, srv.mailboxes, srv.push_watermark, srv.stop_fd, srv.on_worker_stop, listener_lost, unsafe { &srv }, mut threads)
+		srv.tls_config, srv.mailboxes, srv.push_watermark, drain_fd, srv.stop_fd, srv.on_worker_stop, listener_lost, unsafe { &srv }, mut threads)
 	// signal_stop was called, once, and every worker saw it.
 	socket.close_socket(stop_fd)
+	stdatomic.store_i64(&srv.drain_fd.n, 0)
+	socket.close_socket(drain_fd)
 	stdatomic.store_i64(&srv.life.n, life_ended)
 }
 

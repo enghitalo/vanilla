@@ -57,7 +57,7 @@ fn release_conn(epoll_fd int, fd int, active_conns &core.Counter) {
 // Accept loop for the main epoll thread. Distributes new client connections to worker threads (round-robin).
 // `conn_events` is the mask each new fd is registered with (see
 // accept_events). Returns once the listener is gone.
-fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits core.Limits, active_conns &core.Counter, conn_events u32, queues []&BirthQueue) {
+fn handle_accept_loop(socket_fd int, drain_fd int, main_epoll_fd int, epoll_fds []int, limits core.Limits, active_conns &core.Counter, conn_events u32, queues []&BirthQueue) {
 	mut next_worker := 0
 	mut event := C.epoll_event{}
 	// With accept-time births (EPOLLOUT in conn_events) the registration is
@@ -84,6 +84,9 @@ fn handle_accept_loop(socket_fd int, main_epoll_fd int, epoll_fds []int, limits 
 			continue
 		}
 
+		if C.v_epoll_event_get_fd(&event) == drain_fd {
+			return // Server.drain(): the listener's own event may never come (#481)
+		}
 		// A live listener never reports EPOLLHUP or EPOLLERR. Once it is shut
 		// down (Server.shutdown), it reports EPOLLHUP on every wait: a TCP
 		// listener stops listening, and an AF_UNIX one also reports EPOLLIN
@@ -615,7 +618,7 @@ fn on_writable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev u32
 // nobody else did, and after signal_stop(stop) it joins the workers (each runs
 // on_worker_stop) and returns. exit(1) when the epoll or eventfd
 // setup fails.
-pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, listener &socket.Listeners, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, stop &core.Counter, on_worker_stop core.WorkerStopFn, listener_lost fn (voidptr), server voidptr, mut threads []thread) {
+pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () voidptr, on_worker_start core.WorkerStartFn, after_server_start core.AfterStartFn, port int, limits core.Limits, inflight []&core.Counter, active_conns &core.Counter, listener &socket.Listeners, tls_config &tls.Config, mailboxes []voidptr, push_watermark int, drain_fd int, stop &core.Counter, on_worker_stop core.WorkerStopFn, listener_lost fn (voidptr), server voidptr, mut threads []thread) {
 	stop_fd := int(stdatomic.load_i64(&stop.n))
 	// Create main epoll instance
 	// the function of the main_epoll_fd is to monitor the listening socket for incoming connections
@@ -626,7 +629,8 @@ pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () v
 		exit(1)
 	}
 
-	if epoll.add_fd_to_epoll(main_epoll_fd, socket_fd, u32(C.EPOLLIN)) < 0 {
+	if epoll.add_fd_to_epoll(main_epoll_fd, socket_fd, u32(C.EPOLLIN)) < 0
+		|| epoll.add_fd_to_epoll(main_epoll_fd, drain_fd, u32(C.EPOLLIN)) < 0 {
 		socket.close_socket(socket_fd)
 		socket.close_socket(main_epoll_fd)
 		exit(1)
@@ -699,7 +703,7 @@ pub fn run_epoll_backend(socket_fd int, handler core.Handler, make_state fn () v
 	if after_server_start != unsafe { nil } {
 		after_server_start()
 	}
-	handle_accept_loop(socket_fd, main_epoll_fd, epoll_fds, limits, active_conns, accept_events(limits),
+	handle_accept_loop(socket_fd, drain_fd, main_epoll_fd, epoll_fds, limits, active_conns, accept_events(limits),
 		queues)
 	socket.close_socket(main_epoll_fd)
 	listener.release()
