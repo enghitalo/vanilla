@@ -708,7 +708,42 @@ fn park_write(epoll_fd int, fd int, limits core.Limits, mut st PlainState, mut c
 		cs.write_deadline = st.now + u64(limits.write_timeout_ms) * 1_000_000
 		st.parked++
 	}
+	drop_sent(mut cs)
 	epoll.mod_fd_in_epoll(epoll_fd, fd, client_in() | u32(C.EPOLLOUT))
+}
+
+// drop_sent moves the bytes that wait in write_buf to its front, over the sent
+// ones. Only a flush that sends everything empties the buffer, and a client
+// that reads slowly but all the time never lets it come to that: a response
+// that goes on would keep all it ever wrote (#479). Run where a flush stops at
+// a full socket, past core.max_pending_write_bytes and with at least as much
+// sent as waits. So the buffer stops growing at that cap or, if more waits, at
+// twice what waits, and the moves copy no more bytes than were sent. A response
+// that is complete pays for them too: a pipelined request may still add to it.
+// A write that TLS has to retry may come from another address: Mbed TLS holds
+// the record, and only the length counts (tls_send).
+@[inline]
+fn drop_sent(mut cs ConnState) {
+	if cs.write_buf.len > core.max_pending_write_bytes
+		&& cs.write_off >= cs.write_buf.len - cs.write_off {
+		move_unsent(mut cs)
+	}
+}
+
+// move_unsent is drop_sent's move. Every place in write_buf that ConnState
+// keeps moves too; one among the sent bytes becomes the start.
+@[noinline]
+fn move_unsent(mut cs ConnState) {
+	sent := cs.write_off
+	unsafe {
+		vmemmove(cs.write_buf.data, &u8(cs.write_buf.data) + sent, cs.write_buf.len - sent)
+		cs.write_buf.len -= sent
+	}
+	cs.write_off = 0
+	cs.drain_off = int_max(cs.drain_off - sent, 0)
+	cs.http_end = int_max(cs.http_end - sent, 0)
+	cs.resp_end = int_max(cs.resp_end - sent, 0)
+	cs.resp_seen = int_max(cs.resp_seen - sent, 0)
 }
 
 // drain_file streams the connection's deferred file body to the socket with
@@ -1034,6 +1069,7 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 			}
 			if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
 				count_response(mut st, mut cs)
+				drop_sent(mut cs)
 				return true // still parked
 			}
 			close_conn(epoll_fd, fd, active_conns, mut st)

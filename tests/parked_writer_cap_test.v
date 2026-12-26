@@ -9,7 +9,8 @@
 //   - in a connection that was taken over, whose ConnHandler parks (/up).
 // A client that reads is not cut, whatever the length of the response: a request
 // that waits for room on its client's own socket is woken once all it wrote
-// before is out (/room).
+// before is out (/room). And what such a client has read does not stay in the
+// worker's memory while more is written (vanilla#479).
 // Takeover is inert under tcc (#173): run with gcc or clang.
 import core
 import server
@@ -42,6 +43,7 @@ mut:
 	parked i64
 	steps  i64
 	orphan i64
+	most   i64 // bytes that pw_more found in the write buffer
 }
 
 const pw = &PwState{}
@@ -62,6 +64,9 @@ fn pw_more(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr,
 	if el.orphaned() {
 		stdatomic.add_i64(&s.orphan, 1)
 		return .done
+	}
+	if i64(out.len) > stdatomic.load_i64(&s.most) {
+		stdatomic.store_i64(&s.most, i64(out.len))
 	}
 	pw_append(mut out, pw_mib)
 	el.watch_fd_persistent(fd, .readable, pw_more, unsafe { nil })
@@ -154,7 +159,7 @@ fn pw_start(path string, behind bool) !PwRig {
 	C.pipe(&b[0])
 	stdatomic.store_i64(&s.pool, i64(a[0]))
 	stdatomic.store_i64(&s.other, i64(b[0]))
-	for p in [&s.parked, &s.steps, &s.orphan] {
+	for p in [&s.parked, &s.steps, &s.orphan, &s.most] {
 		stdatomic.store_i64(p, 0)
 	}
 	mut rig := PwRig{
@@ -283,6 +288,36 @@ fn test_a_client_that_reads_is_not_cut() ! {
 		assert n > 0, 'cut after ${got} of ${pw_pieces * pw_piece} bytes'
 		got += n
 	}
+	rig.stop()!
+}
+
+// The client reads all the time, always 7 MiB behind, so the write buffer is
+// never empty: it may hold what waits twice, not all that was ever sent.
+fn test_a_slow_reader_does_not_fill_the_memory() ! {
+	mut rig := pw_start('/own', false)!
+	mut buf := []u8{len: 256 * 1024}
+	mut want := 0
+	mut got := 0
+	for step in 1 .. 65 {
+		pw_feed(rig.pool)
+		assert pw_until(&pw.steps, step), 'cut after ${got} bytes'
+		if step > 7 {
+			want += pw_mib
+		}
+		mut idle := 0
+		for got < want {
+			n := C.vanilla_read(rig.slow, buf.data, u64(buf.len))
+			if n < 0 && C.errno == C.EAGAIN && idle < 5000 {
+				idle++
+				time.sleep(time.millisecond)
+				continue
+			}
+			assert n > 0, 'cut after ${got} bytes'
+			got += n
+		}
+	}
+	most := stdatomic.load_i64(&pw.most)
+	assert most < 2 * core.max_pending_write_bytes + pw_mib, 'the write buffer held ${most} bytes, for at most 8 MiB that wait'
 	rig.stop()!
 }
 
