@@ -106,14 +106,15 @@ fn tw_closed_mid_response(reqs string) !&KqConn {
 	return next
 }
 
-// A connection's state goes back to the pool as a fresh one would be, with a
-// write buffer no larger than kq_write_buf_keep, whatever the connection was
-// doing when it closed:
+// A connection's state goes back to the pool as a fresh one would be, with
+// buffers no larger than kq_read_buf_keep and kq_write_buf_keep, whatever the
+// connection was doing when it closed:
 //   - an upgrade whose file region was read in, still going out;
 //   - an upgrade whose file region was too large to read in (the takeover is
 //     undone, and the response is still going out);
 //   - the same behind a response whose own region was read in, 2 MiB;
-//   - no takeover at all: a plain request pipelined behind that response.
+//   - no takeover at all: a plain request pipelined behind that response;
+//   - an upload of 100,000 bytes, which its read buffer held whole.
 // A mark left in http_end would make the next connection's pending-write
 // count too small, until its buffer first drains.
 fn test_a_pooled_state_starts_afresh() ! {
@@ -135,12 +136,15 @@ fn test_a_pooled_state_starts_afresh() ! {
 	s.file_fd = f.fd
 	end := ' HTTP/1.1\r\nHost: x\r\n\r\n'
 	for reqs in ['GET /take' + end, 'GET /up' + end, 'GET /file' + end + 'GET /up' + end,
-		'GET /file' + end + 'GET /plain' + end] {
-		what := reqs.replace(end, ' ').trim_space()
+		'GET /file' + end + 'GET /plain' + end, 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n' + 'b'.repeat(100_000) +
+			'GET /up' + end] {
+		what := reqs.replace(end, ' ').trim_space().limit(40)
 		next := tw_closed_mid_response(reqs)!
 		assert next.http_end == 0, '${what}: the next connection starts with http_end ${next.http_end}'
 		assert next.takeover == unsafe { nil }, what
 		assert next.write_buf.len == 0 && next.write_off == 0, what
+		assert next.read_buf.len == 0, what
+		assert next.read_buf.cap <= kq_read_buf_keep, '${what}: the pool kept a read buffer of ${next.read_buf.cap} bytes'
 		assert next.write_buf.cap <= kq_write_buf_keep, '${what}: the pool kept a write buffer of ${next.write_buf.cap} bytes'
 		assert kq_pending_own(next) == 0, what
 	}
