@@ -25,12 +25,11 @@
 //     is the session's (kq_tls_recv returns 0, and keeps returning it);
 //   • no 408: a request that times out is closed silently (sweep_timeouts),
 //     since the 408 would go out as plaintext, outside the session;
-//   • the session is freed with the connection (close_conn), after its
-//     close_notify.
+//   • the session ends, with its close_notify, before the server's side of the
+//     connection does: once the last response is out (close_drained), or right
+//     before the fd is closed (close_conn).
 // What only throws bytes away (kq_discard) reads the socket itself: it empties
-// its receive queue, and that is ciphertext nobody will decrypt. A closing
-// connection is closed once its last bytes are out: no staged close yet
-// (close_drained, vanilla#272).
+// its receive queue, and that is ciphertext nobody will decrypt.
 //
 // A plain-HTTP connection never runs any of it: cs.tls stays kq_tls_plain, a
 // predictable branch per event and per recv/send.
@@ -233,10 +232,11 @@ fn (mut w KqWorker) tls_on_event(fd int, mut cs KqConn, writable bool) bool {
 	return !writable
 }
 
-// kq_tls_close ends a TLS connection's session (close_conn, before the fd is
-// closed): its close_notify goes first (best effort, the socket does not
-// block), then the session is freed. A connection closed before its first
-// event's handshake step has no session yet. The state goes back to plain;
+// kq_tls_close ends a TLS connection's session (close_drained, before the
+// shutdown; close_conn, before the fd is closed): its close_notify goes first
+// (best effort, the socket does not block), then the session is freed. A
+// connection closed before its first event's handshake step has no session yet.
+// The state goes back to plain: nothing of the session is left to ask.
 // conn_for sets it again for an HTTPS server's next connection.
 @[noinline]
 fn kq_tls_close(mut cs KqConn) {
