@@ -38,6 +38,8 @@ mut:
 	// The streams whose complete requests wait for room in the output, in the
 	// order they came (serve_held).
 	held []u32
+	// The connection's timer is armed, for the uploads (watch_uploads).
+	timed bool
 	// Per-connection scratch reused for EVERY request (cleared, capacity kept):
 	// the h1-translation request, the handler's response, the HPACK response
 	// block, and the lowercase header-name buffer. Allocating these per request
@@ -62,6 +64,8 @@ mut:
 @[heap]
 struct Worker {
 	app core.Handler = handle // the application behind the bridge
+	// how long an upload may pause: what HTTP/1.1 gives a whole request
+	upload_wait_ms int = limits.read_timeout_ms
 mut:
 	free_bridges []&BridgeState
 	free_waits   []&StreamWait
@@ -77,6 +81,14 @@ fn app_of(worker_state voidptr) core.Handler {
 		return handle
 	}
 	return unsafe { &Worker(worker_state) }.app
+}
+
+// upload_wait_ms is how long an upload of the worker's connections may pause.
+fn upload_wait_ms(worker_state voidptr) int {
+	if worker_state == unsafe { nil } {
+		return limits.read_timeout_ms
+	}
+	return unsafe { &Worker(worker_state) }.upload_wait_ms
 }
 
 // take_bridge is a connection's state: a pooled one, or a new one
@@ -118,6 +130,7 @@ fn (mut b BridgeState) reset() {
 	b.waits.clear()
 	b.reqs.clear()
 	b.held.clear()
+	b.timed = false
 	http2.clear_buffer(mut b.h1_req)
 	http2.clear_buffer(mut b.h1_res)
 	http2.clear_buffer(mut b.resp_block)
@@ -133,6 +146,7 @@ fn (mut b BridgeState) reset() {
 //               open stream, else after the last one is answered;
 //   .flushed  — what the connection had to send is out: more of it follows
 //               (go_on_when_sent);
+//   .timeout  — uploads that paused for too long are reset (watch_uploads);
 //   .closed   — the last call: the connection is gone, whatever closed it,
 //               and its state goes back to the pool.
 fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
@@ -150,6 +164,12 @@ fn bridge_event(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 			bridge.conn.resume_output(mut out)
 			bridge.serve_held(output_limit, mut out, ready_fd, worker_state, mut event_loop)
 			bridge.go_on_when_sent(mut event_loop)
+			if bridge.finished() {
+				return .close
+			}
+		}
+		.timeout {
+			bridge.watch_uploads(bridge.conn.end_stalled(mut out), mut event_loop)
 			if bridge.finished() {
 				return .close
 			}
@@ -211,11 +231,23 @@ fn http2_takeover_conn(buf []u8, mut out []u8, client_fd int, takeover_state voi
 		serve_or_refuse(mut bridge, req, mut out, client_fd, worker_state, mut event_loop)
 	}
 	bridge.go_on_when_sent(mut event_loop)
+	if !bridge.timed {
+		bridge.watch_uploads(conn.body_wait_ms(), mut event_loop)
+	}
 	return consumed, if closing || bridge.finished() {
 		core.Step.close
 	} else {
 		core.Step.done
 	}
+}
+
+// watch_uploads arms the connection's timer while requests are arriving (`ms`
+// is above 0): at .timeout, those that have not gone on for upload_wait_ms are
+// reset. One timer for all of them, that data does not touch: end_stalled tells
+// when to look again.
+@[inline]
+fn (mut b BridgeState) watch_uploads(ms int, mut event_loop core.EventLoop) {
+	b.timed = ms > 0 && event_loop.wake_after(ms)
 }
 
 // go_on_when_sent asks for the .flushed that goes on with what is left to do
