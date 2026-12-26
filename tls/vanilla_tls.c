@@ -405,11 +405,26 @@ static void vtls_keep_pem(const unsigned char *src, size_t len, char *dst, size_
     *out_len = n;
 }
 
+// Whether `key` is the private key of the certificate `crt`, as the handshake
+// uses them: a signature made with one, verified with the other.
+// mbedtls_pk_check_pair would do, but Mbed TLS 4.1 and 4.2 fail it for every RSA
+// key in PKCS #8 (TF-PSA-Crypto #807).
+static int check_pair(mbedtls_x509_crt *crt, mbedtls_pk_context *key) {
+    static const unsigned char hash[32] = {1};
+    unsigned char sig[MBEDTLS_PK_SIGNATURE_MAX_SIZE];
+    size_t len = 0;
+    int ret = mbedtls_pk_sign(key, MBEDTLS_MD_SHA256, hash, sizeof(hash), sig, sizeof(sig), &len);
+    if (ret != 0) return ret;
+    ret = mbedtls_pk_verify(&crt->pk, MBEDTLS_MD_SHA256, hash, sizeof(hash), sig, len);
+    return ret == 0 ? 0 : VTLS_KEY_MISMATCH;
+}
+
 int vtls_use_pem(vtls_ctx *c, const unsigned char *cert, size_t clen,
                  const unsigned char *key, size_t klen) {
     VTLS_LOCK();
     int ret = mbedtls_x509_crt_parse(&c->srvcert, cert, clen);
     if (ret == 0) ret = mbedtls_pk_parse_key(&c->pkey, key, klen, NULL, 0); // Mbed TLS 4: no RNG args
+    if (ret == 0) ret = check_pair(&c->srvcert, &c->pkey);
     VTLS_UNLOCK();
     if (ret != 0) return ret;
     vtls_keep_pem(cert, clen, c->cert_pem, sizeof(c->cert_pem), &c->cert_pem_len);

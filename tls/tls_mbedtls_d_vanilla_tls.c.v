@@ -155,8 +155,8 @@ fn persist_identity(cfg &Config, dir string) ! {
 // new_from_pem builds a server config from a PEM certificate (chain) and its
 // PEM private key, e.g. os.read_bytes of the files a CA issued. It copies
 // both (the inputs may be freed) and advertises default_alpn. Errors when
-// either does not parse. It does not check that the key matches the
-// certificate: a mismatched pair starts, then every handshake fails (#284).
+// either does not parse, and when the key is not the certificate's (the first
+// one's, in a chain).
 pub fn new_from_pem(cert []u8, key []u8) !&Config {
 	initialize()!
 	ctx := C.vtls_ctx_new()
@@ -173,8 +173,12 @@ pub fn new_from_pem(cert []u8, key []u8) !&Config {
 	if k.len == 0 || k[k.len - 1] != 0 {
 		k << 0
 	}
-	if C.vtls_use_pem(ctx, c.data, u64(c.len), k.data, u64(k.len)) != 0 {
+	rc := C.vtls_use_pem(ctx, c.data, u64(c.len), k.data, u64(k.len))
+	if rc != 0 {
 		C.vtls_ctx_free(ctx)
+		if rc == C.VTLS_KEY_MISMATCH {
+			return error('vtls: the private key does not match the certificate')
+		}
 		return error('vtls: failed to parse PEM cert/key')
 	}
 	if C.vtls_setup(ctx) != 0 {

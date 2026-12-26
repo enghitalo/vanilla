@@ -124,6 +124,99 @@ fn test_self_signed_persist_dir_keeps_identity() {
 	}
 }
 
+// A CA's RSA pair, not only the EC one new_self_signed makes, is accepted.
+fn test_an_rsa_pair_is_accepted() {
+	$if vanilla_tls ? {
+		cfg := new_from_pem(rsa_cert.bytes(), rsa_key.bytes()) or { panic(err) }
+		cfg.free()
+	}
+}
+
+// A key that is not the certificate's is an error when the config is built, not
+// a server whose every handshake fails (#284): another EC key, an RSA key, and
+// what persist_dir reads back. One that does not parse is another error.
+fn test_a_key_of_another_certificate_is_refused() {
+	$if vanilla_tls ? {
+		mismatch := 'vtls: the private key does not match the certificate'
+		cfg := new_self_signed() or { panic('gen: ${err}') }
+		other := new_self_signed() or { panic('gen: ${err}') }
+		cert := cfg.cert_pem().bytes()
+		for name, key in {
+			'EC':  other.key_pem()
+			'RSA': rsa_key
+		} {
+			mut got := ''
+			if c := new_from_pem(cert, key.bytes()) {
+				c.free()
+			} else {
+				got = err.msg()
+			}
+			assert got == mismatch, name
+		}
+		mut got := ''
+		if c := new_from_pem(cert, cert) {
+			c.free()
+		} else {
+			got = err.msg()
+		}
+		assert got == 'vtls: failed to parse PEM cert/key'
+
+		dir := os.join_path(os.temp_dir(), 'vanilla_tls_mismatch_${os.getpid()}')
+		os.rmdir_all(dir) or {}
+		defer {
+			os.rmdir_all(dir) or {}
+		}
+		first := new_self_signed(persist_dir: dir) or { panic('first: ${err}') }
+		os.write_file(os.join_path(dir, 'key.pem'), other.key_pem()) or { panic(err) }
+		got = ''
+		if c := new_self_signed(persist_dir: dir) {
+			c.free()
+		} else {
+			got = err.msg()
+		}
+		assert got == mismatch
+		first.free()
+		other.free()
+		cfg.free()
+	}
+}
+
+// rsa_cert and rsa_key are a throwaway pair, made for the tests above. The key is
+// PKCS #8, the form for which Mbed TLS 4.2's mbedtls_pk_check_pair fails on a
+// pair that matches.
+const rsa_cert = '-----BEGIN CERTIFICATE-----
+MIICBjCCAW+gAwIBAgIUQTBJkF0p0+nq61kCjno3AXw8ANYwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIyNjAzMDI0M1oYDzIxMjYx
+MjAyMDMwMjQzWjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwgZ8wDQYJKoZIhvcNAQEB
+BQADgY0AMIGJAoGBALO/E52+XljLPrNeZSoJ8qfKM6cAX+uj2ROVGFSRMsotmSAA
+zsj4asnlDe5u+fYzBx40msTt2Gy5AxUjj87908MgPJhfttNxGwGOFRP2erhP8yLf
+I/kxRayzVKt35O9jQ/5P5YIRUFOqRJJnSoyq0x3P7ZPWNazqn3IuR4SYEinJAgMB
+AAGjUzBRMB0GA1UdDgQWBBSL1ur3DzHbEgXuUIP1fwnZtrJOuTAfBgNVHSMEGDAW
+gBSL1ur3DzHbEgXuUIP1fwnZtrJOuTAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3
+DQEBCwUAA4GBAIYLc+vrhPKb3z/T4GTnkaswFR7rf3DF+Mssd28nG5aKcCYteObL
+kUofAxhiZim1BbT2bSgH6TwVU6fUlcHO7TrC+tXbNOqmxU/A5D1Ycg87BY839NpK
+T86p8BGyPa/oMR7zyud32F52+rjVKpWASHOIyfxhTuOt9/sRU2zMMSZ2
+-----END CERTIFICATE-----
+'
+
+const rsa_key = '-----BEGIN PRIVATE KEY-----
+MIICdgIBADANBgkqhkiG9w0BAQEFAASCAmAwggJcAgEAAoGBALO/E52+XljLPrNe
+ZSoJ8qfKM6cAX+uj2ROVGFSRMsotmSAAzsj4asnlDe5u+fYzBx40msTt2Gy5AxUj
+j87908MgPJhfttNxGwGOFRP2erhP8yLfI/kxRayzVKt35O9jQ/5P5YIRUFOqRJJn
+Soyq0x3P7ZPWNazqn3IuR4SYEinJAgMBAAECgYAN9zaq9vOVqpUAksEBdyxnZQqG
+Wz0Yre5b2yW8zFtJ4ikXl3h5nPOPJEDk2bKKMoTHEAdGbcR3DhjzN4Qg7Q/a4/n3
+NdhjORgVy9mbfzsx3daEdUet7aGD8LntkNlBJsbdXYsz0Xz8OiXyNuJ/FEMv8Vtx
++L/NN/9z++2DeE7iQQJBANwahET782S9sxxS0YGPC96j4egumt8MGHTrZ9h3gwRZ
+Od6FPKemwY8g+i4buORy4od4zEYFh0JdhH1UQEfkHp0CQQDRD55E+yxkR6S4LHkd
+GxP1ArhtmbTt53ONjPHWL5XLthJy9NC9ewfK/fiCJXpZEJXzn3JJg02vqhlcab6w
+/dodAkBEDJa0VUks7lGAAkLv0XAUB4sCo9YR+8Vb8KQMkvaY05VGrN7R3oadX865
+jqydRL+wrrJJO9BTvmIF9ZRiJa8pAkAZF6DNcsA/QQIaQOxAfBGHJM5yCTLYIyGR
+actVA90c2DuapJuxQmULDjSXmlv2+LCmzwpunF3kqavllaOXpsBZAkEAmW0rwtfI
+0p4aR40Vl6O8PHKm1nGaPGXeujOxvP/0/8YCgr9S0QCDFwb1hWv6pWAjtsBBJ///
+xqm3eFjxOuqi3w==
+-----END PRIVATE KEY-----
+'
+
 // der_len reads the DER length at b[i] (short or long form) and returns
 // (length, index of the first content byte).
 fn der_len(b []u8, i int) (int, int) {
