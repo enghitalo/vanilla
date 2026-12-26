@@ -3,6 +3,7 @@ module server
 
 import core
 import iocp
+import socket
 
 #flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
@@ -335,6 +336,7 @@ fn test_a_wake_fn_that_left_its_parked_connection_no_watch() {
 	s.other = q_r
 	pw_park(mut w, fd, mut cs, p_r, false)
 	assert w.inflight.n == 1
+	socket.shutdown_write(peer) // or the close waits for its client (staged_close)
 	assert w.deliver_wake(fd, mut cs, .posted, 0, unsafe { nil }, 0)
 	assert w.inflight.n == 0, 'a connection nothing can resume is still in flight (${w.inflight.n})'
 	assert w.active.n == 4, 'active is ${w.active.n}, 4 expected'

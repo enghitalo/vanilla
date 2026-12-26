@@ -74,10 +74,14 @@ const win_write_buf_cap = 16 * 1024
 // little over 1 MiB, so that a body of 1 MiB goes out with its headers in one
 // call.
 const win_send_chunk = 1088 * 1024
-// The same for a connection that closes once its last bytes are out: closed with
-// bytes of the client's to come, it is reset, and what the kernel still holds is
-// lost. So the kernel is to hold little by then, as with the other backends.
+// The same for a connection that closes once its last bytes are out: closed (at
+// core.staged_close_ms, over TLS at once) with bytes of the client's to come, it
+// is reset, and what the kernel still holds is lost. So the kernel is to hold
+// little by then, as with the other backends.
 const win_last_send_chunk = 64 * 1024
+// The most one event reads of what a closing connection's client sends, to drop
+// it: one that sends without a pause must not keep the worker from the others.
+const win_discard_most = 64 * 1024
 // A request whose Content-Length takes it above this is streamed: answered
 // from its head while its body is read and dropped (start_body_drain).
 const win_stream_body_above = 1024 * 1024
@@ -149,6 +153,7 @@ mut:
 	awaiting_fd       int = -1 // the fd this connection's request is parked on (-1: not parked)
 	park_timer        int = -1 // while parked with a deadline: its slot in WinWorker.timers (park_deadline_windows.c.v)
 	wake_timer        int = -1 // while its wake_after timer is armed: that one's slot there
+	close_timer       int = -1 // once the server's side is shut down (staged_close): the slot there of the time the client has to close too
 	recv_op           WinOp
 	room_op           WinOp
 	receiving         u8   // the receive in the kernel: win_recv_none, win_recv_data or win_recv_notice
@@ -561,7 +566,11 @@ fn (mut w WinWorker) stop(mut unserved []iocp.Completion, exited bool) {
 	for i in 0 .. w.conns.len {
 		mut cs := w.conns[i]
 		if unsafe { cs != nil } {
-			w.close_conn(cs.fd, mut cs)
+			if cs.close_timer >= 0 {
+				w.end_staged_close(cs.fd, mut cs)
+			} else {
+				w.close_conn(cs.fd, mut cs)
+			}
 		}
 	}
 	if w.closed_q.len > 0 {
@@ -696,6 +705,9 @@ fn (mut w WinWorker) close_conn(fd int, mut cs WinConn) {
 		w.drop_watch(cs.awaiting_fd, fd)
 		w.park(mut cs, -1)
 	}
+	if cs.close_timer >= 0 {
+		w.cancel_close_timer(mut cs)
+	}
 	if cs.read_deadline != 0 {
 		w.parked--
 	}
@@ -795,12 +807,66 @@ fn win_conn_buf(size int) []u8 {
 	return buf
 }
 
-// close_drained closes a closing connection once its last response has been
-// handed to the kernel. It first reads and drops what the client sent that
-// nothing will serve: closing with unread input makes the kernel answer with a
-// reset, which can discard the response's untransmitted tail (RFC 9112 §9.6).
-// After the peer's EOF there is nothing left to read, nor while a real receive
-// waits for the next byte.
+// staged_close ends the server's side of a closing connection once its last
+// response has been handed to the kernel. The connection stays open until the
+// client ends its side too, for core.staged_close_ms at most, and what comes
+// meanwhile is read and dropped (discard_while_closing): a byte that nobody reads
+// makes the kernel answer with a reset, which costs the client what it has not
+// read of the response yet (RFC 9112 §9.6, vanilla#272). A client that has ended
+// its side already is closed at once. Nothing more is served, so buffers that
+// grew go back now; not a read buffer that a receive in the kernel writes to.
+fn (mut w WinWorker) staged_close(fd int, mut cs WinConn) {
+	if cs.close_timer >= 0 {
+		return // already: room_op was still in the kernel
+	}
+	if cs.tls != win_tls_plain {
+		w.close_drained(fd, mut cs)
+		return
+	}
+	// A real receive waits for the next byte: there is nothing to read.
+	if cs.eof || (cs.receiving != win_recv_data && win_discard_input(fd, mut cs) <= 0) {
+		w.close_conn(fd, mut cs)
+		return
+	}
+	socket.shutdown_write(fd)
+	if cs.receiving != win_recv_data {
+		win_trim_buf(mut cs.read_buf, w.read_buf_cap())
+	}
+	win_trim_buf(mut cs.write_buf, w.write_buf_cap())
+	w.timer_add(u64(core.staged_close_ms) * 1_000_000, fd, win_timer_close)
+	w.arm_recv(fd, mut cs)
+}
+
+// end_staged_close closes a connection whose client did not end its side: its time
+// is up, or the worker ends. What has arrived is read first: unread, it would
+// reset the connection.
+fn (mut w WinWorker) end_staged_close(fd int, mut cs WinConn) {
+	if cs.receiving != win_recv_data {
+		win_discard_input(fd, mut cs)
+	}
+	w.close_conn(fd, mut cs)
+}
+
+// win_discard_input reads and drops what a closing connection's client sent, up
+// to win_discard_most. Returns 1 if the connection goes on (the next notice comes
+// at once if something is left), 0 at the client's EOF, -1 on an error.
+fn win_discard_input(fd int, mut cs WinConn) int {
+	mut left := win_discard_most
+	for left > 0 {
+		n := C.vanilla_recv(fd, cs.read_buf.data, u64(int_min(cs.read_buf.cap, left)), 0)
+		if n == 0 {
+			return 0
+		}
+		if n < 0 {
+			return if win_would_block() { 1 } else { -1 }
+		}
+		left -= n
+	}
+	return 1
+}
+
+// close_drained is staged_close over TLS, for now: it closes at once, behind
+// what the client has sent already.
 fn (mut w WinWorker) close_drained(fd int, mut cs WinConn) {
 	if !cs.eof && cs.receiving != win_recv_data {
 		for C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0) > 0 {
@@ -1495,7 +1561,7 @@ fn (mut w WinWorker) end_burst(fd int, mut cs WinConn) bool {
 	}
 	if drained && cs.awaiting_fd < 0 {
 		if cs.close_after_flush {
-			w.close_drained(fd, mut cs)
+			w.staged_close(fd, mut cs)
 			return false
 		}
 		// Keep-alive: everything answered is flushed, including an
@@ -1540,7 +1606,7 @@ fn (mut w WinWorker) on_writable(fd int, mut cs WinConn, failed bool) {
 		return
 	}
 	if cs.close_after_flush {
-		w.close_drained(fd, mut cs)
+		w.staged_close(fd, mut cs)
 		return
 	}
 	// The pending batch drained: back to waiting for the next request.
@@ -1613,28 +1679,21 @@ fn (mut w WinWorker) on_readable_parked(fd int, mut cs WinConn) {
 	w.arm_recv(fd, mut cs)
 }
 
-// discard_while_closing reads and drops what a closing connection receives
-// (close_after_flush: its last bytes still going out): nothing more is
-// served, and unread bytes would turn the close into a reset that can cut
-// those last bytes off. Closes on error, and on EOF once nothing is left to
-// send. With bytes owed, a peer that half-closed still reads (RFC 9112 §9.6):
-// on_writable sends them, then closes, and meanwhile nothing is received.
+// discard_while_closing reads and drops what a closing connection receives,
+// while its last bytes go out (close_after_flush), and then until the client ends
+// its side (staged_close): nothing more is served, and unread bytes would turn
+// the close into a reset that can cut those last bytes off. Closes on error, and
+// on EOF once nothing is left to send. With bytes owed, a peer that half-closed
+// still reads (RFC 9112 §9.6): on_writable sends them, then closes, and meanwhile
+// nothing is received.
 fn (mut w WinWorker) discard_while_closing(fd int, mut cs WinConn) {
-	for {
-		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
-		if n > 0 {
-			continue
-		}
-		if n < 0 && win_would_block() {
-			w.arm_recv(fd, mut cs)
-			return
-		}
-		if n == 0 && (cs.write_off < cs.write_buf.len || cs.file_remaining > 0) {
-			cs.eof = true
-			return
-		}
+	got := win_discard_input(fd, mut cs)
+	if got > 0 {
+		w.arm_recv(fd, mut cs)
+	} else if got == 0 && (cs.write_off < cs.write_buf.len || cs.file_remaining > 0) {
+		cs.eof = true
+	} else {
 		w.close_conn(fd, mut cs)
-		return
 	}
 }
 

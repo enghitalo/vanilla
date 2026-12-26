@@ -1,6 +1,7 @@
-// Timers on the Windows (IOCP) worker: park deadlines (vanilla#200) and the
-// wake_after timers of subscribed connections (vanilla#230), the counterpart
-// of backend_epoll/park_deadline_linux.c.v. A request parked on a watch
+// Timers on the Windows (IOCP) worker: park deadlines (vanilla#200), the
+// wake_after timers of subscribed connections (vanilla#230) and the time a
+// client has to close behind the server (staged_close, vanilla#272), the
+// counterpart of backend_epoll/park_deadline_linux.c.v. A request parked on a watch
 // (.suspend) is bounded by its watch's deadline (watch_fd_deadline) or by
 // Limits.park_timeout_ms. When it passes first, the continuation runs ONCE
 // with event_loop.timed_out() true (on_park_timeout), so the app answers 504
@@ -22,9 +23,10 @@ import sync.stdatomic
 import time
 
 // The kinds of timer. A connection keeps the heap index of each of its own
-// (WinConn.park_timer, WinConn.wake_timer).
+// (WinConn.park_timer, WinConn.wake_timer, WinConn.close_timer).
 const win_timer_park = u8(0) // the deadline of its park
 const win_timer_wake = u8(1) // its subscription's wake_after
+const win_timer_close = u8(2) // its client's time to close too
 
 // WinTimer is one armed timer: when it is due, whose it is, and of which kind.
 struct WinTimer {
@@ -70,6 +72,14 @@ fn (mut w WinWorker) cancel_park_timer(mut cs WinConn) {
 fn (mut w WinWorker) cancel_wake_timer(mut cs WinConn) {
 	i := cs.wake_timer
 	cs.wake_timer = -1
+	w.timer_remove(i)
+}
+
+// cancel_close_timer drops cs's staged close timer (close_conn).
+@[inline]
+fn (mut w WinWorker) cancel_close_timer(mut cs WinConn) {
+	i := cs.close_timer
+	cs.close_timer = -1
 	w.timer_remove(i)
 }
 
@@ -142,7 +152,7 @@ fn (mut w WinWorker) timer_down(start int, t WinTimer) {
 }
 
 // timer_set stores t at slot i and tells its connection where it is. Every
-// armed entry's connection exists: close_conn cancels both kinds before it
+// armed entry's connection exists: close_conn cancels every kind before it
 // gives the slot up.
 @[direct_array_access; inline]
 fn (mut w WinWorker) timer_set(i int, t WinTimer) {
@@ -150,8 +160,10 @@ fn (mut w WinWorker) timer_set(i int, t WinTimer) {
 	mut cs := w.conns[win_slot(t.fd)]
 	if t.kind == win_timer_park {
 		cs.park_timer = i
-	} else {
+	} else if t.kind == win_timer_wake {
 		cs.wake_timer = i
+	} else {
+		cs.close_timer = i
 	}
 }
 
@@ -170,7 +182,8 @@ fn (w &WinWorker) timer_wait_ms() int {
 
 // fire_timers runs every timer due by the batch clock, earliest first: a park
 // times out (on_park_timeout), a wake_after timer wakes its subscription with
-// .timeout (deliver_wake). Whatever they re-arm is due later than w.now, so
+// .timeout (deliver_wake), and a connection whose client did not close in time is
+// closed. Whatever they re-arm is due later than w.now, so
 // the loop ends. It ends early once Server.shutdown() stopped the workers, as
 // the batch of completions does: with many due at once, each slow, it would
 // run long past the grace (#458). What is left ends with the worker (stop).
@@ -182,6 +195,8 @@ fn (mut w WinWorker) fire_timers() {
 		if t.kind == win_timer_park {
 			w.cancel_park_timer(mut cs)
 			w.on_park_timeout(t.fd, mut cs)
+		} else if t.kind == win_timer_close {
+			w.end_staged_close(t.fd, mut cs)
 		} else {
 			w.cancel_wake_timer(mut cs)
 			w.deliver_wake(t.fd, mut cs, .timeout, 0, unsafe { nil }, 0)

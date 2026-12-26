@@ -544,7 +544,13 @@ fn (mut c TkClient) eof(ms int) bool {
 			unsafe { c.acc.push_many(&buf[0], n) }
 			continue
 		}
-		if n == 0 || (n < 0 && C.errno != C.EAGAIN && C.errno != C.EWOULDBLOCK) {
+		if n == 0 {
+			// As a client does: the server waits for it before it closes the
+			// connection (core.staged_close_ms).
+			socket.shutdown_write(c.fd)
+			return true
+		}
+		if n < 0 && C.errno != C.EAGAIN && C.errno != C.EWOULDBLOCK {
 			return true
 		}
 		time.sleep(time.millisecond)

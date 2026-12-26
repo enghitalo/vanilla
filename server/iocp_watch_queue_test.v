@@ -3,6 +3,7 @@ module server
 
 import core
 import iocp
+import socket
 import testkit
 import time
 
@@ -593,8 +594,10 @@ fn test_no_fd_alone_is_a_refused_step() {
 	assert qt_queue(w, r) == []
 	assert qt_runs.order == [1, 2]
 	assert w.queued_slot(r, x) == -1
-	// X ends: it appended nothing, so its connection is closed already.
-	assert !w.is_conn(x) && !qt_open(x), 'the head whose step was refused is still a connection'
+	// X ends: it appended nothing, so its connection waits for its client's end
+	// only (staged_close).
+	cs := w.conns[win_slot(x)]
+	assert cs.close_after_flush && cs.close_timer >= 0 && cs.awaiting_fd < 0, 'the head whose step was refused goes on'
 }
 
 // Nor is anything but an open socket a fd that can be watched.
@@ -1081,4 +1084,75 @@ fn test_tombstone_run_watches() {
 	w.orphan_fd = other
 	w.close_orphan_fd()
 	assert qt_open(other)
+}
+
+// One event drops no more than win_discard_most of what a closing connection's
+// client sent (vanilla#272): the rest waits for the next notice, behind the other
+// connections.
+fn test_one_event_drops_so_much_and_no_more() {
+	mut w := qt_worker()
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	fd, client := int(sv[0]), int(sv[1])
+	socket.set_blocking(fd, false)
+	data := []u8{len: win_discard_most + 10 * 1024}
+	room := i32(4 * win_discard_most)
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &room, u32(sizeof(i32)))
+	mut sent := 0
+	for sent < data.len {
+		n := C.vanilla_send(client, unsafe { &data[sent] }, u64(data.len - sent), 0)
+		assert n > 0
+		sent += n
+	}
+	C.Sleep(50) // all of it has arrived
+	mut cs := w.conn_for(fd)
+	assert win_discard_input(fd, mut cs) == 1
+	mut left := 0
+	for {
+		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
+		if n <= 0 {
+			break
+		}
+		left += n
+	}
+	assert left == sent - win_discard_most, '${left} of ${sent} bytes left'
+	assert win_discard_input(fd, mut cs) == 1 // nothing there: the connection goes on
+	C.close(client)
+	C.Sleep(50)
+	assert win_discard_input(fd, mut cs) == 0 // the client's end
+	C.close(fd)
+}
+
+// The staged close (vanilla#272) gives the buffers that grew back at once, also
+// behind a receive that only tells of input (the kernel writes nothing then), and
+// at its limit reads what has arrived before it closes: unread, that would reset
+// the connection.
+fn test_a_staged_close_gives_buffers_back_and_reads_first() {
+	mut w := qt_worker()
+	w.life = &core.Counter{}
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	fd, client := int(sv[0]), int(sv[1])
+	socket.set_blocking(fd, false)
+	assert iocp.associate(w.port, fd, u64(fd))
+	mut cs := w.conn_for(fd)
+	first := cs.read_buf.cap
+	cs.close_after_flush = true
+	assert w.arm_recv(fd, mut cs) && cs.receiving == win_recv_notice
+	cs.read_buf << []u8{len: 2 * first}
+	w.staged_close(fd, mut cs)
+	assert cs.close_timer == 0 && w.timers.len == 1
+	assert cs.read_buf.cap == first, 'the read buffer has ${cs.read_buf.cap} bytes'
+	mut b := u8(0)
+	assert C.vanilla_recv(client, &b, 1, 0) == 0 // the server's side ended
+	assert C.vanilla_send(client, &b, 1, 0) == 1
+	C.Sleep(50)
+	w.now = w.timers[0].at - 1
+	w.fire_timers()
+	assert w.is_conn(fd), 'closed before its time'
+	w.now++
+	w.fire_timers()
+	assert !w.is_conn(fd) && w.timers.len == 0
+	assert C.vanilla_recv(client, &b, 1, 0) == 0, 'reset'
+	C.close(client)
 }
