@@ -27,6 +27,7 @@
 //   a N — parks the connection on the shared fd, and its deadline makes another of
 //         it, which takes the number, and the wait N there (N > 0)
 //   A N — the same, with time to close the shared fd before the deadline
+//   B N — as A, but its deadline makes nothing
 //   l   — keeps the worker busy for a while
 //   b N — closes the read end of the wait N's own pipe under it, and makes
 //         the wait N+1 on the pipe that takes the number
@@ -490,11 +491,12 @@ fn sw_lines(buf []u8, mut out []u8, client_fd int, _takeover_state voidptr, _wor
 				stdatomic.add_i64(&s.parked, 1)
 				return pos, core.Step.suspend
 			}
-			`a`, `A` {
+			`a`, `A`, `B` {
 				mut s := unsafe { sw }
-				wait_ms := if cmd == `A` { 10 * sw_deadline_ms } else { sw_deadline_ms }
+				wait_ms := if cmd == `a` { sw_deadline_ms } else { 10 * sw_deadline_ms }
+				next := if cmd == `B` { unsafe { nil } } else { unsafe { voidptr(&s.waits[n]) } }
 				event_loop.watch_fd_persistent_deadline(int(stdatomic.load_i64(&s.pool_r)),
-					.readable, sw_gives_up, unsafe { voidptr(&s.waits[n]) }, wait_ms)
+					.readable, sw_gives_up, next, wait_ms)
 				stdatomic.add_i64(&s.parked, 1)
 				return pos, core.Step.suspend
 			}
@@ -543,8 +545,11 @@ fn sw_hands_over(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload
 // that wait on the new shared fd at once.
 fn sw_gives_up(mut out []u8, _ready_fd int, _ready_fd_error bool, payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
 	if event_loop.reason() == .timeout {
-		sw_dial_anew()
 		core.append_str(mut out, 'gave up\n')
+		if payload == unsafe { nil } {
+			return .done
+		}
+		sw_dial_anew()
 		w := unsafe { &SwWait(payload) }
 		if w.n > 0 {
 			sw_arm(`s`, w.n, mut out, mut event_loop)
@@ -1237,15 +1242,22 @@ fn check_a_shared_fd_given_up(backend server.IOBackend) ! {
 	h.wait(j, vtest.count('1:Z\n', 1))!
 	assert sw_answer(0, `c`)
 	h.wait(j, vtest.count('0:c\n', 1))!
-	// The app closed it before the deadline.
+	// The app closed it before the deadline. The first to give up makes no other,
+	// so the second still has its own deadline.
 	h.stop()
 	h = sw_start(backend)!
+	first := sw_open(mut h, 'o2\n', 1)!
+	h.send(first, 'B0\n'.bytes(), fn (_ []u8) bool {
+		return true
+	})!
+	assert sw_until(&s.parked, 1)
 	k := sw_open(mut h, 'o0\n', 1)!
 	h.send(k, 'A1\n'.bytes(), fn (_ []u8) bool {
 		return true
 	})!
-	assert sw_until(&s.parked, 1)
+	assert sw_until(&s.parked, 2)
 	C.close(int(stdatomic.load_i64(&s.pool_r)))
+	h.wait(first, vtest.count('gave up\n', 1))!
 	h.wait(k, vtest.count('+1\n', 1))!
 	time.sleep(20 * time.millisecond)
 	assert stdatomic.load_i64(&s.cancelled) == 0, '${backend}: the wait on the new fd ended with the closed one'
@@ -1253,6 +1265,8 @@ fn check_a_shared_fd_given_up(backend server.IOBackend) ! {
 	h.wait(k, vtest.count('1:W\n', 1))!
 	assert sw_answer(0, `d`)
 	h.wait(k, vtest.count('0:d\n', 1))!
+	assert sw_answer(2, `y`)
+	h.wait(first, vtest.count('2:y\n', 1))!
 	sw_balanced(backend)
 }
 

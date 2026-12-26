@@ -218,12 +218,9 @@ fn iou_on_park_timeout(mut env IouEnv, mut conn io_uring.Connection, limits Limi
 	if pooled && conn.takeover != unsafe { nil } && env.watches[ext_fd].active
 		&& env.watches[ext_fd].file.ino == 0 {
 		// The continuation may close it and make a wait on the file that takes its
-		// number: that one is told apart (iou_is_stale).
-		if file.ino == 0 {
-			env.iou_retire(ext_fd) // closed already: nothing waits there any more
-		} else {
-			env.watches[ext_fd].file = file
-		}
+		// number: that one is told apart (iou_is_stale). If the app closed it
+		// before, every file is another.
+		env.watches[ext_fd].file = if file.ino == 0 { IouFileId{ ino: max_u64 } } else { file }
 	}
 	env.cur_conn = unsafe { &conn }
 	mut event_loop := iou_event_loop(mut env, conn.fd, conn.conn_id)
