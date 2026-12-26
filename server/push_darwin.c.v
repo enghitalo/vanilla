@@ -297,10 +297,7 @@ fn (mut w KqWorker) notify_flushed() {
 //   • it closed the fd the connection is parked on and watches the number,
 //     which is another file's now: the worker finds the file gone and closes
 //     whoever was parked on it (retire_stale), this connection included.
-//     Nothing of it is touched after that (wake_closed_conn). Not when the
-//     fd's event is already in the batch being served (posts are delivered
-//     before a batch's events): the new watch then queues behind the park
-//     (join_watch, event_pending), and that event resumes the connection;
+//     Nothing of it is touched after that (wake_closed_conn);
 //   • its watches left the park without one (it watched the park's fd, then
 //     another: the second watch ends the first, and the second is ended
 //     below; or its re-arm was refused): nothing would resume the
