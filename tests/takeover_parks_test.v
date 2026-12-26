@@ -129,7 +129,8 @@ fn check_parks(max_request_bytes int, step bool) ! {
 			ahead += 100 * pk_frame
 			C.vanilla_write(int(b[1]), hundred.data, 100)
 			sw := time.new_stopwatch()
-			for stdatomic.load_i64(&s.next) <= n && sw.elapsed() < 5 * time.second {
+			for stdatomic.load_i64(&s.next) <= n {
+				assert sw.elapsed() < 5 * time.second, 'stopped at frame ${s.next}'
 				time.sleep(20 * time.microsecond)
 			}
 		}
