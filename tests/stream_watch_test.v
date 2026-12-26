@@ -1,6 +1,7 @@
+// suite: one-at-a-time io_uring
 // vtest build: !windows
 // Waits that do not park their connection (vanilla#141): watch_fd_stream and
-// cancel_stream, on the epoll and kqueue workers. The protocol here is lines, not HTTP/2:
+// cancel_stream, on the epoll, io_uring and kqueue workers. The protocol here is lines, not HTTP/2:
 // what is checked is the engine's contract, as core/stream_watch.v states it.
 //
 // GET /up hands the connection over to sw_lines, which takes one command per
@@ -95,6 +96,7 @@ mut:
 	n      int
 	shared bool
 	again  bool // its deadline makes it wait on, once
+	quits  bool // its deadline makes it close the shared fd, for a new one
 	r      int = -1 // the read end of its own pipe
 	w      i64 = -1 // the write end of its own pipe, the check's
 	lasts  i64 // its last calls: 1 once it ended
@@ -119,6 +121,7 @@ mut:
 	bad       i64 // .cancelled runs with a fd, or that could arm a watch
 	pool_r    i64 = -1
 	pool_w    i64 = -1
+	old_w     i64 = -1 // the write end of the shared fd that was given up (sw_dial_anew)
 }
 
 const sw = &SwShared{}
@@ -129,6 +132,7 @@ fn sw_reset() {
 		s.waits[i].n = i
 		s.waits[i].shared = false
 		s.waits[i].again = false
+		s.waits[i].quits = false
 		w := stdatomic.load_i64(&s.waits[i].w)
 		if w >= 0 {
 			C.close(int(w))
@@ -140,7 +144,7 @@ fn sw_reset() {
 		&s.empty, &s.closed, &s.late, &s.bad, &s.parked] {
 		stdatomic.store_i64(p, 0)
 	}
-	for p in [&s.pool_r, &s.pool_w] {
+	for p in [&s.pool_r, &s.pool_w, &s.old_w] {
 		fd := stdatomic.load_i64(p)
 		if fd >= 0 {
 			C.close(int(fd))
@@ -188,7 +192,9 @@ fn sw_wake(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload voidp
 	if reason == .timeout {
 		sw_num(mut out, w.n)
 		core.append_str(mut out, '!\n')
-		if w.again {
+		if w.quits {
+			sw_dial_anew()
+		} else if w.again {
 			w.again = false
 			if !event_loop.watch_fd_stream(ready_fd, .readable, sw_wake, watch_payload,
 				persistent: w.shared
@@ -325,6 +331,20 @@ fn sw_wake(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload voidp
 	return if b == `q` { core.Step.close } else { core.Step.done }
 }
 
+// sw_dial_anew closes the shared fd, whose reply did not come in time, and makes
+// another, which takes its number.
+fn sw_dial_anew() {
+	mut s := unsafe { sw }
+	old := int(stdatomic.load_i64(&s.pool_r))
+	mut fds := [2]i32{}
+	C.pipe(&fds[0])
+	C.fcntl(int(fds[0]), C.F_SETFL, C.O_NONBLOCK)
+	assert C.dup2(int(fds[0]), old) == old // see sw_pipe_at
+	C.close(int(fds[0]))
+	stdatomic.store_i64(&s.old_w, stdatomic.load_i64(&s.pool_w))
+	stdatomic.store_i64(&s.pool_w, i64(fds[1]))
+}
+
 // sw_pipe gives a wait a pipe of its own.
 fn sw_pipe(mut w SwWait) {
 	mut fds := [2]i32{}
@@ -347,8 +367,9 @@ fn sw_pipe_at(mut w SwWait, fd int) {
 fn sw_arm(cmd u8, n int, mut out []u8, mut event_loop core.EventLoop) {
 	mut s := unsafe { sw }
 	mut w := unsafe { &s.waits[n] }
-	w.shared = cmd in [`s`, `t`, `r`, `z`]
+	w.shared = cmd in [`s`, `t`, `r`, `z`, `e`]
 	w.again = cmd == `r`
+	w.quits = cmd == `e`
 	mut fd := int(stdatomic.load_i64(&s.pool_r))
 	if cmd == `b` {
 		fd = w.r // has its pipe already
@@ -356,7 +377,7 @@ fn sw_arm(cmd u8, n int, mut out []u8, mut event_loop core.EventLoop) {
 		sw_pipe(mut w)
 		fd = w.r
 	}
-	ms := if cmd in [`d`, `t`, `r`] { sw_deadline_ms } else { 0 }
+	ms := if cmd in [`d`, `t`, `r`, `e`] { sw_deadline_ms } else { 0 }
 	mut ok := event_loop.watch_fd_stream(fd, .readable, sw_wake, voidptr(w),
 		persistent: w.shared
 		timeout_ms: ms
@@ -460,6 +481,13 @@ fn sw_lines(buf []u8, mut out []u8, client_fd int, _takeover_state voidptr, _wor
 				stdatomic.add_i64(&s.parked, 1)
 				return pos, core.Step.suspend
 			}
+			`a` {
+				mut s := unsafe { sw }
+				event_loop.watch_fd_persistent_deadline(int(stdatomic.load_i64(&s.pool_r)),
+					.readable, sw_gives_up, unsafe { voidptr(&s.waits[n]) }, sw_deadline_ms)
+				stdatomic.add_i64(&s.parked, 1)
+				return pos, core.Step.suspend
+			}
 			`l` {
 				time.sleep(100 * time.millisecond)
 			}
@@ -498,6 +526,20 @@ fn sw_hands_over(mut out []u8, ready_fd int, _ready_fd_error bool, watch_payload
 	out << if ok { u8(`+`) } else { u8(`-`) }
 	sw_num(mut out, w.n)
 	out << u8(`\n`)
+	return .done
+}
+
+// sw_gives_up is the continuation of the park of `a`: with a number, it makes
+// that wait on the new shared fd at once.
+fn sw_gives_up(mut out []u8, _ready_fd int, _ready_fd_error bool, payload voidptr, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	if event_loop.reason() == .timeout {
+		sw_dial_anew()
+		core.append_str(mut out, 'gave up\n')
+		w := unsafe { &SwWait(payload) }
+		if w.n > 0 {
+			sw_arm(`s`, w.n, mut out, mut event_loop)
+		}
+	}
 	return .done
 }
 
@@ -569,6 +611,10 @@ fn sw_start(backend server.IOBackend) !&vtest.Harness {
 		io_multiplexing: backend
 		handler:         sw_handler
 		workers:         1
+		// The io_uring workers count connections only under a limit.
+		limits:          server.Limits{
+			max_connections: 4096
+		}
 	})
 }
 
@@ -617,6 +663,23 @@ fn sw_put(fd &i64, b u8) int {
 fn sw_answer(n int, b u8) bool {
 	mut s := unsafe { sw }
 	return sw_put(&s.waits[n].w, b) == 1
+}
+
+// sw_gone reports whether the runtime has closed the wait n's own pipe, or is
+// about to: the ring lets go of a file with its next submission.
+fn sw_gone(n int) bool {
+	s := unsafe { sw }
+	return sw_broken(&s.waits[n].w)
+}
+
+fn sw_broken(fd &i64) bool {
+	for _ in 0 .. 2000 {
+		if sw_put(fd, `a`) != 1 {
+			return true
+		}
+		time.sleep(time.millisecond)
+	}
+	return false
 }
 
 fn sw_reply(b u8) bool {
@@ -771,7 +834,7 @@ fn check_cancel_request_owned(backend server.IOBackend) ! {
 	mut s := unsafe { sw }
 	g := sw_open(mut h, 'o0\no1\nc0\nc0\n', 2)!
 	assert sw_until(&s.cancelled, 1), '${backend}: no .cancelled'
-	assert !sw_answer(0, `a`), '${backend}: the fd of a cancelled wait is still open'
+	assert sw_gone(0), '${backend}: the fd of a cancelled wait is still open'
 	assert sw_answer(1, `b`)
 	o := h.wait(g, vtest.count('1:b\n', 1))!
 	assert sw_after(o) == '+0\n+1\n1:b\n', '${backend}: ${sw_after(o)}'
@@ -797,7 +860,7 @@ fn check_client_leaves(backend server.IOBackend) ! {
 	assert sw_until(&s.closed, 1)
 	assert sw_until(&s.cancelled, 4), '${backend}: ${stdatomic.load_i64(&s.cancelled)} of 4 .cancelled'
 	for n in [0, 2, 4, 6] {
-		assert !sw_answer(n, `a`), '${backend}: the fd of the wait ${n} is still open'
+		assert sw_gone(n), '${backend}: the fd of the wait ${n} is still open'
 	}
 	assert C.fcntl(int(stdatomic.load_i64(&s.pool_r)), C.F_GETFD, 0) != -1, '${backend}: the runtime closed the shared fd'
 	// The new client waits behind four replies that are still due.
@@ -850,7 +913,7 @@ fn check_close_from_a_continuation(backend server.IOBackend) ! {
 	})!
 	assert sw_after(o).ends_with('0:q\n'), '${backend}: ${sw_after(o)}'
 	assert sw_until(&s.cancelled, 1)
-	assert !sw_answer(1, `a`)
+	assert sw_gone(1)
 	assert sw_reply(`A`)
 	sw_balanced(backend)
 }
@@ -1013,7 +1076,7 @@ fn check_cancel_from_a_continuation(backend server.IOBackend) ! {
 	assert sw_answer(3, `k`)
 	o := h.wait(g, vtest.count('3:k\n', 1))!
 	assert sw_until(&s.cancelled, 1)
-	assert !sw_answer(4, `a`)
+	assert sw_gone(4)
 	assert sw_after(o).ends_with('0:k\n2:C\n3:k\n'), '${backend}: ${sw_after(o)}'
 	sw_balanced(backend)
 }
@@ -1042,7 +1105,7 @@ fn check_a_connection_that_parks_too(backend server.IOBackend) ! {
 	assert o.conns[0].eof
 	assert sw_after(o) == '+0\n+1\n1:a\n0:q\n', '${backend}: ${sw_after(o)}'
 	assert sw_until(&s.closed, 1)
-	assert !sw_answer(2, `a`) // the park's fd was closed
+	assert sw_gone(2) // the park's fd was closed
 	sw_balanced(backend)
 }
 
@@ -1108,7 +1171,7 @@ fn check_fd_closed_under_a_wait(backend server.IOBackend) ! {
 		return false // until the server closes
 	})!
 	assert sw_until(&s.cancelled, 2), '${backend}: ${stdatomic.load_i64(&s.cancelled)} of 2 .cancelled'
-	assert !sw_answer(1, `a`), '${backend}: the fd of the wait 1 is still open'
+	assert sw_gone(1), '${backend}: the fd of the wait 1 is still open'
 	assert sw_answer(5, `a`)
 	h.wait(other, vtest.count('5:a\n', 1))!
 	// The shared one, with a reply due to nobody: that wait ends too, and its
@@ -1121,6 +1184,49 @@ fn check_fd_closed_under_a_wait(backend server.IOBackend) ! {
 	assert sw_reply(`a`)
 	h.wait(last, vtest.count('7:a\n', 1))!
 	h.send(other, 'p\n'.bytes(), vtest.count('pong\n', 1))!
+	sw_balanced(backend)
+}
+
+// A deadline makes a continuation give the shared fd up: it closes it, and
+// another file gets the number. The runtime does not hold on to the old one, nor
+// reads the new one for a reply that cannot come; and the connection, whose wait
+// or park it was, goes on.
+fn check_a_shared_fd_given_up(backend server.IOBackend) ! {
+	mut h := sw_start(backend)!
+	defer {
+		h.stop()
+	}
+	mut s := unsafe { sw }
+	g := sw_open(mut h, 'e0\n', 1)!
+	h.wait(g, vtest.count('0!\n', 1))!
+	assert sw_broken(&s.old_w), '${backend}: the fd that a wait closed is still open'
+	assert sw_reply(`X`)
+	time.sleep(20 * time.millisecond)
+	h.send(g, 's1\n'.bytes(), vtest.count('1:X\n', 1))!
+	assert sw_until(&s.cancelled, 1), '${backend}: no last call for the wait whose fd is closed'
+	assert stdatomic.load_i64(&s.orphaned) == 0
+	C.close(int(stdatomic.load_i64(&s.old_w)))
+	o := h.send(g, 'a0\no2\ns3\n'.bytes(), fn (acc []u8) bool {
+		return vtest.count('3\n', 1)(acc)
+	})!
+	assert sw_after(o).ends_with('gave up\n+2\n+3\n'), '${backend}: ${sw_after(o)}'
+	assert sw_broken(&s.old_w), '${backend}: the fd that a park closed is still open'
+	assert sw_reply(`Y`)
+	h.wait(g, vtest.count('3:Y\n', 1))!
+	assert sw_answer(2, `b`)
+	h.wait(g, vtest.count('2:b\n', 1))!
+	// The wait on the new fd made by the continuation that closed the old one,
+	// where no wait had been before.
+	h.stop()
+	h = sw_start(backend)!
+	j := sw_open(mut h, 'o0\n', 1)!
+	h.send(j, 'a1\n'.bytes(), vtest.count('+1\n', 1))!
+	time.sleep(20 * time.millisecond)
+	assert stdatomic.load_i64(&s.cancelled) == 0, '${backend}: the wait on the new fd ended with the old one'
+	assert sw_reply(`Z`)
+	h.wait(j, vtest.count('1:Z\n', 1))!
+	assert sw_answer(0, `c`)
+	h.wait(j, vtest.count('0:c\n', 1))!
 	sw_balanced(backend)
 }
 
@@ -1271,7 +1377,7 @@ fn check_shutdown_cancels(backend server.IOBackend) ! {
 	h.server_ref().shutdown(0)
 	assert sw_until(&s.cancelled, 100), '${backend}: ${stdatomic.load_i64(&s.cancelled)} of 100 .cancelled'
 	assert C.fcntl(int(stdatomic.load_i64(&s.pool_r)), C.F_GETFD, 0) != -1, '${backend}: the runtime closed the shared fd'
-	assert !sw_answer(0, `a`)
+	assert sw_gone(0)
 	sw_reply(`a`)
 	time.sleep(50 * time.millisecond)
 	assert stdatomic.load_i64(&s.replies) == 0, '${backend}: a continuation ran for a reply after shutdown()'
@@ -1363,5 +1469,48 @@ fn test_epoll_shutdown_cancels_stream_watches() ! {
 fn test_kqueue_shutdown_cancels_stream_watches() ! {
 	$if macos && !tinyc {
 		check_shutdown_cancels(.kqueue)!
+	}
+}
+
+fn test_iouring_stream_watches() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		sw_all(.io_uring)!
+	}
+}
+
+fn test_iouring_a_connection_on_a_closed_fd() ! {
+	$if linux && !tinyc {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_connection_on_a_closed_fd(.io_uring)!
+		check_half_a_reply_of_a_connection_on_a_closed_fd(.io_uring)!
+	}
+}
+
+fn test_iouring_a_shared_fd_given_up() ! {
+	$if linux && !tinyc {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_a_shared_fd_given_up(.io_uring)!
+	}
+}
+
+fn test_epoll_a_shared_fd_given_up() ! {
+	$if linux && !tinyc {
+		check_a_shared_fd_given_up(.epoll)!
+	}
+}
+
+fn test_iouring_shutdown_cancels_stream_watches() ! {
+	$if linux && !tinyc {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_shutdown_cancels(.io_uring)!
 	}
 }

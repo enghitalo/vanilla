@@ -6,7 +6,7 @@ module main
 // (WatchCapture), and makes the wait itself, with core's watch_fd_stream: the
 // stream waits, and the connection goes on with the others.
 //
-// The epoll and kqueue workers have such waits. On another a stream that parks
+// The epoll, io_uring and kqueue workers have such waits. On another a stream that parks
 // is reset (INTERNAL_ERROR), and what it watched is left as it is: do not serve
 // an application that parks behind the bridge there.
 //

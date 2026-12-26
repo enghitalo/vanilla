@@ -85,6 +85,9 @@ fn iou_count_output(worker &io_uring.Worker, mut conn io_uring.Connection) {
 // dropped.
 @[noinline]
 fn iou_cut(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
+	if conn.streams.len > 0 {
+		env.iou_end_waits(mut conn)
+	}
 	ext_fd := conn.awaiting_fd
 	iou_unpark(env.worker, mut conn)
 	env.iou_detach_rejected_watch(ext_fd, unsafe { &conn })

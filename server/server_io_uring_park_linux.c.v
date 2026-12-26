@@ -27,13 +27,7 @@ import time
 // move it), timeout_ms from now (0 = Limits.park_timeout_ms; < 0 = none).
 @[direct_array_access; noinline]
 fn iou_arm_park_timer(mut w io_uring.Worker, mut conn io_uring.Connection, timeout_ms int) {
-	ns := if timeout_ms > 0 {
-		u64(timeout_ms) * 1_000_000
-	} else if timeout_ms == 0 {
-		w.park_ns
-	} else {
-		u64(0)
-	}
+	ns := iou_park_ns(w, timeout_ms)
 	if conn.park_timer >= 0 {
 		iou_cancel_park_timer(mut w, mut conn)
 	}
@@ -48,6 +42,18 @@ fn iou_arm_park_timer(mut w io_uring.Worker, mut conn io_uring.Connection, timeo
 	// (len only shrinks): no allocation per park once warm.
 	w.timers << t
 	iou_timer_up(mut w, w.timers.len - 1, t)
+}
+
+// iou_park_ns is how long a wait may last that asked for timeout_ms, 0 = for good.
+@[inline]
+fn iou_park_ns(w &io_uring.Worker, timeout_ms int) u64 {
+	return if timeout_ms > 0 {
+		u64(timeout_ms) * 1_000_000
+	} else if timeout_ms == 0 {
+		w.park_ns
+	} else {
+		u64(0)
+	}
 }
 
 // iou_cancel_park_timer drops conn's armed park deadline.
@@ -120,7 +126,9 @@ fn iou_timer_down(mut w io_uring.Worker, start int, t io_uring.ParkTimer) {
 fn iou_timer_set(mut w io_uring.Worker, i int, t io_uring.ParkTimer) {
 	w.timers[i] = t
 	mut conn := t.conn
-	if t.wake {
+	if t.wait >= 0 {
+		conn.streams[t.wait].timer = i
+	} else if t.wake {
 		conn.wake_timer = i
 	} else {
 		conn.park_timer = i
@@ -137,13 +145,18 @@ fn iou_park_wait_ns(w &io_uring.Worker) u64 {
 }
 
 // iou_fire_timers acts on every deadline that had passed at `now`, earliest
-// first: a park's, or a wake_after timer's. What they re-arm is due later, so
+// first: a park's, a stream's wait's, or a wake_after timer's. What they re-arm is due later, so
 // the loop ends.
 @[direct_array_access; noinline]
 fn iou_fire_timers(mut env IouEnv, now u64, limits Limits, active_conns &core.Counter) {
 	for env.worker.timers.len > 0 && env.worker.timers[0].at <= now
 		&& stdatomic.load_i64(&env.life.stop.n) >= 0 {
 		mut conn := env.worker.timers[0].conn
+		wait := env.worker.timers[0].wait
+		if wait >= 0 {
+			iou_on_wait_timeout(mut env, mut *conn, wait, limits, active_conns)
+			continue
+		}
 		if env.worker.timers[0].wake {
 			iou_cancel_wake_timer(mut env.worker, mut *conn)
 			iou_deliver_wake(mut env, mut *conn, .timeout, unsafe { nil }, limits, active_conns)
@@ -178,7 +191,8 @@ fn iou_on_park_timeout(mut env IouEnv, mut conn io_uring.Connection, limits Limi
 			}
 		} else {
 			for i in 0 .. env.watches[ext_fd].queue.len {
-				if !env.watches[ext_fd].queue[i].dead && env.watches[ext_fd].queue[i].conn == &conn {
+				if !env.watches[ext_fd].queue[i].dead && !env.watches[ext_fd].queue[i].stream
+					&& env.watches[ext_fd].queue[i].conn == &conn {
 					cont = env.watches[ext_fd].queue[i].cont
 					udata = env.watches[ext_fd].queue[i].udata
 					break
@@ -201,6 +215,12 @@ fn iou_on_park_timeout(mut env IouEnv, mut conn io_uring.Connection, limits Limi
 	}
 	pooled := !owned && ext_fd != conn.fd
 	file := if pooled { iou_file_id(ext_fd) } else { IouFileId{} }
+	if pooled && conn.takeover != unsafe { nil } && env.watches[ext_fd].active
+		&& env.watches[ext_fd].file.ino == 0 {
+		// The continuation may close it and make a wait on the file that takes its
+		// number: that one is told apart (iou_is_stale).
+		env.watches[ext_fd].file = file
+	}
 	env.cur_conn = unsafe { &conn }
 	mut event_loop := iou_event_loop(mut env, conn.fd, conn.conn_id)
 	event_loop.reason = .timeout

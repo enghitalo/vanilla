@@ -205,7 +205,7 @@ from a handler that takes the preface over, as this one does.
     reset meanwhile, or its client left: it never reaches the next request on
     that fd. With 128 replies due, a connection's new requests get
     `REFUSED_STREAM` until one comes.
-  - Epoll and kqueue have such waits. On IOCP a stream that parks is reset
+  - Epoll, io_uring and kqueue have such waits. On IOCP a stream that parks is reset
     (`INTERNAL_ERROR`).
 - **Pooled connection state.** Under `-gc none` nothing is freed, so state
   allocated for each connection would grow the process with every client that
@@ -256,7 +256,7 @@ from a handler that takes the preface over, as this one does.
   naming the last stream the server will answer (RFC 9113 §6.8). The open
   streams finish, those that wait included, and the connection closes after
   them; a stream the client opened before it read the GOAWAY is refused, so it
-  can be retried elsewhere. On epoll and kqueue `Server.shutdown()` waits, up to
+  can be retried elsewhere. On epoll, io_uring and kqueue `Server.shutdown()` waits, up to
   its grace, until each connection has answered its streams, a response the
   client's window still holds back and a request body still arriving included.
 - **Static parts are consts.** The HTTP/1.1 responses are `const`s; the echo
