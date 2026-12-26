@@ -32,6 +32,7 @@ module server
 // deadline for a buffered partial, else the idle deadline, via iou_arm_recv). The
 // write deadline runs while a send does, parked or not.
 import io_uring
+import server.backend_epoll
 import core
 import poll
 import http1_1.request_parser
@@ -210,6 +211,21 @@ mut:
 	// accept_over: this worker takes no connection any more
 	// (iou_stop_accepting).
 	accept_over bool
+	// Subscriptions (server_io_uring_push_linux.c.v): whether the loop looks after
+	// them (posts are on, or something subscribed), whether posts are on, whether
+	// .shutdown was delivered, the worker's mailbox and its eventfd in the ring,
+	// how much a subscriber may have waiting, the connections that subscribed
+	// after the .shutdown, and the waits so far.
+	pushing        bool
+	posts          bool
+	shutdown_seen  bool
+	mbox           &backend_epoll.Mailbox = unsafe { nil }
+	mbox_fd        int                    = -1
+	push_watermark int
+	late_shutdown  []u64
+	flush_q        []u64 // the connections to look at for .flushed (iou_notify_flushed)
+	piled          []u64 // connections to settle again (iou_settle_pushed)
+	in_batch       bool  // .shutdown is delivered: a completion is being handled (iou_send_pushed)
 	// The reused `response` of a tombstone's continuation, whose output is
 	// discarded (the epoll Reactor.scratch twin: a fresh array per tombstone
 	// grew per disconnect, a leak under -gc none).
@@ -759,11 +775,12 @@ fn iou_run_deferred(mut env IouEnv, limits Limits, active_conns &core.Counter) {
 @[inline]
 fn iou_event_loop(mut env IouEnv, client_fd int, conn_id u64) core.EventLoop {
 	return core.EventLoop{
-		client_fd: client_fd
-		loop_fd:   -1
-		reactor:   unsafe { voidptr(env) }
-		register:  iou_register_watch
-		conn_id:   conn_id
+		client_fd:  client_fd
+		loop_fd:    -1
+		reactor:    unsafe { voidptr(env) }
+		register:   iou_register_watch
+		conn_hooks: unsafe { &iou_conn_hooks }
+		conn_id:    conn_id
 	}
 }
 
@@ -906,6 +923,7 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 fn iou_after_burst(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
 	if conn.takeover != unsafe { nil } && conn.awaiting_fd < 0 {
 		if conn.close_after_send {
+			iou_mark_response(mut conn)
 			iou_end_takeover(mut env, mut conn, limits, active_conns)
 		} else {
 			iou_serve_takeover(mut env, mut conn, limits, active_conns)
@@ -1002,6 +1020,9 @@ fn iou_finish_resume(mut env IouEnv, mut conn io_uring.Connection, limits Limits
 	}
 	if conn.out_buf.len > 0 {
 		return // the send of what it wrote while parked goes first, and comes back here
+	}
+	if conn.out_counted || conn.resp_len > 0 {
+		iou_uncount_output(worker, mut conn) // its send was never posted: the one below counts itself
 	}
 	if conn.send_buf != unsafe { nil } || conn.response_buffer.len > conn.bytes_sent {
 		if !iou_flush_response(worker, mut conn, limits) {

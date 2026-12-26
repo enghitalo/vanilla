@@ -1,7 +1,7 @@
 module main
 
-// The stream runs on the subscriptions of the epoll worker (Linux), the kqueue
-// worker (macOS) and the IOCP worker (Windows): the platform's default backend.
+// The stream runs on the subscriptions of the epoll and io_uring workers
+// (Linux), the kqueue worker (macOS) and the IOCP worker (Windows).
 
 import core
 import server
@@ -270,13 +270,32 @@ fn stream_ended(acc []u8) bool {
 	return true
 }
 
+// backends is what these tests run on: the platform's default and, on Linux,
+// io_uring too.
+fn backends() ![]server.IOBackend {
+	mut all := [unsafe { server.IOBackend(0) }]
+	$if linux {
+		if vtest.iouring_ready()! {
+			all << .io_uring
+		}
+	}
+	return all
+}
+
 // On the wire: the stream ends where its chunked framing says, a tick a
 // second, then the server closes the connection. Under tcc /events is a 501.
 fn test_sse_stream_ends_and_the_connection_closes() ! {
+	for backend in backends()! {
+		check_sse_stream_ends_and_the_connection_closes(backend)!
+	}
+}
+
+fn check_sse_stream_ends_and_the_connection_closes(backend server.IOBackend) ! {
 	sw := time.new_stopwatch()
 	out := vtest.drive(server.ServerConfig{
-		handler: handle
-		workers: 1
+		io_multiplexing: backend
+		handler:         handle
+		workers:         1
 	}, [
 		vtest.Script{
 			rounds:   [
@@ -308,12 +327,19 @@ fn test_sse_stream_ends_and_the_connection_closes() ! {
 // ends the body at once with its `bye`. The server has no push mailbox (posts
 // are off): .shutdown does not need one.
 fn test_shutdown_ends_the_stream_early() ! {
+	for backend in backends()! {
+		check_shutdown_ends_the_stream_early(backend)!
+	}
+}
+
+fn check_shutdown_ends_the_stream_early(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	mut h := vtest.start(server.ServerConfig{
-		handler: handle
-		workers: 2
+		io_multiplexing: backend
+		handler:         handle
+		workers:         2
 	})!
 	defer {
 		h.stop()

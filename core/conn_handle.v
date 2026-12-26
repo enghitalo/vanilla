@@ -20,7 +20,7 @@ module core
 //               still to be done before the connection may close (HTTP/2
 //               streams still open, the peer's close frame still to come):
 //               it then counts as in flight until it closes, so the drain
-//               waits for it, up to its grace (epoll,
+//               waits for it, up to its grace (epoll, io_uring,
 //               kqueue);
 //   .closed   — the LAST call: the connection is gone, for whatever reason
 //               (peer, error, timeout, pending-write cap, shutdown). `response`
@@ -45,7 +45,7 @@ module core
 // both, a watch continuation and a wake fn can be one function, and the
 // signature every existing continuation has stays as it is.
 //
-// The epoll, kqueue and IOCP workers implement subscriptions (.closed,
+// The epoll, io_uring, kqueue and IOCP workers implement subscriptions (.closed,
 // .shutdown, wake_after and wake_on_flush always; posts only with
 // ServerConfig.push_mailbox_slots > 0). Everywhere else subscribe returns a
 // nil handle and posts report .unsupported.

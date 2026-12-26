@@ -40,7 +40,11 @@ void vtls_ctx_free(vtls_ctx *ctx);
 // generation failure.
 int vtls_use_self_signed(vtls_ctx *ctx, char *const *sans, size_t nsans);
 
-// Populate the context from PEM cert + key buffers. Returns 0 on success.
+// vtls_use_pem: both parse, but the key is not the certificate's.
+#define VTLS_KEY_MISMATCH (-4)
+
+// Populate the context from PEM cert + key buffers. Returns 0 on success,
+// VTLS_KEY_MISMATCH, or what else failed.
 int vtls_use_pem(vtls_ctx *ctx, const unsigned char *cert, size_t clen,
                  const unsigned char *key, size_t klen);
 
@@ -48,8 +52,9 @@ int vtls_use_pem(vtls_ctx *ctx, const unsigned char *cert, size_t clen,
 int vtls_setup(vtls_ctx *ctx);
 
 // Configure the ALPN protocol list from a comma-separated string, in preference
-// order (e.g. "http/1.1" or "h2,http/1.1"). Returns 0 on success. Call after
-// vtls_setup, before creating sessions. Only advertise protocols you can serve.
+// order (e.g. "http/1.1" or "h2,http/1.1"). Returns 0 on success; more than 63
+// bytes or 4 protocols, or an empty name, is an error. Call after vtls_setup,
+// before creating sessions. Only advertise protocols you can serve.
 int vtls_set_alpn(vtls_ctx *ctx, const char *list);
 
 // The generated/loaded certificate as PEM (NUL-terminated), or NULL. Useful to

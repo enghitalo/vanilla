@@ -30,7 +30,7 @@ module backend_epoll
 //     pipelined request, and when the socket cannot take it all it is
 //     held: nothing more is read or answered until it drains
 //     (ConnState.held), as the old TLS worker did. A 100 Continue waits for
-//     the file on both paths (a plain connection goes on reading meanwhile).
+//     the file on both paths, and holds the connection too.
 //     (Two rare paths still read the file whole, as the plain path does: a
 //     request too large to buffer, answered 413, or a streamed upload
 //     pipelined behind the file.)

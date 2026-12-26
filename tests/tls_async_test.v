@@ -95,6 +95,9 @@ const ta_parked = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-aliv
 const ta_waited = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: keep-alive\r\n\r\nwaited'
 const ta_504 = 'HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n'
 const ta_pooled_head = 'HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: keep-alive\r\n\r\n'
+const ta_much_len = 5 * 1024 * 1024
+const ta_much_upload = 1_200_000 // streamed, and small enough to wait in the sockets
+const ta_much_head = 'HTTP/1.1 200 OK\r\nContent-Length: ${ta_much_len}\r\n\r\n'
 const ta_up = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nup'
 const ta_100 = 'HTTP/1.1 100 Continue\r\n\r\n'
 const ta_101 = 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: lines\r\nConnection: Upgrade\r\n\r\n'
@@ -300,6 +303,12 @@ fn ta_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			vmemset(&out[old], `c`, ta_close_len)
 		}
 		return .close
+	}
+	if ta_prefix(req, 'POST /much ') {
+		// A streamed upload with a large answer.
+		core.append_str(mut out, ta_much_head)
+		unsafe { out.grow_len(ta_much_len) }
+		return .done
 	}
 	if ta_prefix(req, 'POST /up ') {
 		// The head of a streamed upload (or a small buffered one): answered
@@ -1399,6 +1408,30 @@ fn check_tls_large_upload_and_expect_100(backend server.IOBackend) ! {
 	}
 }
 
+// The third upload finds more than the write buffer's cap (8 MiB) waiting: its
+// connection is held until the client has read that, and is not cut.
+fn check_tls_uploads_wait_for_the_client(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_slow_dial(h.port())!
+		body := []u8{len: ta_much_upload, init: `u`}
+		for _ in 0 .. 3 {
+			c.write_string('POST /much HTTP/1.1\r\nHost: x\r\nContent-Length: ${ta_much_upload}\r\n\r\n')!
+			for sent := 0; sent < body.len; {
+				sent += c.write(body[sent..])!
+			}
+		}
+		time.sleep(100 * time.millisecond)
+		want := 3 * (ta_much_head.len + ta_much_len)
+		got := ta_read_bytes(mut c, want).len
+		assert got == want, 'ktls=${ktls}: cut after ${got} bytes'
+		c.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		assert ta_read_n(mut c, ta_ok.len) == ta_ok
+		c.shutdown() or {}
+		h.stop()
+	}
+}
+
 // The client is always 7 MiB behind, less than the cap: the write buffer is
 // never empty, and the socket is full in the middle of a record.
 fn check_tls_slow_reader_gets_every_byte(backend server.IOBackend) ! {
@@ -1746,6 +1779,12 @@ fn test_epoll_tls_close_sends_everything() ! {
 fn test_epoll_tls_slow_reader_gets_every_byte() ! {
 	$if linux {
 		check_tls_slow_reader_gets_every_byte(.epoll)!
+	}
+}
+
+fn test_epoll_tls_uploads_wait_for_the_client() ! {
+	$if linux {
+		check_tls_uploads_wait_for_the_client(.epoll)!
 	}
 }
 
