@@ -162,7 +162,11 @@ fn (mut w WinWorker) grow_takeover_buf(fd int, mut cs WinConn) bool {
 @[direct_array_access]
 fn (mut w WinWorker) drain_takeover(fd int, mut cs WinConn) bool {
 	mut event_loop := w.conn_loop(fd, cs)
-	mut pos := 0
+	// Where the unconsumed bytes start. They move to the front on the way out,
+	// but not into a park, which keeps the place (read_off): with a burst of
+	// frames that each park, that would cost the square of the burst (#498).
+	mut pos := cs.read_off
+	cs.read_off = 0
 	mut alive := true
 	mut flood := false
 	for pos < cs.read_buf.len {
@@ -199,10 +203,17 @@ fn (mut w WinWorker) drain_takeover(fd int, mut cs WinConn) bool {
 		}
 		if step == .suspend {
 			if armed >= 0 {
-				w.park(mut cs, armed) // the leftover stays buffered for the resume
-			} else {
-				alive = false
+				if pos < cs.read_buf.len {
+					cs.read_off = pos // the leftover stays where it is for the resume
+				} else {
+					unsafe {
+						cs.read_buf.len = 0
+					}
+				}
+				w.park(mut cs, armed)
+				return true
 			}
+			alive = false
 			break
 		}
 		if step == .close {

@@ -171,6 +171,9 @@ mut:
 	// conn_id is the connection's identity (core.EventLoop.conn_id), drawn
 	// when this state is given to a connection (conn_for).
 	conn_id u64
+	// On a taken-over connection that is parked: where the bytes its ConnHandler
+	// has not consumed yet start in read_buf (drain_takeover). 0 otherwise.
+	read_off int
 	// The subscription (push_windows.c.v): its wake fn (nil: not subscribed)
 	// and state.
 	wake_fn   core.WakeFn = unsafe { nil }
@@ -731,6 +734,7 @@ fn (mut w WinWorker) close_conn(fd int, mut cs WinConn) {
 	cs.fd = -1
 	cs.write_off = 0
 	cs.http_end = 0
+	cs.read_off = 0
 	cs.read_deadline = 0
 	cs.write_deadline = 0
 	cs.file_fd = -1
@@ -833,7 +837,8 @@ fn (mut w WinWorker) wait_writable(fd int, mut cs WinConn) bool {
 // waits for a request and read_buf has room, else, and always with TLS, a
 // notice (see the top of this file). None after the peer's EOF, nor behind a
 // parked request once read_buf holds as much as a request may be: the rest
-// waits in the socket until the park ends. Returns false if the connection was
+// waits in the socket until the park ends, or until half of the buffer is
+// consumed (WinConn.read_off). Returns false if the connection was
 // closed: it is gone already.
 fn (mut w WinWorker) arm_recv(fd int, mut cs WinConn) bool {
 	if cs.receiving != win_recv_none || cs.eof {
@@ -842,7 +847,8 @@ fn (mut w WinWorker) arm_recv(fd int, mut cs WinConn) bool {
 	mut into := unsafe { &u8(cs.read_buf.data) }
 	mut room := 0
 	if cs.awaiting_fd >= 0 {
-		if cs.read_buf.len >= w.req_cap && cs.awaiting_fd != fd {
+		if cs.read_buf.len >= w.req_cap && cs.awaiting_fd != fd
+			&& cs.read_off < cs.read_buf.len - cs.read_off {
 			return true
 		}
 	} else if !cs.close_after_flush && cs.tls == win_tls_plain {
@@ -923,6 +929,7 @@ fn (mut w WinWorker) begin_close(mut cs WinConn) {
 	unsafe {
 		cs.read_buf.len = 0
 	}
+	cs.read_off = 0
 	if cs.read_deadline != 0 {
 		cs.read_deadline = 0
 		cs.idle = false
@@ -1543,6 +1550,12 @@ fn (mut w WinWorker) on_readable_parked(fd int, mut cs WinConn) {
 		return
 	}
 	for {
+		if cs.read_buf.len == cs.read_buf.cap && cs.read_off >= cs.read_buf.len - cs.read_off {
+			// What was consumed before the park is half of a full buffer: what
+			// moves is no more than that.
+			win_consume(mut cs, cs.read_off)
+			cs.read_off = 0
+		}
 		if cs.read_buf.len == cs.read_buf.cap {
 			if cs.read_buf.len >= w.req_cap {
 				return // the rest waits in the socket: no receive (arm_recv)
