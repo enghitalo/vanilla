@@ -3523,6 +3523,7 @@ fn test_kqueue_push_flushed_goes_on_after_a_park() ! {
 			check_push_flushed_goes_on_after_a_park(unsafe { server.IOBackend(0) }, late, true, 2)!
 			check_push_flushed_goes_on_after_a_park(unsafe { server.IOBackend(0) }, late, true, 40_000)!
 			check_push_flushed_goes_on_after_a_park(unsafe { server.IOBackend(0) }, late, false, 0)!
+			check_push_flushed_goes_on_after_a_park(unsafe { server.IOBackend(0) }, late, false, 40_000)!
 		}
 	}
 }

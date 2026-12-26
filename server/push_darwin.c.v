@@ -263,8 +263,15 @@ fn (mut w KqWorker) notify_flushed() {
 		}
 		cs.flush_asked = false
 		w.deliver_wake(note.fd, mut cs, .flushed, 0, unsafe { nil }, 0)
-		if cs.eof && !w.is_dead(cs) && cs.conn_id == note.conn_id && !cs.close_after_flush {
+		if w.is_dead(cs) || cs.conn_id != note.conn_id || cs.close_after_flush {
+			continue
+		}
+		if cs.eof {
 			w.takeover_eof(note.fd, mut cs) // its client ended its side, and waits for the parts
+		} else if cs.read_off && !cs.flush_asked && cs.takeover != unsafe { nil } {
+			// Parked, with a full buffer: on_readable_parked may have left the
+			// client's FIN unread for the parts, and nothing else reports it now.
+			w.read_filter(note.fd, mut cs, true)
 		}
 	}
 	// The ones queued meanwhile move up: the queue keeps its buffer.

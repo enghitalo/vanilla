@@ -119,7 +119,7 @@ mut:
 	sent_100          bool
 	idle              bool // read_deadline is an idle deadline (nothing of a request has arrived yet): the first byte clears it, expiry closes silently
 	eof               bool // the peer's EOF was read, and the connection stays open for what is still owed
-	read_off          bool // EVFILT_READ is disabled: after the peer's EOF (it would report that EOF on every wait), or with a full buffer behind a parked request (on a taken-over connection it reports arrivals only: read_arrivals)
+	read_off          bool // EVFILT_READ is disabled: after the peer's EOF (it would report that EOF on every wait), or with a full buffer behind a parked request (on a taken-over connection it reports arrivals only, read_arrivals, until a FIN comes that must wait for its parts)
 	write_armed       bool // a one-shot EVFILT_WRITE is registered for this connection
 	// The conn-mode seam (takeover_darwin.c.v): nil, HTTP/1.1 serves the
 	// connection; set by a handler's core.queue_takeover, every burst goes to
@@ -1403,7 +1403,8 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 //     with its park and those frames (takeover_eof, vanilla#536);
 //   • a buffer as large as a request may be: the rest waits in the socket
 //     until the park ends (resume). Not on a taken-over connection that the end
-//     of the stream closes: what came before it is read and dropped.
+//     of the stream closes: what came before it is read and dropped. With parts
+//     to send that is so once the last one is out (notify_flushed).
 // The bytes that a ConnHandler consumed before the park (KqConn.read_at) give
 // their room back once they are half of a full buffer: what moves then is no
 // more than was consumed (#498).
