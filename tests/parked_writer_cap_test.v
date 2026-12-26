@@ -8,8 +8,12 @@
 //   - on another fd, stepping away from the one it shared (/step);
 //   - in a connection that was taken over, whose ConnHandler parks (/up).
 // So is one whose ConnHandler writes while it waits for the rest of a frame
-// (/zero). A client that sends uploads, which are answered before their body is
-// read, is not cut: past the cap its next one waits (vanilla#506).
+// (/zero).
+// A client that pipelines requests is not cut, whether it reads or not: with
+// more than the cap waiting, its next request is neither read nor served
+// (vanilla#512), and so is its next upload, which is answered before its body is
+// read (vanilla#506). What it is owed for them does not count against a request
+// that parks behind them.
 // A client that reads is not cut, whatever the length of the response: a request
 // that waits for room on its client's own socket is woken once all it wrote
 // before is out (/room). And what such a client has read does not stay in the
@@ -182,6 +186,17 @@ fn pw_handler(req []u8, mut out []u8, fd int, _state voidptr, mut el core.EventL
 			stdatomic.add_i64(&s.parked, 1)
 			return .done
 		}
+		`k` {
+			mut n := 0
+			for i := 6; req[i] != ` `; i++ {
+				n = n * 10 + int(req[i] - `0`)
+			}
+			core.append_str(mut out, 'HTTP/1.1 200 OK\r\nContent-Length: ${n}\r\n\r\n')
+			pw_append(mut out, n)
+			stdatomic.add_i64(&s.steps, 1)
+			return .done
+		}
+		`4` { cont = pw_few }
 		`s` { cont = pw_step }
 		`b` { cont = pw_answer }
 		`r` {
@@ -205,6 +220,18 @@ mut:
 	next  int = -1 // the one behind it
 }
 
+fn pw_few(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut el core.EventLoop) core.Step {
+	mut s := unsafe { pw }
+	pw_byte(fd)
+	pw_append(mut out, pw_mib)
+	stdatomic.add_i64(&s.steps, 1)
+	if stdatomic.load_i64(&s.steps) == 6 {
+		return .done
+	}
+	el.watch_fd_persistent(fd, .readable, pw_few, unsafe { nil })
+	return .suspend
+}
+
 fn pw_dial(h &vtest.Harness, path string) !int {
 	fd := transport.dial_tcp('127.0.0.1', h.port())!
 	bytes := i32(128 * 1024) // set, so it does not grow
@@ -218,6 +245,10 @@ fn pw_dial(h &vtest.Harness, path string) !int {
 }
 
 fn pw_start(path string, behind bool) !PwRig {
+	return pw_start_with(core.Limits{}, path, behind)!
+}
+
+fn pw_start_with(limits core.Limits, path string, behind bool) !PwRig {
 	mut s := unsafe { pw }
 	mut a := [2]i32{}
 	mut b := [2]i32{}
@@ -235,6 +266,7 @@ fn pw_start(path string, behind bool) !PwRig {
 			io_multiplexing: .epoll
 			workers:         1
 			handler:         pw_handler
+			limits:          limits
 		})!
 	}
 	rig.slow = pw_dial(rig.h, path)!
@@ -467,6 +499,98 @@ fn test_uploads_of_a_client_that_reads() ! {
 	sent := sender.wait()
 	assert got == 30 * pw_answer_len, 'cut after ${got} bytes'
 	assert sent == 30
+	rig.stop()!
+}
+
+// pw_gets sends count requests for size bytes each, pipelined.
+fn pw_gets(fd int, size int, count int) bool {
+	return testkit.fd_write_all(fd, 'GET /k${size} HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(count).bytes(),
+		10_000)
+}
+
+fn pw_gets_len(size int, count int) int {
+	return count * ('HTTP/1.1 200 OK\r\nContent-Length: ${size}\r\n\r\n'.len + size)
+}
+
+// 2,000 answers of 64 KiB, 125 MiB, to a client that reads nothing at first: the
+// worker stops at the cap and waits. Then the client reads, and all of it comes.
+fn test_pipelined_requests_wait_for_the_client() ! {
+	mut rig := pw_start('', false)!
+	size := 64 * 1024
+	sender := spawn pw_gets(rig.slow, size, 2000)
+	most := (core.max_pending_write_bytes + 6 * pw_mib) / size // 6 MiB in the two sockets
+	mut n := i64(-1)
+	for n != stdatomic.load_i64(&pw.steps) {
+		n = stdatomic.load_i64(&pw.steps)
+		time.sleep(200 * time.millisecond)
+	}
+	assert n * size >= core.max_pending_write_bytes && n < most, '${n} answers wait'
+	cpu := C.clock()
+	time.sleep(300 * time.millisecond)
+	busy := (C.clock() - cpu) * 1000 / C.CLOCKS_PER_SEC
+	assert busy < 150, 'the worker ran for ${busy} ms of 300 while it waited'
+	want := pw_gets_len(size, 2000)
+	got := pw_read(rig.slow, want)
+	assert got == want, 'cut after ${got} of ${want} bytes'
+	assert sender.wait()
+	rig.stop()!
+}
+
+// Bursts of more than the cap, to a client that reads all the time.
+fn test_pipelined_requests_of_a_client_that_reads() ! {
+	mut rig := pw_start('', false)!
+	for size, count in {
+		4096:        4000
+		64 * 1024:   512
+		pw_mib:      40
+		4 * pw_mib:  10
+		10 * pw_mib: 4 // each more than the cap
+	} {
+		sender := spawn pw_gets(rig.slow, size, count)
+		want := pw_gets_len(size, count)
+		got := pw_read(rig.slow, want)
+		assert got == want, '${count} answers of ${size}: cut after ${got} of ${want} bytes'
+		assert sender.wait()
+	}
+	rig.stop()!
+}
+
+// 5 MiB or more of an answer wait when the request behind it parks, and that one
+// writes 6 MiB. Neither is more than the cap: the client is not closed, and gets
+// all of it.
+fn test_a_request_that_parks_behind_what_waits() ! {
+	mut rig := pw_start('', false)!
+	assert pw_gets(rig.slow, 9 * pw_mib, 1)
+	time.sleep(200 * time.millisecond) // the socket is full
+	stdatomic.store_i64(&pw.steps, 0)
+	assert testkit.fd_write_all(rig.slow, 'GET /4 HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+	assert pw_until(&pw.parked, 1)
+	for step in 1 .. 7 {
+		pw_feed(rig.pool)
+		assert pw_until(&pw.steps, step), 'cut after ${step - 1} MiB'
+	}
+	assert !rig.cut(100), 'cut'
+	want := pw_gets_len(9 * pw_mib, 1) + 6 * pw_mib
+	got := pw_read(rig.slow, want)
+	assert got == want, 'cut after ${got} of ${want} bytes'
+	rig.stop()!
+}
+
+// A client that never reads is closed at write_timeout_ms, and the next one gets
+// its place.
+fn test_a_client_that_never_reads_is_closed_in_time() ! {
+	mut rig := pw_start_with(core.Limits{
+		write_timeout_ms: 700
+		max_connections:  1
+	}, '', false)!
+	assert pw_gets(rig.slow, 64 * 1024, 1000)
+	assert pw_until(&pw.steps, 1)
+	assert !rig.cut(400), 'closed before its time'
+	assert rig.cut(2000), 'still open'
+	assert stdatomic.load_i64(&pw.steps) < 1000
+	fd := pw_dial(rig.h, '/k2')!
+	assert testkit.fd_read_until(fd, '\r\n\r\n', 5000).starts_with('HTTP/1.1 200')
+	C.close(fd)
 	rig.stop()!
 }
 
