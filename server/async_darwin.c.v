@@ -771,6 +771,27 @@ fn (mut w KqWorker) begin_close(fd int, mut cs KqConn) {
 	cs.close_after_flush = true
 }
 
+// cut_upload ends a connection whose client ended its side in the middle of a
+// streamed body. That request cannot complete: its held answer is dropped, with
+// the file region it may have handed off (an earlier one was out before the upload
+// was answered, start_body_drain). The answers before it are still owed (RFC 9112
+// section 9.6). Returns false when they are out: nothing is left to wait for.
+@[noinline]
+fn (mut w KqWorker) cut_upload(fd int, mut cs KqConn) bool {
+	if cs.write_off >= cs.drain_off {
+		return false
+	}
+	unsafe {
+		cs.write_buf.len = cs.drain_off
+	}
+	cs.file_fd = -1
+	cs.file_remaining = 0
+	cs.body_drain = 0
+	w.begin_close(fd, mut cs)
+	cs.eof = true
+	return true
+}
+
 // arm_idle starts the keep-alive idle clock at a request boundary: the
 // response is fully handed to the kernel (callers only reach it after a full
 // flush, or when nothing was owed) and nothing of the next request is
@@ -819,6 +840,9 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 			}
 			dn := conn_recv(mut cs, fd, cs.read_buf.data, want)
 			if dn < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
+				break
+			}
+			if dn == 0 && w.cut_upload(fd, mut cs) {
 				break
 			}
 			if dn <= 0 {

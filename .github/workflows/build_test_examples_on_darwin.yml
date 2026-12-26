@@ -280,6 +280,11 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/slow_client_memory_test.v
+      # #538: the client ends its side in the middle of an upload.
+      - name: The answers before a cut upload on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/cut_upload_test.v
       # The park deadline suite runs under tcc (backend-behaviors), where its
       # takeover check skips. The takeover checks of backend_behaviors,
       # close_flush and epoll_timeouts run with clang in the file hand-off job.
