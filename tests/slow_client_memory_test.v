@@ -255,7 +255,8 @@ fn test_an_upload_waits_for_the_answers_before_it() ! {
 }
 
 // The same for a burst of small requests, answered at once, after a park, or partly
-// before one: the answers before that one do not count as its own. The client has ended its side by the time it reads.
+// before one: the answers before that one do not count as its own. The client has
+// ended its side by the time it reads.
 fn test_pipelined_requests_wait_for_the_answers_before_them() ! {
 	mut s := unsafe { sc }
 	s.ready = testkit.signal_fd(true)

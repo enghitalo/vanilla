@@ -1242,8 +1242,9 @@ fn (mut w KqWorker) arm_write_deadline(mut cs KqConn) {
 // drop_sent moves the bytes that wait in write_buf to its front, over the sent
 // ones (flush, at a full socket): the epoll worker's drop_sent, which has the
 // reasons (#479). Only past core.max_pending_write_bytes, with at least as much
-// sent as waits, and no more than that cap waiting: a larger rest is of one long
-// response, and nothing is added to it (start_body_drain).
+// sent as waits, and no more than that cap waiting. A larger rest stays where it
+// is: no next request is answered behind it (out_first), and what a parked one
+// may still add is bounded (resume).
 @[inline]
 fn drop_sent(mut cs KqConn) {
 	waits := cs.write_buf.len - cs.write_off
@@ -1847,7 +1848,8 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	if step == .suspend && armed >= 0 {
 		w.park(mut cs, armed)
 		// A parked request that has itself appended more than its client takes
-		// is cut off: nothing holds it, as a next request is held.
+		// is cut off: nothing holds it, as a next request is held. With the
+		// responses before it, up to twice the cap may be unsent.
 		if w.end_burst(fd, mut cs) && kq_pending_own(cs) > core.max_pending_write_bytes {
 			w.close_conn(fd, mut cs)
 		}
