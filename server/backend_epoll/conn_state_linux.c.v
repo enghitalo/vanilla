@@ -190,6 +190,9 @@ mut:
 	// eof: the client ended its side, and a taken-over connection stays open
 	// for what it said it still has to send (takeover_eof).
 	eof bool
+	// stranded: one of its waits was on a fd the app closed, so it closes at
+	// the end of this loop iteration (strand_wait, is_over).
+	stranded bool
 	// The conn-mode seam (issue #136): nil (the default) means the HTTP/1.1
 	// state machine drives this connection — the hot path pays exactly one
 	// predictable nil-check in handle_readable. Set (via core.queue_takeover
@@ -1201,6 +1204,7 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			cs.held = false
 			cs.fin = false
 			cs.eof = false
+			cs.stranded = false
 			cs.tls_pend = 0
 			st.conns[fd] = unsafe { nil }
 			st.free_conns << cs

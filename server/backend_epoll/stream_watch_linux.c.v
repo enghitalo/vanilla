@@ -90,7 +90,8 @@ fn watch_stream(mut el core.EventLoop, ext_fd int, interest core.WatchInterest, 
 	}
 	mut st := r.st
 	mut cs := st.conns[fd]
-	if unsafe { cs == nil } || cs.takeover == unsafe { nil } || cs.close_after_flush {
+	if unsafe { cs == nil } || cs.takeover == unsafe { nil } || cs.close_after_flush
+		|| (cs.stranded && st.is_over(cs, key)) {
 		return false
 	}
 	i := cs.wait_index(key)
@@ -366,7 +367,24 @@ fn (mut r Reactor) strand_wait(slot ParkSlot) {
 	}
 	mut cs := st.conns[slot.client_fd]
 	st.close_wait(mut cs, cs.wait_index(slot.udata))
+	cs.stranded = true
 	st.note_cancelled(slot, cs.conn_id, slot.client_fd)
+}
+
+// is_over reports whether the last call of connection cs's wait with this
+// payload is queued: another wait with it would get a second one (#462). The
+// connection's other waits go on until it closes: one that has read a part of
+// its reply on a shared fd must be able to wait for the rest, or the wait
+// behind it, maybe another connection's, gets that.
+@[direct_array_access; noinline]
+fn (st &PlainState) is_over(cs &ConnState, key voidptr) bool {
+	for i in 0 .. st.closed_q.len {
+		if st.closed_q[i].cancelled && st.closed_q[i].sub_state == key
+			&& st.closed_q[i].conn_id == cs.conn_id {
+			return true
+		}
+	}
+	return false
 }
 
 // cancel_all_waits gives every wait of a worker that ends its last call, for
