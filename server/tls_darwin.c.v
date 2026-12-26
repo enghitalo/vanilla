@@ -61,8 +61,9 @@ const kq_tls_handshake_out = u8(3) // handshake running, waiting to write (EVFIL
 
 // First capacities of an HTTPS connection's read and write buffers
 // (conn_for): smaller than the plain ones (kq_read_buf_cap, kq_write_buf_cap),
-// since its Mbed TLS session already takes ~37 KiB; they grow as needed and
-// keep what they grew to. The epoll worker's sizes.
+// since its Mbed TLS session already takes ~37 KiB; they grow as needed, and a
+// closed connection's keep what they grew to up to kq_read_buf_keep and
+// kq_write_buf_keep. The epoll worker's sizes.
 const kq_tls_read_buf_cap = 4096
 const kq_tls_write_buf_cap = 4096
 

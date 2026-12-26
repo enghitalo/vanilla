@@ -305,6 +305,11 @@ jobs:
         shell: bash
         run: |
           v -cc clang -gc none -run-only 'test_kqueue_push_posts_allocate_nothing' test tests/conn_push_test.v
+      # Only there do a connection's buffers free the block they outgrow.
+      - name: Buffers of closed connections under -gc none
+        shell: bash
+        run: |
+          v -cc clang -gc none test server/takeover_darwin_test.v
       - name: WebSocket echo on kqueue
         shell: bash
         run: |

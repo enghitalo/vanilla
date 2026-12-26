@@ -66,13 +66,15 @@ const kq_max_events = 1024
 // closed connection's buffers go to the next one (KqWorker.free_conns).
 const kq_read_buf_cap = 8 * 1024
 const kq_write_buf_cap = 16 * 1024
-// The largest write buffer a closed connection leaves to the pool
-// (close_conn); a larger one is freed, and the state gets one of the first
-// capacity. A write buffer has no ceiling of its own (the read buffer's is
-// Limits.max_request_bytes): it holds whatever a handler appended, and a file
-// region of any size once a request is pipelined behind it, or 8 MiB of one
-// at a takeover (kq_materialise_file). Kept, the next connection on that
-// state would carry it for its life.
+// The largest buffers a closed connection leaves to the pool (close_conn); a
+// larger one is freed, and the state gets one of the first capacity. Kept, the
+// next connection on that state would carry it for its life, and the pool for the
+// life of the process (vanilla#296). To make one again is what a short connection
+// pays for, so most requests fit in what stays. A read buffer grows up to
+// Limits.max_request_bytes. A write buffer has no ceiling of its own: it holds
+// whatever a handler appended, and a file region of any size once a request is
+// pipelined behind it, or 8 MiB of one at a takeover (kq_materialise_file).
+const kq_read_buf_keep = 64 * 1024
 const kq_write_buf_keep = 1024 * 1024
 // A request whose Content-Length takes it above this is streamed: answered
 // from its head while its body is read and dropped (start_body_drain).
@@ -494,16 +496,8 @@ fn (mut w KqWorker) conn_for(fd int) &KqConn {
 		w.free_conns.pop()
 	} else {
 		&KqConn{
-			read_buf:  []u8{len: 0, cap: if w.tls_cfg == unsafe { nil } {
-				kq_read_buf_cap
-			} else {
-				kq_tls_read_buf_cap
-			}}
-			write_buf: []u8{len: 0, cap: if w.tls_cfg == unsafe { nil } {
-				kq_write_buf_cap
-			} else {
-				kq_tls_write_buf_cap
-			}}
+			read_buf:  kq_conn_buf(w.read_buf_cap())
+			write_buf: kq_conn_buf(w.write_buf_cap())
 		}
 	}
 	if w.tls_cfg != unsafe { nil } {
@@ -571,18 +565,15 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	}
 	socket.close_socket(fd) // takes its filters out of the kqueue
 	// Reuse instead of free: every field a fresh KqConn would have is reset
-	// here, and the buffers keep their capacity for the next connection (the
-	// write buffer up to kq_write_buf_keep).
+	// here, and the buffers keep their capacity for the next connection, up to
+	// kq_read_buf_keep and kq_write_buf_keep.
 	unsafe {
 		cs.read_buf.len = 0
 		cs.write_buf.len = 0
 	}
 	cs.read_at = 0
-	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, if w.tls_cfg == unsafe { nil } {
-		kq_write_buf_cap
-	} else {
-		kq_tls_write_buf_cap
-	})
+	kq_trim_buf(mut cs.read_buf, kq_read_buf_keep, w.read_buf_cap())
+	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, w.write_buf_cap())
 	cs.write_off = 0
 	cs.http_end = 0
 	cs.read_deadline = 0
@@ -606,14 +597,38 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	w.free_conns << cs
 }
 
+// read_buf_cap and write_buf_cap are the first capacity of a connection's
+// buffers.
+@[inline]
+fn (w &KqWorker) read_buf_cap() int {
+	return if w.tls_cfg == unsafe { nil } { kq_read_buf_cap } else { kq_tls_read_buf_cap }
+}
+
+@[inline]
+fn (w &KqWorker) write_buf_cap() int {
+	return if w.tls_cfg == unsafe { nil } { kq_write_buf_cap } else { kq_tls_write_buf_cap }
+}
+
 // kq_trim_buf replaces a buffer whose capacity grew past `keep` with an
 // empty one of capacity `fresh`, and frees the old one.
 @[inline]
 fn kq_trim_buf(mut buf []u8, keep int, fresh int) {
 	if buf.cap > keep {
 		unsafe { buf.free() }
-		buf = []u8{len: 0, cap: fresh}
+		buf = kq_conn_buf(fresh)
 	}
+}
+
+// kq_conn_buf is an empty buffer of a connection. As it grows it frees the block
+// it had (.noslices), which V otherwise leaves to the garbage collector: without
+// one, each connection that outgrows a trimmed buffer would leak that block.
+@[inline]
+fn kq_conn_buf(size int) []u8 {
+	mut buf := []u8{len: 0, cap: size}
+	$if !gcboehm ? {
+		unsafe { buf.flags.set(.noslices) }
+	}
+	return buf
 }
 
 // is_dead reports whether a table slot holds the mark of a connection closed
@@ -641,7 +656,8 @@ fn (mut w KqWorker) close_drained(fd int, mut cs KqConn) {
 // kq_buf_view is a non-owning window on buf: the request a handler is given,
 // without the bookkeeping of a V slice (buf[a..b] marks the source buffer on
 // every call). The epoll backend's buf_view has the rationale
-// (server/backend_epoll/conn_state_linux.c.v).
+// (server/backend_epoll/conn_state_linux.c.v). It does not own the block, so an
+// append to a copy of it must not free that (.noslices).
 @[inline]
 fn kq_buf_view(buf []u8, start int, length int) []u8 {
 	mut v := unsafe { buf }
@@ -649,7 +665,7 @@ fn kq_buf_view(buf []u8, start int, length int) []u8 {
 		v.data = &u8(buf.data) + start
 		v.len = length
 		v.cap = length
-		v.flags.clear(.managed)
+		v.flags.clear(.managed | .noslices)
 	}
 	return v
 }
