@@ -76,7 +76,7 @@ fn pw_after_close(mut out []u8, client_fd int, mut event_loop core.EventLoop) {
 	}
 	core.append_str(mut out, 'x')
 	if s.big {
-		unsafe { out.grow_len(win_write_buf_keep + 1) }
+		unsafe { out.grow_len(win_write_buf_cap + 1) }
 	}
 }
 
@@ -219,7 +219,7 @@ fn pw_closed_once(mut w WinWorker, fd int, cs &WinConn, trap_r int, what string)
 	assert pooled == 1, '${what}: the state is in the pool ${pooled} times'
 	assert !w.is_conn(fd), what
 	assert cs.write_buf.len == 0 && cs.write_off == 0, '${what}: the pooled state holds ${cs.write_buf.len} bytes'
-	assert cs.write_buf.cap <= win_write_buf_keep, '${what}: the pool kept a write buffer of ${cs.write_buf.cap} bytes'
+	assert cs.write_buf.cap == win_write_buf_cap, '${what}: the pool kept a write buffer of ${cs.write_buf.cap} bytes'
 	assert !cs.close_after_flush && !cs.closing && cs.awaiting_fd < 0
 		&& cs.takeover == unsafe { nil }, what
 	assert cs.wake_fn == unsafe { nil } && w.timers.len == 0, '${what}: the pooled state is subscribed'

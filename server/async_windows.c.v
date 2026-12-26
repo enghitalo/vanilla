@@ -68,9 +68,6 @@ const win_max_completions = 16
 // closed connection's buffers go to the next one (WinWorker.free_conns).
 const win_read_buf_cap = 8 * 1024
 const win_write_buf_cap = 16 * 1024
-// The largest write buffer a closed connection leaves to the pool: see
-// kq_write_buf_keep (async_darwin.c.v).
-const win_write_buf_keep = 1024 * 1024
 // The most one send() is given. Windows takes a whole buffer, of any size,
 // as long as the socket has any room left, and holds it in kernel memory: this
 // bounds what a peer that does not read can make it hold (two such sends). A
@@ -220,7 +217,7 @@ mut:
 	port       voidptr
 	afd        voidptr    // the AFD handle its polls go through, opened by the first one (poll)
 	conns      []&WinConn // by win_slot: nil, or the live connection on that socket
-	free_conns []&WinConn // closed connections' states, buffers kept
+	free_conns []&WinConn // closed connections' states, with buffers of their first size
 	free_ops   []&WinOp   // watches' operations that are not in the kernel
 	// Every state and operation this worker has made. The kernel's pointers
 	// into them are not references the GC sees: these are.
@@ -674,10 +671,9 @@ fn (mut w WinWorker) conn_for(fd int) &WinConn {
 // new_conn allocates a connection's state, which the worker keeps for good:
 // closed, it goes to the next connection.
 fn (mut w WinWorker) new_conn() &WinConn {
-	https := w.tls_cfg != unsafe { nil }
 	mut cs := &WinConn{
-		read_buf:  []u8{len: 0, cap: if https { win_tls_read_buf_cap } else { win_read_buf_cap }}
-		write_buf: []u8{len: 0, cap: if https { win_tls_write_buf_cap } else { win_write_buf_cap }}
+		read_buf:  win_conn_buf(w.read_buf_cap())
+		write_buf: win_conn_buf(w.write_buf_cap())
 	}
 	cs.recv_op.kind = win_op_recv
 	cs.recv_op.conn = cs
@@ -724,13 +720,13 @@ fn (mut w WinWorker) close_conn(fd int, mut cs WinConn) {
 	}
 	socket.close_socket(fd) // completes room_op
 	// Reuse instead of free: every field a fresh WinConn would have is reset
-	// here, and the buffers keep their capacity for the next connection (the
-	// write buffer up to win_write_buf_keep).
+	// here, and the buffers go back to their first size (win_trim_buf). The read
+	// buffer does in release: a receive in the kernel may still write to it.
 	unsafe {
 		cs.read_buf.len = 0
 		cs.write_buf.len = 0
 	}
-	win_trim_buf(mut cs.write_buf)
+	win_trim_buf(mut cs.write_buf, w.write_buf_cap())
 	cs.fd = -1
 	cs.write_off = 0
 	cs.http_end = 0
@@ -759,18 +755,44 @@ fn (mut w WinWorker) close_conn(fd int, mut cs WinConn) {
 fn (mut w WinWorker) release(mut cs WinConn) {
 	if cs.receiving == win_recv_none && !cs.room_wanted {
 		cs.closing = false
+		win_trim_buf(mut cs.read_buf, w.read_buf_cap())
 		w.free_conns << cs
 	}
 }
 
-// win_trim_buf replaces a write buffer that grew past win_write_buf_keep with
-// a fresh one, and frees the old one.
+// read_buf_cap and write_buf_cap are the first capacity of a connection's
+// buffers.
 @[inline]
-fn win_trim_buf(mut buf []u8) {
-	if buf.cap > win_write_buf_keep {
+fn (w &WinWorker) read_buf_cap() int {
+	return if w.tls_cfg != unsafe { nil } { win_tls_read_buf_cap } else { win_read_buf_cap }
+}
+
+@[inline]
+fn (w &WinWorker) write_buf_cap() int {
+	return if w.tls_cfg != unsafe { nil } { win_tls_write_buf_cap } else { win_write_buf_cap }
+}
+
+// win_trim_buf replaces a buffer that grew past `size`, its first capacity, with
+// an empty one, and frees the old one: a pooled state would keep it for the life
+// of the process (vanilla#296).
+@[inline]
+fn win_trim_buf(mut buf []u8, size int) {
+	if buf.cap > size {
 		unsafe { buf.free() }
-		buf = []u8{len: 0, cap: win_write_buf_cap}
+		buf = win_conn_buf(size)
 	}
+}
+
+// win_conn_buf is an empty buffer of a connection. As it grows it frees the
+// block it had (.noslices), which V otherwise leaves to the garbage collector:
+// without one, every connection that needs a larger buffer would leak a block.
+@[inline]
+fn win_conn_buf(size int) []u8 {
+	mut buf := []u8{len: 0, cap: size}
+	$if !gcboehm ? {
+		unsafe { buf.flags.set(.noslices) }
+	}
+	return buf
 }
 
 // close_drained closes a closing connection once its last response has been
@@ -790,7 +812,8 @@ fn (mut w WinWorker) close_drained(fd int, mut cs WinConn) {
 // win_buf_view is a non-owning window on buf: the request a handler is given,
 // without the bookkeeping of a V slice (buf[a..b] marks the source buffer on
 // every call). The epoll backend's buf_view has the rationale
-// (server/backend_epoll/conn_state_linux.c.v).
+// (server/backend_epoll/conn_state_linux.c.v). It does not own the block, so an
+// append to a copy of it must not free that (.noslices).
 @[inline]
 fn win_buf_view(buf []u8, start int, length int) []u8 {
 	mut v := unsafe { buf }
@@ -798,7 +821,7 @@ fn win_buf_view(buf []u8, start int, length int) []u8 {
 		v.data = &u8(buf.data) + start
 		v.len = length
 		v.cap = length
-		v.flags.clear(.managed)
+		v.flags.clear(.managed | .noslices)
 	}
 	return v
 }

@@ -79,7 +79,7 @@ mut:
 struct WorkerState {
 mut:
 	conns      []&PollConn        // live connections (dense — index is NOT the fd)
-	free_conns []&PollConn        // retired states, buffers kept (same pooling as epoll)
+	free_conns []&PollConn        // closed connections' states, with buffers of their first size
 	pfds       []C.vanilla_pollfd // rebuilt each iteration: the stop pipe + [listener?] + conns
 	parked     int                // armed deadlines, read + write (gates the sweep)
 	idle_ns    u64                // Limits.idle_ms() in ns; 0 = no idle deadlines
@@ -97,8 +97,8 @@ fn (mut w WorkerState) conn_for(fd int) &PollConn {
 		w.free_conns.pop()
 	} else {
 		&PollConn{
-			read_buf:  []u8{len: 0, cap: pl_read_buf_cap}
-			write_buf: []u8{len: 0, cap: pl_write_buf_cap}
+			read_buf:  conn_buf(pl_read_buf_cap)
+			write_buf: conn_buf(pl_write_buf_cap)
 		}
 	}
 	cs.fd = fd
@@ -156,6 +156,8 @@ fn (mut w WorkerState) close_conn_at(i int, active_conns &core.Counter) {
 		cs.read_buf.len = 0
 		cs.write_buf.len = 0
 	}
+	trim_buf(mut cs.read_buf, pl_read_buf_cap)
+	trim_buf(mut cs.write_buf, pl_write_buf_cap)
 	cs.fd = -1
 	cs.write_off = 0
 	cs.read_deadline = 0
@@ -170,6 +172,29 @@ fn (mut w WorkerState) close_conn_at(i int, active_conns &core.Counter) {
 	w.free_conns << cs
 }
 
+// trim_buf replaces a buffer that grew past `size`, its first capacity, with an
+// empty one, and frees the old one: a pooled state would keep it for the life of
+// the process (vanilla#296).
+@[inline]
+fn trim_buf(mut buf []u8, size int) {
+	if buf.cap > size {
+		unsafe { buf.free() }
+		buf = conn_buf(size)
+	}
+}
+
+// conn_buf is an empty buffer of a connection. As it grows it frees the block it
+// had (.noslices), which V otherwise leaves to the garbage collector: without
+// one, every connection that needs a larger buffer would leak a block.
+@[inline]
+fn conn_buf(size int) []u8 {
+	mut buf := []u8{len: 0, cap: size}
+	$if !gcboehm ? {
+		unsafe { buf.flags.set(.noslices) }
+	}
+	return buf
+}
+
 // close_drained closes a closing connection once its last response has been
 // handed to the kernel. It first reads and drops what the client sent that
 // nothing will serve: closing with unread input makes the kernel answer with a
@@ -182,7 +207,8 @@ fn (mut w WorkerState) close_drained(i int, active_conns &core.Counter) {
 }
 
 // buf_view — the same non-owning window as the epoll backend's (see the
-// rationale in server/backend_epoll/conn_state_linux.c.v).
+// rationale in server/backend_epoll/conn_state_linux.c.v). It does not own the
+// block, so an append to a copy of it must not free that (.noslices).
 @[inline]
 fn buf_view(buf []u8, start int, length int) []u8 {
 	mut v := unsafe { buf }
@@ -190,7 +216,7 @@ fn buf_view(buf []u8, start int, length int) []u8 {
 		v.data = &u8(buf.data) + start
 		v.len = length
 		v.cap = length
-		v.flags.clear(.managed)
+		v.flags.clear(.managed | .noslices)
 	}
 	return v
 }
