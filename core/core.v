@@ -409,7 +409,12 @@ pub fn (event_loop &EventLoop) timed_out() bool {
 // re-arm, or a step to another caller-owned fd (a tombstone there). None of
 // those watches has a deadline: the drain waits as long as its fd does. A
 // request-owned fd it watches (watch_fd: a backoff timer) is closed once it
-// returns, and it is never resumed.
+// returns, and it is never resumed. So don't open one for such a step: nothing
+// comes of it, and once in a while the fd leaks. The runtime never closes a
+// number that may be somebody else's, and the new fd can have got such a one:
+// that of the client that left (epoll, io_uring), if another thread closed it
+// during the run, or one that still has a watch (kqueue). Nothing tells it from
+// a fd that another thread just opened there.
 //
 // Every worker runs its tombstones so: a client that left while parked on a
 // caller-owned fd or on a fd others wait on, a park its handler rejected, and
