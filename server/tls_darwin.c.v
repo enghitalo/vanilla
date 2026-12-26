@@ -27,9 +27,10 @@
 //     since the 408 would go out as plaintext, outside the session;
 //   • the session is freed with the connection (close_conn), after its
 //     close_notify.
-// The two places that only throw bytes away (close_drained,
-// discard_while_closing) read the socket itself: they empty its receive
-// queue, and that is ciphertext nobody will decrypt.
+// What only throws bytes away (kq_discard) reads the socket itself: it empties
+// its receive queue, and that is ciphertext nobody will decrypt. A closing
+// connection is closed once its last bytes are out: no staged close yet
+// (close_drained, vanilla#272).
 //
 // A plain-HTTP connection never runs any of it: cs.tls stays kq_tls_plain, a
 // predictable branch per event and per recv/send.

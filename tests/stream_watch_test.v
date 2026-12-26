@@ -1145,8 +1145,9 @@ fn check_a_connection_that_parks_too(backend server.IOBackend) ! {
 	})!
 	assert o.conns[0].eof
 	assert sw_after(o) == '+0\n+1\n1:a\n0:q\n', '${backend}: ${sw_after(o)}'
-	assert sw_until(&s.closed, 1)
 	assert sw_gone(2) // the park's fd was closed
+	h.stop() // its client leaves: the server may wait for that (core.staged_close_ms)
+	assert sw_until(&s.closed, 1)
 	sw_balanced(backend)
 }
 

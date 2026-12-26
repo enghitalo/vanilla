@@ -57,6 +57,7 @@ import http1_1.response
 fn C.vanilla_recv(__fd int, __buf voidptr, __n u64, __flags int) int
 fn C.vanilla_send(__fd int, __buf voidptr, __n u64, __flags int) int
 fn C.vanilla_memmove(__dest voidptr, __src voidptr, __n u64) voidptr
+fn C.shutdown(sockfd int, how int) int
 
 // Most events one kevent() call returns to a worker; the rest wait for the
 // next call.
@@ -79,6 +80,13 @@ const kq_write_buf_keep = 1024 * 1024
 // A request whose Content-Length takes it above this is streamed: answered
 // from its head while its body is read and dropped (start_body_drain).
 const kq_stream_body_above = 1024 * 1024
+// How much one event may drop of what a closing connection's client sends
+// (kq_discard, the last read may pass it): one that never stops sending gets no
+// more of the worker than another. EVFILT_READ reports the rest again.
+const kq_discard_most = 64 * 1024
+// The same right before the fd is closed: no event follows, and what is left unread
+// makes a reset. What a socket holds at most (kern.ipc.maxsockbuf).
+const kq_discard_last = 8 * 1024 * 1024
 // First length of the fd-indexed tables (KqWorker.conns, KqWorker.watches);
 // they double as needed.
 const kq_table_min = 1024
@@ -114,8 +122,9 @@ mut:
 	body_drain        i64 // >0 while a streamed large body is being discarded
 	drain_off         int // while body_drain > 0: where the streamed request's own held output (its reply, after its interim 100 if that is still unsent) starts in write_buf
 	awaiting_fd       int = -1 // the fd this connection's request is parked on (-1: not parked)
-	park_timer        int = -1 // while parked with a deadline: its slot in KqWorker.timers (park_deadline_darwin.c.v)
+	park_timer        int = -1 // while parked with a deadline, or fin_sent: its slot in KqWorker.timers (park_deadline_darwin.c.v)
 	close_after_flush bool
+	fin_sent          bool // everything is out and the write side is shut down: open until the client's end, or the timer (close_drained)
 	sent_100          bool
 	idle              bool // read_deadline is an idle deadline (nothing of a request has arrived yet): the first byte clears it, expiry closes silently
 	eof               bool // the peer's EOF was read, and the connection stays open for what is still owed
@@ -548,11 +557,11 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	if cs.streams.len > 0 {
 		w.end_waits(fd, mut cs) // their last calls come before .closed
 	}
-	cs.stranded = false
-	if cs.drain_waits {
-		cs.drain_waits = false
-		stdatomic.add_i64(&w.inflight.n, -1)
+	if cs.park_timer >= 0 {
+		w.cancel_park_timer(mut cs) // of its staged close
 	}
+	cs.stranded = false
+	w.end_drain_wait(mut cs)
 	if cs.wake_fn != unsafe { nil } {
 		// A subscription ends with the connection: its wake fn gets .closed
 		// once, at the end of this loop iteration (notify_closed), never
@@ -585,6 +594,7 @@ fn (mut w KqWorker) close_conn(fd int, mut cs KqConn) {
 	cs.body_drain = 0
 	cs.drain_off = 0
 	cs.close_after_flush = false
+	cs.fin_sent = false
 	cs.sent_100 = false
 	cs.idle = false
 	cs.eof = false
@@ -640,17 +650,68 @@ fn (w &KqWorker) is_dead(cs &KqConn) bool {
 	return unsafe { voidptr(cs) == voidptr(w.dead) }
 }
 
-// close_drained closes a closing connection once its last response has been
-// handed to the kernel. It first reads and drops what the client sent that
-// nothing will serve: closing with unread input makes the kernel answer with a
-// reset, which can discard the response's untransmitted tail (RFC 9112 §9.6).
-// After the peer's EOF there is nothing left to read.
+// close_drained ends a closing connection once its last response has been handed
+// to the kernel. A close() with unread input, or input that comes after it, makes
+// the kernel answer with a reset, which takes the part of the response that the
+// client has not read. So the close is staged (RFC 9112 section 9.6, vanilla#272):
+// only the write side ends here, and what still comes is read and dropped until
+// the client's end (discard_while_closing), for core.staged_close_ms at most
+// (fire_timers). Nothing is in progress any more, and nothing extends that time.
+// Closed at once: after the client's end, when nothing can follow, and over TLS,
+// whose close_notify has to go out first.
+@[noinline]
 fn (mut w KqWorker) close_drained(fd int, mut cs KqConn) {
-	if !cs.eof {
-		for C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0) > 0 {
-		}
+	if cs.fin_sent {
+		return // a late EVFILT_WRITE
 	}
-	w.close_conn(fd, mut cs)
+	most := if cs.tls == kq_tls_plain { kq_discard_most } else { kq_discard_last }
+	if cs.eof || kq_discard(fd, mut cs, most) <= 0 || cs.tls != kq_tls_plain
+		|| C.shutdown(fd, C.SHUT_WR) != 0 {
+		w.close_conn(fd, mut cs)
+		return
+	}
+	cs.fin_sent = true
+	w.push_timer(KqTimer{
+		at: time.sys_mono_now() + u64(core.staged_close_ms) * 1_000_000
+		fd: fd
+	})
+	w.end_drain_wait(mut cs)
+	if cs.read_off {
+		w.read_filter(fd, mut cs, true) // a full buffer behind a park had it off
+	}
+	// The response is out: what it made the buffers grow to is not kept meanwhile.
+	kq_trim_buf(mut cs.read_buf, kq_read_buf_keep, w.read_buf_cap())
+	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, w.write_buf_cap())
+}
+
+// end_drain_wait gives back the in-flight count of a connection whose wake fn has
+// Server.drain() wait for it (KqConn.drain_waits).
+@[inline]
+fn (mut w KqWorker) end_drain_wait(mut cs KqConn) {
+	if cs.drain_waits {
+		cs.drain_waits = false
+		stdatomic.add_i64(&w.inflight.n, -1)
+	}
+}
+
+// kq_discard reads and drops what a closing connection has received, up to `most`
+// bytes. Returns 1 while more may come, 0 at the client's end, -1 on an error.
+fn kq_discard(fd int, mut cs KqConn, most int) int {
+	mut dropped := 0
+	for dropped < most {
+		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
+		if n <= 0 {
+			return if n == 0 {
+				0
+			} else if C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK {
+				1
+			} else {
+				-1
+			}
+		}
+		dropped += n
+	}
+	return 1
 }
 
 // kq_buf_view is a non-owning window on buf: the request a handler is given,
@@ -1289,10 +1350,10 @@ fn move_unsent(mut cs KqConn) {
 }
 
 // end_burst ends a pass over a connection: it sends what the pass appended,
-// then closes a closing connection whose last bytes are out, or leaves the
-// connection waiting for its next request (arm_idle). A parked connection
-// only has what its request appended so far sent. Returns false if the
-// connection was closed.
+// then closes a closing connection whose last bytes are out (close_drained), or
+// leaves the connection waiting for its next request (arm_idle). A parked
+// connection only has what its request appended so far sent. Returns false if the
+// connection is over: closed, or open for its client's end only.
 @[direct_array_access]
 fn (mut w KqWorker) end_burst(fd int, mut cs KqConn) bool {
 	w.update_read_deadline(mut cs)
@@ -1477,28 +1538,22 @@ fn (mut w KqWorker) on_readable_parked(fd int, mut cs KqConn, peer_eof bool) {
 }
 
 // discard_while_closing reads and drops what a closing connection receives
-// (close_after_flush: its last bytes still going out): nothing more is
-// served, and unread bytes would turn the close into a reset that can cut
+// (close_after_flush: its last bytes still going out, or fin_sent): nothing more
+// is served, and unread bytes would turn the close into a reset that can cut
 // those last bytes off. Closes on error, and on EOF once nothing is left to
 // send. With bytes owed, a peer that half-closed still reads (RFC 9112 §9.6):
 // on_writable sends them, then closes, and meanwhile EVFILT_READ is off.
 fn (mut w KqWorker) discard_while_closing(fd int, mut cs KqConn) {
-	for {
-		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
-		if n > 0 {
-			continue
-		}
-		if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
-			return
-		}
-		if n == 0 && (cs.write_off < cs.write_buf.len || cs.file_remaining > 0) {
-			cs.eof = true
-			w.read_filter(fd, mut cs, false)
-			return
-		}
-		w.close_conn(fd, mut cs)
+	n := kq_discard(fd, mut cs, kq_discard_most)
+	if n > 0 {
 		return
 	}
+	if n == 0 && (cs.write_off < cs.write_buf.len || cs.file_remaining > 0) {
+		cs.eof = true
+		w.read_filter(fd, mut cs, false)
+		return
+	}
+	w.close_conn(fd, mut cs)
 }
 
 // kqueue_async_register is installed into EventLoop.register on macOS; it is

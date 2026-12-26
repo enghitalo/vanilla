@@ -11,7 +11,8 @@
 // set, and a per-watch deadline must hold with default Limits. So each worker
 // keeps the armed deadlines in a binary min-heap (KqWorker.timers, one entry
 // per parked connection, its index in KqConn.park_timer, and per wait of
-// watch_fd_stream, in KqWait.timer): arming and
+// watch_fd_stream, in KqWait.timer; the staged close of a connection has one too,
+// in KqConn.park_timer: it is not parked, close_drained): arming and
 // cancelling are O(log n), the earliest deadline bounds the kevent() timeout,
 // and a deadline fires within about a millisecond of its time. A worker with
 // nothing armed pays one length check per loop iteration, and reads no clock.
@@ -177,6 +178,12 @@ fn (mut w KqWorker) fire_timers() {
 		}
 		cs.park_timer = -1
 		w.timer_remove(0)
+		if cs.fin_sent {
+			// Its client did not end its side in time (close_drained).
+			kq_discard(fd, mut cs, kq_discard_last)
+			w.close_conn(fd, mut cs)
+			continue
+		}
 		w.on_park_timeout(fd, mut cs)
 	}
 }
