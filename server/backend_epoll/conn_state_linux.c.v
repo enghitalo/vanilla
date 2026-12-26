@@ -165,11 +165,11 @@ mut:
 	// one, or a kTLS socket that refused it), so a queued file region goes out
 	// as bytes (tls_file_chunk). Never set on a plain connection.
 	no_sendfile bool
-	// held: a connection whose file region did not fit the socket when a 100
-	// Continue (or, over TLS, its next request) was due, or one with more than
-	// core.max_pending_write_bytes waiting when an upload was (send_file_first);
-	// it reads and answers nothing meanwhile (handle_readable), and the
-	// worker loop serves it again once all that is out.
+	// held: a connection whose file region did not fit the socket when something
+	// was due behind it (its next request, a 100 Continue, a 413), or one with
+	// more than core.max_pending_write_bytes waiting when an upload was
+	// (send_file_first). It reads and answers nothing meanwhile (handle_readable):
+	// the worker loop serves it again once all that is out.
 	held bool
 	// write_counted: a response waits to go out, and holds a count of the
 	// worker's in-flight counter (count_response).
@@ -789,7 +789,7 @@ fn drain_file(fd int, mut cs ConnState) int {
 
 // materialise_file reads the connection's deferred file region into write_buf
 // (core.append_file_region) and clears it, for when its bytes must go out
-// ahead of a response about to be appended. Returns false on a short read (the
+// ahead of a ConnHandler's (install_takeover). Returns false on a short read (the
 // file shrank after queue_file, or the read failed): the Content-Length
 // already in write_buf then promises bytes that do not exist, and anything
 // appended next would be read as the rest of that body, so the caller must
@@ -804,10 +804,10 @@ fn materialise_file(mut cs ConnState) bool {
 }
 
 // send_file_first sends what the connection owes ahead of a file region an
-// earlier request queued, and the file, before anything else is appended: a
-// 100 Continue (serve_conn), an upload's answer behind too much that waits
-// (start_body_drain), or on a TLS connection the next pipelined request
-// (drain_requests). The region keeps sendfile(2), where
+// earlier request queued, and the file, before anything else is appended: the
+// next pipelined request's answer (drain_requests), an upload's, which waits
+// behind too many bytes as well (start_body_drain), a 100 Continue (serve_conn)
+// or a 413 (refuse_large_request). The region keeps sendfile(2), where
 // materialise_file would read all of it into write_buf. Returns 1 when all of
 // it went out, -1 when the connection was closed or is now closing (the file
 // came up short: what it had goes out, then the close), and 0 when the

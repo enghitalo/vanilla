@@ -470,13 +470,14 @@ fn test_uploads_of_a_client_that_reads() ! {
 	rig.stop()!
 }
 
-// The first upload has the worker read the rest of the file into the buffer,
-// which is more than the cap for the second one.
+// They wait for the file, however little else waits: it is not read into the
+// buffer (#338).
 fn test_uploads_behind_a_file() ! {
 	mut file := pw_file()!
 	mut rig := pw_start('/file', false)!
 	sender := spawn pw_uploads(rig.slow, 3)
-	assert pw_until(&pw.steps, 1)
+	time.sleep(200 * time.millisecond)
+	assert stdatomic.load_i64(&pw.steps) == 0, 'an upload was answered ahead of the file'
 	want := 'HTTP/1.1 200 OK\r\nContent-Length: ${pw_big}\r\n\r\n'.len + pw_big + 3 * pw_answer_len
 	got := pw_read(rig.slow, want)
 	sent := sender.wait()
