@@ -3,6 +3,7 @@ module backend_epoll
 
 import core
 import epoll
+import net
 import os
 import strconv
 
@@ -264,4 +265,75 @@ fn test_dead_run_steps_to_a_pooled_fd_on_its_client_number() {
 	assert r.watches[m].active && r.watches[m].queue.len == 1
 	assert r.watches[m].queue[0].dead && r.watches[m].queue[0].udata == voidptr(u64(5))
 	assert epoll_events_of(ep, m) != 0
+}
+
+// RnRun has rn_cont do what may happen to its client's number during the run.
+struct RnRun {
+	number int
+	file   int  // what the number names from then on
+	swap   bool // another thread closed it, and `file` got it
+}
+
+fn rn_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	run := unsafe { &RnRun(watch_payload) }
+	if run.swap {
+		C.close(run.number)
+		assert C.fcntl(run.file, C.F_DUPFD_CLOEXEC, run.number) == run.number
+	}
+	event_loop.watch_fd(run.number, .readable, noop_cont, unsafe { nil })
+	return .suspend
+}
+
+// rn_leaves_open runs a tombstone whose client's number, taken before the run,
+// names `file` once the continuation watches it, and reports whether it is open
+// after the run.
+fn rn_leaves_open(file int, swap bool, listen_port int) bool {
+	ep := epoll.create_epoll_fd()
+	mut taken := [2]i32{} // another thread's
+	mut pooled := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &taken[0]) == 0
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &pooled[0]) == 0
+	run := RnRun{
+		number: int(taken[0])
+		file:   file
+		swap:   swap
+	}
+	mut st := new_plain_state()
+	st.listen_port = listen_port
+	mut r := Reactor{
+		st: unsafe { &st }
+	}
+	st.reactor = unsafe { &r }
+	ext_fd := int(pooled[0])
+	r.reactor_tombstone(ext_fd, run.number, rn_cont, voidptr(&run), u32(C.EPOLLIN))
+	assert run_tombstone(mut r, ep, ext_fd, r.watches[ext_fd].queue[0], false, mut st, unsafe { nil })
+	open := C.fcntl(run.number, C.F_GETFD, 0) >= 0
+	if open {
+		C.close(run.number)
+	}
+	for fd in [int(taken[1]), int(pooled[0]), int(pooled[1]), ep] {
+		C.close(fd)
+	}
+	return open
+}
+
+// A dead client's number that is taken before its tombstone runs can change
+// hands during the run (#499). A fd that the continuation opened then is closed
+// with the run, as on any other number. A client of another worker that got the
+// number stays open, and so does what had it all along.
+fn test_dead_run_closes_what_it_opened_on_its_client_number() ! {
+	mut own := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &own[0]) == 0
+	assert !rn_leaves_open(int(own[0]), true, 1), 'the fd of the run leaked'
+	assert rn_leaves_open(int(own[0]), false, 1), 'another thread lost its fd'
+	mut l := net.listen_tcp(.ip, '127.0.0.1:0')!
+	port := int(l.addr()!.port()!)
+	mut c := net.dial_tcp('127.0.0.1:${port}')!
+	mut accepted := l.accept()!
+	assert rn_leaves_open(accepted.sock.handle, true, port), 'a client of another worker was closed'
+	accepted.close()!
+	c.close()!
+	l.close()!
+	C.close(int(own[0]))
+	C.close(int(own[1]))
 }

@@ -34,6 +34,7 @@ import sync.stdatomic
 #include <fcntl.h>
 #include <sys/epoll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -139,6 +140,9 @@ mut:
 	// dead_held: run_tombstone holds the running tombstone's client's number
 	// (hold_free_number), so a watch on that number names the hold (#257).
 	dead_held bool
+	// dead_own: the running tombstone's continuation watched a fd that it opened
+	// on its client's number (runs_own_fd), so the run closes it (#499).
+	dead_own bool
 	// dead_step_fd: the persistent fd the running tombstone's continuation
 	// last stepped to, which got a dead slot at the tail of its queue; -1 when
 	// none. A repeat watch on it in the same run updates that slot (#257). Only
@@ -174,6 +178,43 @@ mut:
 	// renders its whole response before the runtime drops it, and a fresh
 	// array grew per disconnect, a leak under -gc none.
 	scratch []u8
+	// dead_file is what the running tombstone's client's number named before the
+	// run, which could not hold it (runs_own_fd).
+	dead_file FileId
+}
+
+// FileId tells whether a number still names the same file: a socket's inode is
+// its own, a pipe's too. (Every eventfd, timerfd and epoll fd has the same one.)
+struct FileId {
+	dev u64
+	ino u64
+}
+
+// file_id is the zero FileId for a number that is not open.
+fn file_id(fd int) FileId {
+	mut st := C.stat{}
+	if unsafe { C.fstat(fd, &st) } != 0 {
+		return FileId{}
+	}
+	return FileId{
+		dev: u64(st.st_dev)
+		ino: u64(st.st_ino)
+	}
+}
+
+// runs_own_fd reports whether n, the running tombstone's client's number, names
+// a fd that the run opened (#499). The number was taken, so the run does not
+// hold it (hold_free_number), and its owner, another thread, closed it
+// meanwhile: the next fd the continuation opened got it. It names another file
+// than before the run, then, and that is no client's socket, of this worker or
+// of another, which may have got the number just as well. A timerfd in the place
+// of another looks the same: it is refused, a leak and never a wrong close.
+@[noinline]
+fn (r &Reactor) runs_own_fd(n int) bool {
+	now := file_id(n)
+	return now != r.dead_file && now != FileId{}
+		&& (r.st == unsafe { nil } || n >= r.st.conns.len || unsafe { r.st.conns[n] == nil })
+		&& r.app_fd(n)
 }
 
 // hold_free_number holds fd number n, a dead client's, while that client's
@@ -187,8 +228,8 @@ mut:
 // names the hold, which register_dead_watch refuses. F_DUPFD_CLOEXEC takes
 // the lowest free number from n and never replaces an open fd. Returns n,
 // held, or -1 when n is taken: an fd the run creates then gets n only if its
-// holder closes it meanwhile, a leak, never a wrong close. Cold: one fcntl
-// per tombstone run; release_hold undoes it.
+// holder closes it meanwhile (runs_own_fd). Cold: one fcntl per tombstone run;
+// release_hold undoes it.
 fn hold_free_number(epoll_fd int, n int) int {
 	held := C.fcntl(epoll_fd, C.F_DUPFD_CLOEXEC, n)
 	if held == n {
@@ -764,12 +805,15 @@ fn register_dead_watch(mut w core.EventLoop, mut r Reactor, ext_fd int, interest
 		w.last_watched = ext_fd
 		return
 	}
-	if ext_fd == w.client_fd && (!w.persistent || r.dead_held || (r.st != unsafe { nil }
+	if ext_fd == w.client_fd && !w.persistent && !r.dead_held && r.runs_own_fd(ext_fd) {
+		r.dead_own = true // a step like any other, below
+	} else if ext_fd == w.client_fd && (!w.persistent || r.dead_held || (r.st != unsafe { nil }
 		&& ext_fd < r.st.conns.len && unsafe { r.st.conns[ext_fd] != nil })) {
 		// A watch on the tombstone's client's own number (#257), refused:
-		// nothing is armed, recorded or closed. Request-owned, it can only be
-		// the client's socket, which this run must not touch: the run answers
-		// no one, and the number may be another worker's connection by now.
+		// nothing is armed, recorded or closed. Request-owned, and not opened by
+		// the run (runs_own_fd), it can only be the client's socket, which this
+		// run must not touch: the run answers no one, and the number may be
+		// another worker's connection by now.
 		// Persistent, it is refused while run_tombstone holds the number (it
 		// then names the hold) and while it is a connection of this worker
 		// (arming it would hand that connection's readiness to this run).
@@ -2163,6 +2207,10 @@ fn run_tombstone(mut reactor Reactor, epoll_fd int, ext_fd int, slot ParkSlot, r
 		-1
 	}
 	reactor.dead_held = hold >= 0
+	reactor.dead_own = false
+	if hold < 0 && client_fd >= 0 {
+		reactor.dead_file = file_id(client_fd)
+	}
 	// No file from a continuation (on_watch_ready).
 	core.set_queue_file_allowed(false)
 	dead_step := call_wake(slot.cont, mut reactor.scratch, ext_fd, ready_err, slot.udata,
@@ -2208,10 +2256,10 @@ fn run_tombstone(mut reactor Reactor, epoll_fd int, ext_fd int, slot ParkSlot, r
 // the tombstone's own fd (dead_fd), a persistent step (a tombstone now, so
 // active), and the dead client's own number, or a connection's (a watch on
 // the former is refused, and the run held it, so no fd the run created has
-// it: #257).
+// it: #257; dead_own is the exception, when it could not).
 @[direct_array_access; noinline]
 fn (mut r Reactor) close_dead_step(epoll_fd int, stepped int, client_fd int) {
-	if stepped == r.dead_fd || stepped == client_fd
+	if stepped == r.dead_fd || (stepped == client_fd && !r.dead_own)
 		|| (stepped < r.watches.len && r.watches[stepped].active)
 		|| (r.st != unsafe { nil } && stepped < r.st.conns.len
 			&& unsafe { r.st.conns[stepped] != nil }) {
