@@ -32,6 +32,7 @@ const iou_conn_hooks = core.ConnHooks{
 	subscribe:  iou_subscribe
 	wake_after: iou_wake_after
 	on_flush:   iou_wake_on_flush
+	watch:      iou_watch_stream
 }
 
 @[inline]
@@ -243,7 +244,7 @@ fn iou_push_turn(mut env IouEnv, limits Limits, active_conns &core.Counter) bool
 		iou_notify_flushed(mut env, limits, active_conns)
 	}
 	if env.worker.closed_q.len > 0 {
-		iou_notify_closed(mut env)
+		iou_notify_closed(mut env, limits, active_conns)
 	}
 	return env.piled.len > 0 || env.flush_q.len > 0 || (env.posts && env.mbox.announce())
 }
@@ -340,8 +341,7 @@ fn iou_deliver_wake(mut env IouEnv, mut conn io_uring.Connection, reason core.Wa
 		}
 	}
 	if ending {
-		conn.close_after_send = true
-		iou_end_takeover(mut env, mut conn, limits, active_conns)
+		iou_close_taken(mut env, mut conn, limits, active_conns)
 	} else if conn.response_buffer.len > 0 {
 		iou_send_pushed(mut env, mut conn, limits, active_conns)
 	}
@@ -514,10 +514,11 @@ fn iou_queue_closed(worker &io_uring.Worker, mut conn io_uring.Connection) {
 	conn.eof = false
 }
 
-// iou_notify_closed runs the .closed notifications, each wake fn once, with a
-// scratch response, no connection and no watches.
+// iou_notify_closed runs the .closed notifications, each wake fn once, and the
+// .cancelled ones of waits (server_io_uring_stream_watch_linux.c.v), in the order
+// they came to be due, with a scratch response, no connection and no watches.
 @[direct_array_access; manualfree]
-fn iou_notify_closed(mut env IouEnv) {
+fn iou_notify_closed(mut env IouEnv, limits Limits, active_conns &core.Counter) {
 	for i := 0; i < env.worker.closed_q.len; i++ {
 		note := env.worker.closed_q[i]
 		unsafe {
@@ -527,13 +528,21 @@ fn iou_notify_closed(mut env IouEnv) {
 			loop_fd:  -1
 			reactor:  unsafe { voidptr(env) }
 			register: core.reject_register
-			reason:   .closed
+			reason:   if note.cancelled {
+				core.WakeReason.cancelled
+			} else {
+				core.WakeReason.closed
+			}
 			conn_id:  note.conn_id
 		}
 		core.set_queue_buf_allowed(false)
 		call_wake(core.WakeFn(note.wake_fn), mut env.scratch, -1, false, note.sub_state,
 			env.state, mut el)
 		iou_drop_takeover()
+		if iou_serves(note.stranded, note.conn_id) {
+			mut conn := note.stranded
+			iou_cut(mut env, mut *conn, limits, active_conns)
+		}
 	}
 	env.worker.closed_q.clear()
 }

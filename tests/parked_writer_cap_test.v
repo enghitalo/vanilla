@@ -182,6 +182,13 @@ fn pw_handler(req []u8, mut out []u8, fd int, _state voidptr, mut el core.EventL
 			stdatomic.add_i64(&s.parked, 1)
 			return .done
 		}
+		`j` {
+			core.append_str(mut out, 'HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n')
+			if !core.queue_file(int(stdatomic.load_i64(&s.file)), 0, 30) {
+				return .close
+			}
+			return .done
+		}
 		`s` { cont = pw_step }
 		`b` { cont = pw_answer }
 		`r` {
@@ -470,13 +477,37 @@ fn test_uploads_of_a_client_that_reads() ! {
 	rig.stop()!
 }
 
-// The first upload has the worker read the rest of the file into the buffer,
-// which is more than the cap for the second one.
+// A burst of small files, which go out from the buffer, to a client that reads
+// only once it has sent all its requests: they hold it before they fill it up to
+// the cap, where it would be cut.
+fn test_a_burst_of_small_files_is_not_cut() ! {
+	$if tinyc {
+		return
+	}
+	mut file := pw_file()!
+	mut rig := pw_start('', false)!
+	count := 200_000 // 14 MB of answers, most of it their heads
+	reqs := 'GET /j HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(count).bytes()
+	want := count * ('HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\n'.len + 30)
+	for round in 0 .. 5 {
+		sender := spawn testkit.fd_write_all(rig.slow, reqs, 10_000)
+		time.sleep(1000 * time.millisecond) // the worker gets as far as it goes
+		got := pw_read(rig.slow, want)
+		assert got == want, 'round ${round}: cut after ${got} of ${want} bytes'
+		assert sender.wait()
+	}
+	rig.stop()!
+	file.close()
+}
+
+// They wait for the file, however little else waits: it is not read into the
+// buffer (#338).
 fn test_uploads_behind_a_file() ! {
 	mut file := pw_file()!
 	mut rig := pw_start('/file', false)!
 	sender := spawn pw_uploads(rig.slow, 3)
-	assert pw_until(&pw.steps, 1)
+	time.sleep(200 * time.millisecond)
+	assert stdatomic.load_i64(&pw.steps) == 0, 'an upload was answered ahead of the file'
 	want := 'HTTP/1.1 200 OK\r\nContent-Length: ${pw_big}\r\n\r\n'.len + pw_big + 3 * pw_answer_len
 	got := pw_read(rig.slow, want)
 	sent := sender.wait()

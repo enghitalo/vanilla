@@ -37,8 +37,8 @@ module core
 //     at once only if it waits for the same as the one before (vanilla#445). An
 //     error or a hang-up runs them all, up to one that waits on. A wait that
 //     is owed only its last call, or a request whose client left, keeps its
-//     turn and its interest. (The kqueue workers still watch the fd for what the
-//     last one asked for.)
+//     turn and its interest. (The kqueue and io_uring workers still watch the
+//     fd for what the last one asked for.)
 //
 // Whose the fd is, is as for a parked request. By default it is the wait's:
 // the continuation closes it when it is done with it, and the runtime closes
@@ -93,7 +93,7 @@ module core
 // The end of a wait does not call the ConnHandler: bytes that it left
 // unconsumed are given to it again when more come from the client.
 //
-// The epoll and kqueue workers have it. Elsewhere watch_fd_stream returns false.
+// The epoll, io_uring and kqueue workers have it. Elsewhere watch_fd_stream returns false.
 
 // StreamWatch is what watch_fd_stream may be told besides.
 @[params]
