@@ -718,15 +718,18 @@ fn park_write(epoll_fd int, fd int, limits core.Limits, mut st PlainState, mut c
 // that reads slowly but all the time never lets it come to that: a response
 // that goes on would keep all it ever wrote (#479). Run where a flush stops at
 // a full socket, past core.max_pending_write_bytes and with at least as much
-// sent as waits. So the buffer stops growing at that cap or, if more waits, at
-// twice what waits, and the moves copy no more bytes than were sent. A response
-// that is complete pays for them too: a pipelined request may still add to it.
+// sent as waits. So the buffer stops growing at that cap, and the moves copy no
+// more bytes than were sent. With more than the cap waiting there is no move,
+// which would hold the worker for long (72 ms for 261 MB): such a buffer grows
+// little further, because whoever adds to it is cut (pending_own,
+// cut_slow_reader) or waits (start_body_drain).
 // A write that TLS has to retry may come from another address: Mbed TLS holds
 // the record, and only the length counts (tls_send).
 @[inline]
 fn drop_sent(mut cs ConnState) {
-	if cs.write_buf.len > core.max_pending_write_bytes
-		&& cs.write_off >= cs.write_buf.len - cs.write_off {
+	unsent := cs.write_buf.len - cs.write_off
+	if cs.write_buf.len > core.max_pending_write_bytes && cs.write_off >= unsent
+		&& unsent <= core.max_pending_write_bytes {
 		move_unsent(mut cs)
 	}
 }
@@ -802,8 +805,9 @@ fn materialise_file(mut cs ConnState) bool {
 
 // send_file_first sends what the connection owes ahead of a file region an
 // earlier request queued, and the file, before anything else is appended: a
-// 100 Continue (serve_conn), or on a TLS connection the next pipelined
-// request (drain_requests). The region keeps sendfile(2), where
+// 100 Continue (serve_conn), an upload's answer behind too much that waits
+// (start_body_drain), or on a TLS connection the next pipelined request
+// (drain_requests). The region keeps sendfile(2), where
 // materialise_file would read all of it into write_buf. Returns 1 when all of
 // it went out, -1 when the connection was closed or is now closing (the file
 // came up short: what it had goes out, then the close), and 0 when the
