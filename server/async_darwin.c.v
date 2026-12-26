@@ -1081,7 +1081,6 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 		return 0
 	}
 	content_length := total - head_len
-	timed := cs.write_deadline != 0 // the client already did not read
 	// A client that uploads and does not read would pile up an answer per upload
 	// (#506). With a file region, or more than the pending-write cap, still to go
 	// out, the upload waits for all of it, unread and unanswered. The client is
@@ -1136,13 +1135,6 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 	if cs.body_drain <= 0 {
 		cs.body_drain = 0
 		cs.sent_100 = false // the whole body was buffered: complete
-	} else if !timed && cs.write_deadline != 0 {
-		// out_first has just tried to send. What it left waits for the body now, not
-		// for the client; the flush after the body gives it a deadline again. An
-		// older deadline stays: a client that never reads would put it off with
-		// every upload.
-		cs.write_deadline = 0
-		w.parked--
 	}
 	unsafe {
 		cs.read_buf.len = 0
@@ -1272,6 +1264,13 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 	cs.write_armed = false // one-shot: it is gone
 	if cs.body_drain > 0 {
 		// Drain-then-respond gate: never emit a held head-response mid-body.
+		// There is room, so the client reads, and what is still to go out waits
+		// for the body, not for the client: no write deadline until the flush
+		// behind the body. A client that reads nothing keeps the one it has.
+		if cs.write_deadline != 0 {
+			cs.write_deadline = 0
+			w.parked--
+		}
 		return
 	}
 	if cs.write_off < cs.write_buf.len || cs.file_remaining > 0 {

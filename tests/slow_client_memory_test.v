@@ -411,11 +411,45 @@ fn test_an_upload_does_not_wait_for_ever() ! {
 	}
 }
 
-// Nor does an upload give a client that reads nothing more time: one after the
-// other, or one whose body stops.
+// The same when the answer had begun to go out, and waited for its client, before
+// the upload came: the client reads, so it is the body that it waits for now.
+fn test_nor_the_answer_that_had_begun_to_go_out() ! {
+	mut r := sc_start(4 * sc_mib, server.Limits{ write_timeout_ms: 1000 })!
+	mut upload := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${sc_body_len}\r\n\r\n'.bytes()
+	upload << []u8{len: sc_body_len}
+	assert testkit.fd_write_all(r.fd, sc_get.bytes(), 5000)
+	for i := 0; stdatomic.load_i64(&sc.served) == 0 && i < 5000; i++ {
+		time.sleep(time.millisecond)
+	}
+	time.sleep(100 * time.millisecond) // the sockets are full
+	assert testkit.fd_write_all(r.fd, upload[..64 * 1024], 5000)
+	time.sleep(100 * time.millisecond)
+	sender := spawn fn [r, upload] () bool {
+		time.sleep(2500 * time.millisecond)
+		return testkit.fd_write_all(r.fd, upload[64 * 1024..], 5000)
+	}()
+	mut got := []u8{len: sc_answer(0, 4 * sc_mib).len}
+	for n in 0 .. 2 {
+		read := sc_read(r.fd, mut got)
+		assert read == got.len, 'cut in answer ${n}, after ${read} of ${got.len} bytes'
+		same := got == sc_answer(n, 4 * sc_mib)
+		assert same, 'answer ${n} is not what was sent'
+	}
+	sent := sender.wait()
+	assert sent
+	transport.close_fd(r.fd)
+	r.h.stop()
+}
+
+// Uploads do not keep a client that reads nothing: not one after the other, and
+// not one whose body stops. That one is Limits.read_timeout_ms's, as any upload is:
+// where macOS makes the socket's buffer larger meanwhile, there is room.
 fn test_an_upload_does_not_put_the_write_deadline_off() ! {
 	for stalls in [false, true] {
-		mut r := sc_start(4 * sc_mib, server.Limits{ write_timeout_ms: 1000 })!
+		mut r := sc_start(4 * sc_mib, server.Limits{
+			write_timeout_ms: 1000
+			read_timeout_ms:  if stalls { 1500 } else { 0 }
+		})!
 		assert testkit.fd_write_all(r.fd, sc_get.bytes(), 5000)
 		assert sc_settled() == 1
 		mut s := unsafe { sc }
