@@ -362,15 +362,16 @@ pub fn (mut c ServerConn) end_stalled(mut out []u8) int {
 		}
 		mut left := c.body_wait
 		if !c.above_bound || c.goes_on == id {
-			// Later than now: its turn came in this very walk.
-			passed := if s.body_at < now { now - s.body_at } else { u64(0) }
-			if passed >= c.body_wait {
+			passed := i64(now - s.body_at) // below 0: its turn came in this very walk
+			if passed >= i64(c.body_wait) {
 				write_rst_stream(mut out, id, .cancel)
 				s.rejected = true
 				c.answered(mut out, mut s) // the next upload's turn
 				continue
 			}
-			left -= passed
+			if passed > 0 {
+				left -= u64(passed)
+			}
 		}
 		if next == 0 || left < next {
 			next = left
