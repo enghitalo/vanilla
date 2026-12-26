@@ -410,3 +410,60 @@ fn test_an_upload_does_not_wait_for_ever() ! {
 		r.h.stop()
 	}
 }
+
+// Nor does an upload give a client that reads nothing more time: one after the
+// other, or one whose body stops.
+fn test_an_upload_does_not_put_the_write_deadline_off() ! {
+	for stalls in [false, true] {
+		mut r := sc_start(4 * sc_mib, server.Limits{ write_timeout_ms: 1000 })!
+		assert testkit.fd_write_all(r.fd, sc_get.bytes(), 5000)
+		assert sc_settled() == 1
+		mut s := unsafe { sc }
+		s.len = 10 // so the uploads are not held
+		mut upload := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${sc_body_len}\r\n\r\n'.bytes()
+		upload << []u8{len: if stalls { 300_000 } else { sc_body_len }}
+		for i := 0; i < 10 && r.open() == 1; i++ {
+			if i == 0 || !stalls {
+				testkit.fd_write_all(r.fd, upload, 500)
+			}
+			time.sleep(400 * time.millisecond)
+		}
+		open := r.open()
+		transport.close_fd(r.fd)
+		r.h.stop()
+		assert open == 0, 'stalls ${stalls}: still open, with ${stdatomic.load_i64(&s.served)} answered'
+	}
+}
+
+// drain() waits for the handler of a request that a file had held.
+fn test_the_drain_sees_a_request_that_waited() ! {
+	path := os.join_path(os.vtmp_dir(), 'slow_client_drain_${os.getpid()}')
+	os.write_file_array(path, []u8{len: sc_file_len})!
+	mut f := os.open(path)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut s := unsafe { sc }
+	s.file = f.fd
+	mut r := sc_start(100, server.Limits{})!
+	assert testkit.fd_write_all(r.fd, 'GET /file HTTP/1.1\r\nHost: x\r\n\r\nGET /nap HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(),
+		5000)
+	mut got := []u8{len: 'HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n'.len + sc_file_len}
+	assert sc_read(r.fd, mut got) == got.len
+	for i := 0; stdatomic.load_i64(&s.nap) == 0 && i < 5000; i++ {
+		time.sleep(time.millisecond)
+	}
+	srv := r.h.server_ref()
+	drain := spawn fn [srv] () i64 {
+		sw := time.new_stopwatch()
+		srv.drain(4000)
+		return sw.elapsed().milliseconds()
+	}()
+	time.sleep(500 * time.millisecond)
+	stdatomic.store_i64(&s.nap, 0)
+	ms := drain.wait()
+	transport.close_fd(r.fd)
+	r.h.stop()
+	assert ms >= 450, 'the drain ended after ${ms} ms, with the handler still running'
+}

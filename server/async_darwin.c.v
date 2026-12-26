@@ -1081,6 +1081,7 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 		return 0
 	}
 	content_length := total - head_len
+	timed := cs.write_deadline != 0 // the client already did not read
 	// A client that uploads and does not read would pile up an answer per upload
 	// (#506). With a file region, or more than the pending-write cap, still to go
 	// out, the upload waits for all of it, unread and unanswered. The client is
@@ -1135,9 +1136,11 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 	if cs.body_drain <= 0 {
 		cs.body_drain = 0
 		cs.sent_100 = false // the whole body was buffered: complete
-	} else if cs.write_deadline != 0 {
-		// What is still to go out waits for the body now, not for the client. The
-		// flush that follows gives it a deadline again.
+	} else if !timed && cs.write_deadline != 0 {
+		// out_first has just tried to send. What it left waits for the body now, not
+		// for the client; the flush after the body gives it a deadline again. An
+		// older deadline stays: a client that never reads would put it off with
+		// every upload.
 		cs.write_deadline = 0
 		w.parked--
 	}
@@ -1290,11 +1293,13 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 		// if the client had spoken. No event reports bytes already read.
 		cs.held = false
 		w.read_filter(fd, mut cs, true)
+		stdatomic.add_i64(&w.inflight.n, 1) // for the drain, as in serve
 		if w.dispatch(fd, mut cs) && cs.awaiting_fd < 0 {
 			w.serve(fd, mut cs, failed)
 		} else if !cs.held {
 			w.end_burst(fd, mut cs)
 		}
+		stdatomic.add_i64(&w.inflight.n, -1)
 		return
 	}
 	if cs.awaiting_fd >= 0 {
