@@ -32,6 +32,9 @@
 //   * a client that dies in the middle of something it was sending (its last
 //     bytes and a bare FIN arrive together) is noticed, with no timeout set,
 //     and leaves nothing for Server.drain() to wait for;
+//   * a client that is always some MiB behind gets every byte, in order: the
+//     worker moves what waits in its write buffer (vanilla#479) while Mbed TLS
+//     holds a record that has to be retried;
 //   * event_loop.conn_id (vanilla#350): one id per connection, in its
 //     requests and their continuations, and another for the next one.
 // Each case runs over userspace Mbed TLS (set_ktls(false)) and, when the
@@ -99,6 +102,8 @@ const ta_close_len = 512 * 1024
 const ta_close_head = 'HTTP/1.1 200 OK\r\nContent-Length: 524288\r\nConnection: close\r\n\r\n'
 // The answer to `wait` (ta_lines).
 const ta_woke_len = 40_000
+// The answer to `more` (ta_lines).
+const ta_more_len = 1 << 20
 // An upload large enough to be streamed (backend_epoll's sm_stream_body_above
 // is 1 MiB) rather than buffered.
 const ta_upload_len = 3 * 1024 * 1024
@@ -137,6 +142,7 @@ mut:
 	resumes  i64 // continuation runs of GET /park
 	timeouts i64 // continuation runs of GET /hang with event_loop.timed_out()
 	closed   i64 // .closed notifications of push subscriptions
+	more     i64 // bytes that `more` lines were answered with
 	mu       &sync.Mutex = sync.new_mutex()
 	handle   core.ConnHandle // the latest subscription, for the test to post to
 }
@@ -462,7 +468,8 @@ fn ta_hang_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 
 // ta_lines is the taken-over protocol: `ping` -> `pong`, `close` closes,
 // `wait` waits on a pipe that the test writes (ta.wait_w) without parking the
-// connection, anything else is echoed.
+// connection, `more` gets the next ta_more_len bytes of a pattern, anything
+// else is echoed.
 fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker_state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
 	mut consumed := 0
 	for {
@@ -487,6 +494,13 @@ fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 			stdatomic.store_i64(&s.wait_w, i64(fds[1]))
 			ok := event_loop.watch_fd_stream(int(fds[0]), .readable, ta_stream_done, voidptr(ta))
 			core.append_str(mut out, if ok { 'waiting\n' } else { 'refused\n' })
+		} else if line.len == 4 && ta_prefix(line, 'more') {
+			small := 64 * 1024 // what waits does so in the write buffer
+			C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &small, 4)
+			mut s := unsafe { ta }
+			at := int(stdatomic.load_i64(&s.more))
+			out << []u8{len: ta_more_len, init: u8((at + index) % 251)}
+			stdatomic.store_i64(&s.more, i64(at + ta_more_len))
 		} else {
 			core.append_str(mut out, 'echo:')
 			unsafe { out.push_many(line.data, line.len) }
@@ -1367,6 +1381,37 @@ fn check_tls_large_upload_and_expect_100(backend server.IOBackend) ! {
 	}
 }
 
+// The client is always 7 MiB behind, less than the cap: the write buffer is
+// never empty, and the socket is full in the middle of a record.
+fn check_tls_slow_reader_gets_every_byte(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut s := unsafe { ta }
+		stdatomic.store_i64(&s.more, 0)
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_slow_dial(h.port())!
+		c.write_string('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+		greeting := ta_101 + 'sub\n'
+		assert ta_read_n(mut c, greeting.len) == greeting
+		for _ in 0 .. 6 {
+			c.write_string('more\n')!
+		}
+		mut buf := []u8{len: 64 * 1024}
+		mut got := 0
+		for step in 1 .. 41 {
+			c.write_string('more\n')!
+			for got < step * ta_more_len {
+				n := c.read(mut buf) or { 0 }
+				assert n > 0, 'ktls=${ktls}: cut after ${got} bytes'
+				same := buf[..n] == []u8{len: n, init: u8((got + index) % 251)}
+				assert same, 'ktls=${ktls}: not the bytes at ${got}'
+				got += n
+			}
+		}
+		c.shutdown() or {}
+		h.stop()
+	}
+}
+
 // ta_ids reads until `n` id reports (`#`-terminated) arrived, or the
 // connection ends, and returns the ids and the fds in them, in order.
 fn ta_ids(mut c openssl.SSLConn, n int) ([]u64, []u64, string) {
@@ -1629,6 +1674,12 @@ fn test_epoll_tls_dead_client_is_noticed() ! {
 fn test_epoll_tls_close_sends_everything() ! {
 	$if linux {
 		check_tls_close_sends_everything(.epoll)!
+	}
+}
+
+fn test_epoll_tls_slow_reader_gets_every_byte() ! {
+	$if linux {
+		check_tls_slow_reader_gets_every_byte(.epoll)!
 	}
 }
 
