@@ -24,7 +24,7 @@ per-request allocation.
 | Platform | Backend | Accept model | Notes |
 |---|---|---|---|
 | Linux | `.epoll` *(default)* | one central acceptor → round-robins fds to per-worker epolls | `.suspend` watches, park deadlines, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, `on_worker_stop`, TLS |
-| Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (`IORING_OP_POLL_ADD`), park deadlines, connection takeover (not server push), `make_state`, `on_worker_start`, `on_worker_stop` |
+| Linux | `.io_uring` | per-worker `SO_REUSEPORT` listener + multishot accept (kernel 5.19+) | `.suspend` watches (`IORING_OP_POLL_ADD`), park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, `on_worker_stop` |
 | macOS | kqueue | one central acceptor → round-robins fds to per-worker kqueues | `.suspend` watches, park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, `on_worker_stop`, limits + timeouts, TLS, `core.queue_file` (`sendfile(2)`, plain HTTP) |
 | Windows | IOCP | one central acceptor → round-robins fds to per-worker IOCP ports | `.suspend` watches (sockets only), park deadlines, connection takeover, server push (subscriptions, mailbox), `make_state`, `on_worker_start`, `on_worker_stop`, limits + timeouts, TLS, `core.queue_file` (read a piece at a time) |
 | any POSIX | `.poll` *(`-d vanilla_poll`)* | every worker polls the ONE shared listener (no SO_REUSEPORT assumed) | the QNX/VxWorks portability floor (`backend_poll/`): same request semantics, O(nfds), `.done`/`.close` only, `make_state`, `on_worker_stop`, never a default |
@@ -84,8 +84,8 @@ per-request allocation.
   slot; a post never blocks and reports `.full` / `.too_big` / `.ok`); past
   `push_watermark_bytes` (default 1 MiB) pending, a subscriber is closed. A
   subscription does not park the connection and does not hold
-  `shutdown(grace)`. The epoll, kqueue and IOCP workers (plain HTTP and HTTPS):
-  elsewhere `subscribe` returns a nil handle and posts report
+  `shutdown(grace)`. The epoll, kqueue and IOCP workers (plain HTTP and HTTPS)
+  and io_uring: elsewhere `subscribe` returns a nil handle and posts report
   `.unsupported`. See
   `examples/websocket_chat`, `examples/sse` (a stream with no frames to read:
   a drain-only takeover plus a subscription), `examples/async_sse` (a timer

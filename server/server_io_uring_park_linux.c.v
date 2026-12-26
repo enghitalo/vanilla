@@ -7,7 +7,8 @@ module server
 //
 // Deadlines are a binary min-heap per worker (io_uring.Worker.timers), one
 // entry per parked connection that has one, with its index in the connection
-// (Connection.park_timer): arming and cancelling are O(log n), the earliest
+// (Connection.park_timer), and one per wake_after timer (Connection.wake_timer):
+// arming and cancelling are O(log n), the earliest
 // bounds the wait for completions, and a worker with none armed pays one
 // length check per batch. They are not timers of the ring's: a timer per park
 // would be two more requests to the kernel for each.
@@ -112,14 +113,18 @@ fn iou_timer_down(mut w io_uring.Worker, start int, t io_uring.ParkTimer) {
 }
 
 // iou_timer_set stores t at slot i and tells its owner where it is: the one
-// place that knows where an owner keeps its index. Every armed entry's
-// connection is parked: iou_unpark, which a release goes through too, takes
-// the entry out.
+// place that knows where an owner keeps its index. The connection of an armed park
+// entry is parked, and that of a wake_after timer subscribed: iou_unpark and
+// iou_queue_closed, which a release goes through too, take the entries out.
 @[direct_array_access; inline]
 fn iou_timer_set(mut w io_uring.Worker, i int, t io_uring.ParkTimer) {
 	w.timers[i] = t
 	mut conn := t.conn
-	conn.park_timer = i
+	if t.wake {
+		conn.wake_timer = i
+	} else {
+		conn.park_timer = i
+	}
 }
 
 // iou_park_wait_ns is how long the worker may block before the earliest park
@@ -131,14 +136,19 @@ fn iou_park_wait_ns(w &io_uring.Worker) u64 {
 	return if at > now { at - now } else { u64(0) }
 }
 
-// iou_fire_timers times out every park whose deadline is due,
-// earliest first. What they re-arm is due later, so the loop ends.
+// iou_fire_timers acts on every deadline that had passed at `now`, earliest
+// first: a park's, or a wake_after timer's. What they re-arm is due later, so
+// the loop ends.
 @[direct_array_access; noinline]
-fn iou_fire_timers(mut env IouEnv, limits Limits, active_conns &core.Counter) {
-	now := time.sys_mono_now()
+fn iou_fire_timers(mut env IouEnv, now u64, limits Limits, active_conns &core.Counter) {
 	for env.worker.timers.len > 0 && env.worker.timers[0].at <= now
 		&& stdatomic.load_i64(&env.life.stop.n) >= 0 {
 		mut conn := env.worker.timers[0].conn
+		if env.worker.timers[0].wake {
+			iou_cancel_wake_timer(mut env.worker, mut *conn)
+			iou_deliver_wake(mut env, mut *conn, .timeout, unsafe { nil }, limits, active_conns)
+			continue
+		}
 		iou_on_park_timeout(mut env, mut *conn, limits, active_conns)
 	}
 }

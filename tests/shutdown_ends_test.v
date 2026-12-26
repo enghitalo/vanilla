@@ -34,10 +34,9 @@
 //     and run() returns; run() returns after a drain() too;
 //   * a listener that dies with no drain() or shutdown() ends the server (not
 //     macOS, where shutdown(2) does nothing to a listener).
-// Each on the platform's default backend and, on Linux, on io_uring, but for
-// what needs a subscription; and with `-d vanilla_poll` on the poll reactor,
-// but for what needs a watch. There a client in the middle of an upload stands
-// in for the parked one.
+// Each on the platform's default backend and, on Linux, on io_uring; and with
+// `-d vanilla_poll` on the poll reactor, but for what needs a watch. There a
+// client in the middle of an upload stands in for the parked one.
 // Hand-rolled where the test owns the lifecycle (VTEST.md): the clients stay
 // connected while the test, or a second thread, ends the server.
 import os
@@ -155,7 +154,7 @@ fn se_config(st &SeState, backend server.IOBackend) server.ServerConfig {
 		limits:             se_limits
 		workers:            se_workers
 		handler:            se_handler
-		push_mailbox_slots: if backend == se_default { 8 } else { 0 }
+		push_mailbox_slots: 8
 		make_state:         make_state
 		on_worker_start:    fn (state voidptr, mut el core.EventLoop) {
 			w := unsafe { &SeWorker(state) }
@@ -351,14 +350,13 @@ fn se_wait(n &i64, want i64) bool {
 
 // se_clients connects two clients of each kind (one per worker: the acceptor
 // deals them out in turn; on io_uring the kernel does, by hash): idle, silent,
-// parked for good and, on the default backend, subscribed. On poll, where a
-// worker takes what it gets: idle, silent, uploading.
+// parked for good, and subscribed. On poll, where a worker takes what it gets:
+// idle, silent, uploading.
 fn se_clients(h &vtest.Harness, st &SeState, backend server.IOBackend) ![]int {
-	mut paths := ['/', '', '/park']
-	if !se_watches(backend) {
-		paths = ['/', '', '']
-	} else if backend == se_default {
-		paths << '/subscribe'
+	paths := if se_watches(backend) {
+		['/', '', '/park', '/subscribe']
+	} else {
+		['/', '', '']
 	}
 	mut fds := []int{}
 	for path in paths {
@@ -400,7 +398,7 @@ fn se_check_shutdown_ends_everything(backend server.IOBackend) ! {
 	ticks := stdatomic.load_i64(&st.ticks)
 	assert stdatomic.load_i64(&st.states) == se_workers
 	assert stdatomic.load_i64(&st.stops) == se_workers
-	subscribed := if backend == se_default { se_workers } else { 0 }
+	subscribed := if se_watches(backend) { se_workers } else { 0 }
 	assert stdatomic.load_i64(&st.shutdown) == subscribed
 	assert stdatomic.load_i64(&st.closed) == subscribed
 	assert stdatomic.load_i64(&st.late) == 0
@@ -783,10 +781,17 @@ fn test_a_batch_of_posts_is_cut() ! {
 	$if tinyc {
 		return // no server push under tcc (core/takeover_slot.h)
 	}
+	for backend in se_watch_lanes()! {
+		se_check_a_batch_of_posts_is_cut(backend)!
+	}
+}
+
+fn se_check_a_batch_of_posts_is_cut(backend server.IOBackend) ! {
 	mut st := &SeState{
 		hold: 1
 	}
 	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing:    backend
 		workers:            1
 		handler:            se_handler
 		push_mailbox_slots: 128
@@ -819,10 +824,17 @@ fn test_a_batch_of_flushed_is_cut() ! {
 	$if tinyc {
 		return // no server push under tcc (core/takeover_slot.h)
 	}
+	for backend in se_watch_lanes()! {
+		se_check_a_batch_of_flushed_is_cut(backend)!
+	}
+}
+
+fn se_check_a_batch_of_flushed_is_cut(backend server.IOBackend) ! {
 	mut st := &SeState{
 		hold: 1
 	}
 	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing:    backend
 		workers:            1
 		handler:            se_handler
 		push_mailbox_slots: 8
@@ -908,9 +920,15 @@ fn test_a_post_after_the_end_writes_nothing() ! {
 		eprintln('[test] no server push under tcc; skipping') // core/takeover_slot.h
 		return
 	}
+	for backend in se_watch_lanes()! {
+		se_check_a_post_after_the_end_writes_nothing(backend)!
+	}
+}
+
+fn se_check_a_post_after_the_end_writes_nothing(backend server.IOBackend) ! {
 	for _ in 0 .. 10 {
 		mut st := &SeState{}
-		mut h := vtest.start(se_config(st, se_default))!
+		mut h := vtest.start(se_config(st, backend))!
 		sub := se_client(h, '/subscribe-keep')!
 		assert se_wait(&st.entered, 1)
 		poster := spawn fn [mut st] () {
@@ -939,7 +957,7 @@ fn test_a_post_after_the_end_writes_nothing() ! {
 			}
 			C.close(fd)
 		}
-		assert wrote == 0, 'a post wrote to a fd that is no longer the server`s'
+		assert wrote == 0, '${backend}: a post wrote to a fd that is no longer the server`s'
 		assert stdatomic.load_i64(&st.closed) == 1
 	}
 }

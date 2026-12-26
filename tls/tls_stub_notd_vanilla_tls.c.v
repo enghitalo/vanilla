@@ -33,16 +33,17 @@ pub fn new_self_signed(opts SelfSignedOpts) !&Config {
 }
 
 // new_from_pem builds a server config from a PEM certificate (chain) and its
-// PEM private key, copying both. Errors when either does not parse; a key
-// that does not match the certificate is not detected (#284). The stub
+// PEM private key, copying both. Errors when either does not parse, and when the
+// key is not the certificate's (the first one's, in a chain). The stub
 // errors: built without `-d vanilla_tls`.
 pub fn new_from_pem(cert []u8, key []u8) !&Config {
 	return error(not_built)
 }
 
 // set_alpn replaces the advertised ALPN list (default_alpn until then),
-// comma-separated in preference order: at most 63 bytes and 4 protocols
-// (#297). Not atomic: call it before serving. The stub errors: built without
+// comma-separated in preference order. At most 63 bytes and 4 protocols: past
+// either, and with an empty name, it errors and the list stays as it was. Not
+// atomic: call it before serving. The stub errors: built without
 // `-d vanilla_tls`.
 pub fn (c &Config) set_alpn(protos string) ! {
 	return error(not_built)

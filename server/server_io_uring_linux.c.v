@@ -128,6 +128,12 @@ fn iou_release(worker &io_uring.Worker, mut conn io_uring.Connection, active_con
 	if conn.hangup_armed {
 		iou_disarm_hangup(worker, mut conn)
 	}
+	if conn.out_counted {
+		iou_uncount_output(worker, mut conn)
+	}
+	if conn.wake_fn != unsafe { nil } {
+		iou_queue_closed(worker, mut conn)
+	}
 	io_uring.pool_release_from_ptr(worker, mut conn)
 }
 
@@ -659,6 +665,9 @@ fn dispatch_io_uring_cqe(worker &io_uring.Worker, cqe &io_uring.Cqe, mut env Iou
 		io_uring.op_hangup {
 			handle_io_uring_hangup(cqe, mut env, limits, active_conns)
 		}
+		io_uring.op_mailbox {
+			iou_on_mailbox_wake(mut env, limits, active_conns)
+		}
 		io_uring.op_accept_resume {
 			iou_resume_accept(mut env)
 		}
@@ -772,6 +781,7 @@ fn io_uring_worker_main(listener int, cpu_id int, ring_cap u32, charged bool, ha
 		life:    unsafe { life }
 	}
 
+	env.iou_init_push(cpu_id)
 	if on_worker_start != unsafe { nil } {
 		iou_start_background(on_worker_start, mut env)
 	}
@@ -852,11 +862,19 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 		// live.
 		// An armed park deadline bounds the wait likewise.
 		scanning := sweep_on && worker.free_top < worker.conns.len
-		ret := if scanning || worker.timers.len > 0 {
+		ret := if env.pushing && iou_push_turn(mut env, limits, active_conns) {
+			iou_timed_wait(worker, mut ts, 0) // a post is there: submit, and take what is ready
+		} else if scanning || worker.timers.len > 0 {
 			iou_timed_wait(worker, mut ts, if scanning { wait_ns } else { max_u64 })
 		} else {
 			io_uring.submit_and_wait(&worker.ring, 1)
 		}
+		if env.pushing {
+			env.iou_push_woken()
+		}
+		// Read before the batch: a deadline that passes while it runs is acted on
+		// after the next wait, behind the bytes that came before it and may move it.
+		woke := if worker.timers.len > 0 { time.sys_mono_now() } else { u64(0) }
 		if ret < 0 {
 			if ret == -C.EINTR || ret == -C.ETIME {
 				// EINTR: retry. ETIME: no completion this interval — fall through
@@ -903,8 +921,8 @@ fn io_uring_worker_loop(worker &io_uring.Worker, mut env IouEnv, limits Limits, 
 		}
 		// Then the parks whose deadline has passed: a fd that became ready in
 		// this batch came first.
-		if worker.timers.len > 0 {
-			iou_fire_timers(mut env, limits, active_conns)
+		if woke > 0 && worker.timers.len > 0 {
+			iou_fire_timers(mut env, woke, limits, active_conns)
 		}
 		// Re-queue watch polls that hit a momentarily-full SQ during the drain —
 		// the submit at the top of the next iteration flushes them. A park is

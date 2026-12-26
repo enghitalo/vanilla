@@ -93,7 +93,9 @@ pub fn new_self_signed(opts SelfSignedOpts) !&Config {
 				return error('vtls: cannot read ${cert_path}: ${err}')
 			}
 			key := os.read_bytes(key_path) or { return error('vtls: cannot read ${key_path}: ${err}') }
-			return new_from_pem(cert, key)
+			return new_from_pem(cert, key) or {
+				return error('${err.msg()} (${cert_path}, ${key_path})')
+			}
 		}
 	}
 	if opts.sans.len == 0 {
@@ -155,8 +157,8 @@ fn persist_identity(cfg &Config, dir string) ! {
 // new_from_pem builds a server config from a PEM certificate (chain) and its
 // PEM private key, e.g. os.read_bytes of the files a CA issued. It copies
 // both (the inputs may be freed) and advertises default_alpn. Errors when
-// either does not parse. It does not check that the key matches the
-// certificate: a mismatched pair starts, then every handshake fails (#284).
+// either does not parse, and when the key is not the certificate's (the first
+// one's, in a chain).
 pub fn new_from_pem(cert []u8, key []u8) !&Config {
 	initialize()!
 	ctx := C.vtls_ctx_new()
@@ -173,8 +175,12 @@ pub fn new_from_pem(cert []u8, key []u8) !&Config {
 	if k.len == 0 || k[k.len - 1] != 0 {
 		k << 0
 	}
-	if C.vtls_use_pem(ctx, c.data, u64(c.len), k.data, u64(k.len)) != 0 {
+	rc := C.vtls_use_pem(ctx, c.data, u64(c.len), k.data, u64(k.len))
+	if rc != 0 {
 		C.vtls_ctx_free(ctx)
+		if rc == C.VTLS_KEY_MISMATCH {
+			return error('vtls: the private key does not match the certificate')
+		}
 		return error('vtls: failed to parse PEM cert/key')
 	}
 	if C.vtls_setup(ctx) != 0 {
@@ -192,9 +198,9 @@ pub fn new_from_pem(cert []u8, key []u8) !&Config {
 
 // set_alpn overrides the advertised ALPN list (comma-separated, preference
 // order — e.g. 'h2,http/1.1'). Defaults to `http/1.1`. Only advertise protocols
-// the server can actually serve. At most 63 bytes, which errors past it, and 4
-// protocols: a 5th and later are merged into the 4th, with no error (#297).
-// Not atomic: call it before accepting connections.
+// the server can actually serve. At most 63 bytes and 4 protocols: past either,
+// and with an empty name, it errors and the list stays as it was. Not atomic:
+// call it before accepting connections.
 pub fn (c &Config) set_alpn(protos string) ! {
 	if C.vtls_set_alpn(c.ctx, &char(protos.str)) != 0 {
 		return error('vtls: failed to set ALPN to "${protos}"')

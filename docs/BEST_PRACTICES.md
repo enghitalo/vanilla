@@ -329,8 +329,12 @@ transaction back), another query or upstream call whose answer nobody will
 read. The draining run may also step to another fd like any continuation:
 a `watch_fd_persistent` fd runs it the same way when ready, orphaned too.
 After a `watch_fd` step (a backoff timer), the runtime closes that fd once
-the run returns and the run is never resumed: release the pool slot before
-such a step (an orphaned run need not take it). Nor is a run resumed after
+the run returns and the run is never resumed. So an orphaned run should not
+open a fd for such a step: check `event_loop.orphaned()` first, and release
+the pool slot. Besides being of no use, that fd leaks once in a while: the
+runtime never closes a number that may be somebody else's, and the new fd can
+have got such a one (the departed client's, if another thread closed it during
+the run). Nor is a run resumed after
 a watch the runtime refuses, such as a `watch_fd` on the departed client's
 fd number. A `watch_fd_persistent` on that number is refused only while the
 runtime holds the number for the run or it is a connection of this worker;
