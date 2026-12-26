@@ -255,6 +255,124 @@ fn test_rearm_keeps_the_place() {
 	assert unsafe { qt_wait(mut w) != nil }
 }
 
+// The fd's one poll is for what its head waits for (vanilla#445): a waiter
+// behind it records its interest, and the poll stays as it is until its turn.
+fn test_only_the_head_decides_the_interest() {
+	mut w := qt_worker()
+	r, _ := qt_pipe()
+	mut a := qt_loop(w, qt_c0)
+	a.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(1)))
+	poll := voidptr(qt_at(w, r).poll)
+	mut b := qt_loop(w, qt_c1)
+	b.watch_fd_persistent(r, .writable, qt_cont, voidptr(u64(2)))
+	mut c := qt_loop(w, qt_c2)
+	c.watch_fd_persistent(r, .writable, qt_cont, voidptr(u64(3)))
+	c.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(3))) // again, for something else
+	assert qt_queue(w, r) == [qt_c1, qt_c2]
+	assert voidptr(qt_at(w, r).poll) == poll && !qt_at(w, r).writable
+	assert qt_at(w, r).queue[0].writable && !qt_at(w, r).queue[1].writable
+	// The head, again: the poll is for what it waits for now.
+	a.watch_fd_persistent(r, .writable, qt_cont, voidptr(u64(1)))
+	assert qt_at(w, r).writable && voidptr(qt_at(w, r).poll) != poll
+	a.watch_fd_persistent(r, .readable, qt_cont, voidptr(u64(1)))
+	assert unsafe { qt_wait(mut w) == nil }, 'the fd is not polled for what its head waits for'
+	// The head goes with its poll in the kernel: that one was for what it
+	// waited for, and the next one waits for something else.
+	w.next_head(r)
+	assert qt_at(w, r).client_fd == qt_c1 && qt_at(w, r).writable && qt_at(w, r).armed()
+	op := unsafe { qt_wait(mut w) }
+	assert unsafe { op != nil } && op.poll.events & iocp.afd_send != 0
+}
+
+// A clientless watch on the socket of a client that is parked on that socket: the
+// head has no poll there (its connection's receive resumes it), so the watch
+// arms one, for what the head waits for.
+fn test_a_watch_behind_a_head_on_its_own_socket() {
+	mut w := qt_worker()
+	c := qt_conn(mut w, -1)
+	mut l := qt_loop(w, c)
+	l.watch_fd(c, .readable, qt_cont, voidptr(u64(1)))
+	assert !qt_at(w, c).armed()
+	mut bg := qt_loop(w, -1)
+	bg.watch_fd(c, .writable, qt_cont, voidptr(u64(2)))
+	assert bg.last_watched == c && qt_queue(w, c) == [win_watch_background]
+	assert qt_at(w, c).armed() && !qt_at(w, c).writable
+	w.next_head(c)
+	assert qt_at(w, c).client_fd == win_watch_background
+	op := unsafe { qt_wait(mut w) }
+	assert unsafe { op != nil } && op.poll.events & iocp.afd_send != 0
+}
+
+// A report runs the waiters it is for, in order, up to the first that waits
+// for something else: the fd is polled for that one, and it runs when that is
+// there. Here everything is, so each report comes at once.
+fn test_a_report_runs_those_it_is_for() {
+	qt_reset()
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	for i, interest in [core.WatchInterest.readable, .readable, .writable, .readable] {
+		client := [qt_c0, qt_c1, qt_c2, qt_c3][i]
+		mut l := qt_loop(w, client)
+		l.watch_fd_persistent(r, interest, qt_cont, voidptr(u64(i)))
+		w.drop_watch(r, client) // its client left: a tombstone keeps its interest
+	}
+	qt_send(wr)
+	qt_serve(mut w, r)
+	assert qt_runs.order == [0, 1]
+	assert qt_at(w, r).armed() && qt_at(w, r).writable
+	assert qt_queue(w, r) == [win_watch_orphaned]
+	assert w.drain_fd == -1
+	qt_serve(mut w, r)
+	assert qt_runs.order == [0, 1, 2]
+	assert qt_at(w, r).armed() && !qt_at(w, r).writable
+	qt_serve(mut w, r)
+	assert qt_runs.order == [0, 1, 2, 3]
+	assert qt_at(w, r).client_fd == win_watch_free && !qt_at(w, r).armed()
+}
+
+// A fd that failed is ready for all of them.
+fn test_a_failed_fd_runs_them_all() {
+	qt_reset()
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	for i, interest in [core.WatchInterest.readable, .writable, .readable] {
+		client := [qt_c0, qt_c1, qt_c2][i]
+		mut l := qt_loop(w, client)
+		l.watch_fd_persistent(r, interest, qt_cont, voidptr(u64(i)))
+		w.drop_watch(r, client)
+	}
+	C.close(wr)
+	qt_serve(mut w, r)
+	assert qt_runs.order == [0, 1, 2]
+	assert qt_at(w, r).client_fd == win_watch_free && !qt_at(w, r).armed()
+}
+
+// qt_closing is done, and closes the fd that others still wait on.
+fn qt_closing(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut r := unsafe { qt_runs }
+	r.order << int(u64(watch_payload))
+	C.close(ready_fd)
+	return .done
+}
+
+// Which the contract forbids: nothing can come for the next one, so it runs at
+// once, and finds out.
+fn test_the_next_head_of_a_closed_fd_runs() {
+	qt_reset()
+	mut w := qt_worker()
+	r, wr := qt_pipe()
+	mut a := qt_loop(w, qt_c0)
+	a.watch_fd_persistent(r, .readable, qt_closing, voidptr(u64(1)))
+	mut b := qt_loop(w, qt_c1)
+	b.watch_fd_persistent(r, .writable, qt_cont, voidptr(u64(2)))
+	w.drop_watch(r, qt_c0)
+	w.drop_watch(r, qt_c1)
+	qt_send(wr)
+	qt_serve(mut w, r)
+	assert qt_runs.order == [1, 2]
+	assert qt_at(w, r).client_fd == win_watch_free
+}
+
 // next_head: the waiter behind the head takes its place, in order, and the
 // last one leaves the fd free.
 fn test_next_head_promotes_in_order() {
@@ -797,7 +915,7 @@ fn test_join_while_the_event_is_pending() {
 		} else {
 			time.sleep(100 * time.millisecond) // it is in the port
 		}
-		// Interest and all: a poll that is over is not armed again for it.
+		// Interest and all: it is for its turn, and changes nothing here.
 		mut l := qt_loop(w, qt_c1)
 		l.watch_fd_persistent(r, .writable, qt_cont, voidptr(u64(1)))
 		assert l.last_watched == r
@@ -810,6 +928,8 @@ fn test_join_while_the_event_is_pending() {
 			assert unsafe { voidptr(qt_wait(mut w)) == voidptr(op) }
 		}
 		w.on_watch_event(mut op)
+		assert qt_runs.order == [0], 'taken off the port: ${taken}'
+		qt_serve(mut w, r) // there is room
 		assert qt_runs.order == [0, 1], 'taken off the port: ${taken}'
 	}
 }
@@ -917,14 +1037,21 @@ fn test_tombstone_run_watches() {
 	assert qt_queue(w, other) == [win_watch_orphaned]
 	assert qt_at(w, other).queue[0].udata == voidptr(u64(7))
 	assert qt_at(w, other).client_fd == qt_c2
-	// A repeat with the other interest moves the fd's one poll to it.
+	// A repeat with the other interest: for its turn, the poll is the head's.
 	other_poll := voidptr(qt_at(w, other).poll)
 	run.watch_fd_persistent(other, .writable, qt_other, voidptr(u64(8)))
 	assert run.last_watched == other && qt_queue(w, other) == [win_watch_orphaned]
-	assert qt_at(w, other).queue[0].udata == voidptr(u64(8))
-	assert qt_at(w, other).writable && voidptr(qt_at(w, other).poll) != other_poll
+	assert qt_at(w, other).queue[0].udata == voidptr(u64(8)) && qt_at(w, other).queue[0].writable
+	assert !qt_at(w, other).writable && voidptr(qt_at(w, other).poll) == other_poll
+	// One where nobody waits: it is the head, and its repeat moves the poll.
+	free, _ := qt_pipe()
+	w.orphan_step = -1
+	run.watch_fd_persistent(free, .readable, qt_other, voidptr(u64(9)))
+	run.watch_fd_persistent(free, .writable, qt_other, voidptr(u64(9)))
+	assert run.last_watched == free && qt_queue(w, free) == []
+	assert qt_at(w, free).writable
 	op := unsafe { qt_wait(mut w) } // a socket with room is writable at once
-	assert unsafe { op != nil } && op.fd == other && op.poll.events & iocp.afd_send != 0
+	assert unsafe { op != nil } && op.fd == free && op.poll.events & iocp.afd_send != 0
 	// A request-owned fd: not armed, not recorded, closed after the run.
 	timer, _ := qt_pipe()
 	run.watch_fd(timer, .readable, qt_other, unsafe { nil })

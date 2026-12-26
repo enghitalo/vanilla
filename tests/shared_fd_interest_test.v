@@ -1,4 +1,4 @@
-// vtest build: linux
+// vtest build: !macos
 // A caller-owned fd that several requests wait on, some to write and some to
 // read (vanilla#445). It is watched for what the first of them waits for; the
 // interest of one behind counts once its turn comes (core/stream_watch.v).
@@ -6,7 +6,8 @@
 // The fd is one end of a socket pair, the check has the other: a pooled
 // database connection. Every check runs twice: with requests that park, a
 // connection each, and with the waits of one taken-over connection
-// (watch_fd_stream), which share the engine's queue.
+// (watch_fd_stream), which share the engine's queue. The IOCP worker has no such
+// waits: there only the first. The kqueue workers do not follow the rule yet.
 //
 //   GET /wN, or the line `wN` — waits for .writable, then writes one byte there
 //   GET /rN, or the line `rN` — waits for .readable, then reads one byte there
@@ -32,8 +33,7 @@ import time
 import transport
 import vtest
 
-#include <poll.h>
-#include <unistd.h>
+#flag windows -I @VMODROOT/testkit/windows
 #include <fcntl.h>
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
@@ -42,11 +42,12 @@ fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.pipe(fds &i32) int
 fn C.close(fd int) int
 fn C.fcntl(fd int, cmd int, arg int) int
-fn C.vanilla_poll(fds voidptr, nfds u64, timeout int) int
 fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
 
 const sf_max = 10
+const sf_backend = unsafe { server.IOBackend(0) } // epoll, or iocp
+const sf_parks = $if windows { [true] } $else { [true, false] }
 
 // SfWait is what one wait is given (its payload).
 struct SfWait {
@@ -90,7 +91,11 @@ fn sf_watch(mut el core.EventLoop, fd int, mut w SfWait, parked bool, timeout_ms
 		core.WatchInterest.writable
 	}
 	if parked {
-		el.watch_fd_persistent(fd, interest, sf_parked, voidptr(w))
+		if timeout_ms > 0 {
+			el.watch_fd_persistent_deadline(fd, interest, sf_parked, voidptr(w), timeout_ms)
+		} else {
+			el.watch_fd_persistent(fd, interest, sf_parked, voidptr(w))
+		}
 		return true
 	}
 	return el.watch_fd_stream(fd, interest, sf_stream, voidptr(w),
@@ -134,6 +139,12 @@ fn sf_run(mut out []u8, fd int, failed bool, mut w SfWait, mut el core.EventLoop
 
 fn sf_parked(mut out []u8, fd int, failed bool, payload voidptr, _state voidptr, mut el core.EventLoop) core.Step {
 	mut w := unsafe { &SfWait(payload) }
+	if el.timed_out() {
+		mut s := unsafe { sf }
+		stdatomic.add_i64(&s.expired, 1)
+		sf_answer(mut out, w.n, true)
+		return .done
+	}
 	return if sf_run(mut out, fd, failed, mut w, mut el, true) {
 		core.Step.done
 	} else {
@@ -207,12 +218,13 @@ fn sf_start(parked bool) !SfRig {
 	}
 	mut sv := [2]i32{}
 	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	C.fcntl(int(sv[0]), C.F_SETFL, C.O_NONBLOCK)
 	stdatomic.store_i64(&s.fd, i64(sv[0]))
 	mut rig := SfRig{
 		parked: parked
 		peer:   int(sv[1])
 		h:      vtest.start(server.ServerConfig{
-			io_multiplexing: .epoll
+			io_multiplexing: sf_backend
 			workers:         1
 			handler:         sf_handler
 		})!
@@ -253,7 +265,9 @@ fn (mut rig SfRig) wait(list string) ! {
 fn (mut rig SfRig) stop() {
 	mut s := unsafe { sf }
 	for fd in rig.fds {
-		C.close(fd)
+		if fd >= 0 {
+			C.close(fd)
+		}
 	}
 	rig.h.stop()
 	C.close(rig.peer)
@@ -285,10 +299,20 @@ fn sf_runs(n int) i64 {
 	return stdatomic.load_i64(&sf.waits[n].runs)
 }
 
-// fill leaves no room in the shared fd; the peer's drain gives it back.
+// fill leaves no room in the shared fd; the peer's drain gives it back. On
+// Windows the pair is a TCP connection: what goes over to the peer's end
+// meanwhile makes room again, until that is full too.
 fn (rig &SfRig) fill() {
 	chunk := []u8{len: 65536, init: `f`}
-	for C.vanilla_send(int(stdatomic.load_i64(&sf.fd)), chunk.data, u64(chunk.len), C.MSG_DONTWAIT) > 0 {
+	mut full := 0
+	for full < 5 {
+		full++
+		for C.vanilla_send(int(stdatomic.load_i64(&sf.fd)), chunk.data, u64(chunk.len), C.MSG_DONTWAIT) > 0 {
+			full = 0
+		}
+		$if windows {
+			time.sleep(10 * time.millisecond)
+		}
 	}
 }
 
@@ -308,7 +332,7 @@ fn sf_pause() {
 }
 
 fn test_a_writer_before_a_reader() ! {
-	for parked in [true, false] {
+	for parked in sf_parks {
 		mut rig := sf_start(parked)!
 		rig.fill()
 		rig.wait('w0 r1')!
@@ -326,7 +350,7 @@ fn test_a_writer_before_a_reader() ! {
 }
 
 fn test_a_reader_before_writers() ! {
-	for parked in [true, false] {
+	for parked in sf_parks {
 		mut rig := sf_start(parked)!
 		rig.wait('r0 w1 w2 r3')!
 		sf_pause()
@@ -346,7 +370,7 @@ fn test_a_reader_before_writers() ! {
 // The second one's turn comes with the fd full. The first one's answer does not
 // wait for it.
 fn test_the_next_one_waits_for_its_own_interest() ! {
-	for parked in [true, false] {
+	for parked in sf_parks {
 		mut rig := sf_start(parked)!
 		rig.fill()
 		rig.wait('r0 w1')!
@@ -381,24 +405,26 @@ fn test_a_writer_whose_client_left() ! {
 }
 
 fn test_a_writer_that_timed_out() ! {
-	mut rig := sf_start(false)!
-	rig.fill()
-	rig.wait('t0 r1')!
-	assert sf_until(&sf.expired, 1)
-	rig.reply()
-	sf_pause()
-	assert sf_runs(1) == 0
-	rig.drain()
-	assert sf_until(&sf.orphans, 1), 'the tombstone never ran'
-	assert rig.answered(1)
-	assert stdatomic.load_i64(&sf.unready) == 0
-	rig.stop()
+	for parked in sf_parks {
+		mut rig := sf_start(parked)!
+		rig.fill()
+		rig.wait('t0 r1')!
+		assert sf_until(&sf.expired, 1)
+		rig.reply()
+		sf_pause()
+		assert sf_runs(1) == 0, 'parked=${parked}'
+		rig.drain()
+		assert sf_until(&sf.orphans, 1), 'parked=${parked}: the tombstone never ran'
+		assert rig.answered(1), 'parked=${parked}'
+		assert stdatomic.load_i64(&sf.unready) == 0
+		rig.stop()
+	}
 }
 
 // `b` writes its query, then waits for the reply, with the next one's query
 // behind it: the usual exchange.
 fn test_a_head_that_writes_then_reads() ! {
-	for parked in [true, false] {
+	for parked in sf_parks {
 		mut rig := sf_start(parked)!
 		rig.fill()
 		rig.wait('b0 b1')!
@@ -417,7 +443,7 @@ fn test_a_head_that_writes_then_reads() ! {
 }
 
 fn test_a_hang_up_runs_them_all() ! {
-	for parked in [true, false] {
+	for parked in sf_parks {
 		mut rig := sf_start(parked)!
 		rig.fill()
 		rig.wait('w0 r1 w2')!
@@ -435,6 +461,9 @@ fn test_a_hang_up_runs_them_all() ! {
 // The fd is the first one's own: a second wait there is refused, and the first
 // goes on waiting for what it did.
 fn test_a_refused_wait_changes_nothing() ! {
+	if false !in sf_parks {
+		return
+	}
 	mut rig := sf_start(false)!
 	rig.fill()
 	rig.wait('o0')!
@@ -448,6 +477,9 @@ fn test_a_refused_wait_changes_nothing() ! {
 // A wait behind the first is made again, for something else: that is what the fd
 // is watched for once its turn comes.
 fn test_a_wait_behind_that_changes_its_mind() ! {
+	if false !in sf_parks {
+		return
+	}
 	mut rig := sf_start(false)!
 	rig.wait('r0 r1 w1')!
 	sf_pause()
@@ -461,6 +493,9 @@ fn test_a_wait_behind_that_changes_its_mind() ! {
 
 // A wait behind the first is made again, with the same payload.
 fn test_a_wait_behind_made_again() ! {
+	if false !in sf_parks {
+		return
+	}
 	mut rig := sf_start(false)!
 	rig.fill()
 	rig.wait('w0 r1 r1')!

@@ -2600,3 +2600,67 @@ fn test_a_request_is_kept_until_it_is_answered() {
 		assert false, 'the client has reset it'
 	}
 }
+
+// method and path are the request's own, wherever its other pseudo-headers are,
+// and views: nothing is copied. A regular field cannot pass for one.
+fn test_method_and_path() {
+	mut c := new_server_conn()
+	mut out := []u8{}
+	mut reqs := []Http2Request{}
+	mut input := []u8{}
+	input << preface_tail
+	write_settings(mut input, [])
+	mut block := []u8{}
+	encode_literal(mut block, ':authority', 'x')
+	encode_literal(mut block, ':path', '/a?b=1')
+	encode_literal(mut block, ':scheme', 'http')
+	encode_literal(mut block, ':method', 'PUT')
+	encode_literal(mut block, 'path', '/no')
+	write_frame_header(mut input, .headers, flag_end_headers | flag_end_stream, 1, block.len)
+	input << block
+	block.clear()
+	encode_literal(mut block, ':method', 'CONNECT')
+	encode_literal(mut block, ':authority', 'x')
+	encode_literal(mut block, 'x-a', '/no')
+	write_frame_header(mut input, .headers, flag_end_headers | flag_end_stream, 3, block.len)
+	input << block
+	c.consume(input, mut out, mut reqs)
+	assert reqs.len == 2
+	assert reqs[0].method() == 'PUT' && reqs[0].path() == '/a?b=1'
+	assert voidptr(reqs[0].path().str) == voidptr(reqs[0].headers[1].value.str)
+	assert reqs[1].method() == 'CONNECT' && reqs[1].path() == ''
+	assert Http2Request{}.method() == ''
+}
+
+// unsent is what an open response still has here: for the stream's window, the
+// connection's, or limit_output.
+fn test_unsent() {
+	mut u := new_uploader([1])
+	assert u.send(0, 0)
+	mut c := u.conn
+	mut out := []u8{}
+	c.write_response_headers(mut out, 1, [u8(0x88)], false)
+	assert c.unsent(1) == 0
+	c.write_response_body(mut out, 1, []u8{len: default_window_size}, false)
+	assert c.unsent(1) == 0 // sent, all of it
+	c.write_response_body(mut out, 1, []u8{len: 100}, false)
+	c.write_response_body(mut out, 1, []u8{len: 20}, false)
+	assert c.unsent(1) == 120
+	mut more := []u8{}
+	write_window_update(mut more, 0, 1000)
+	write_window_update(mut more, 1, 70)
+	out.clear()
+	u.feed(more)
+	assert c.unsent(1) == 50 && c.is_open(1)
+	write_window_update(mut more, 1, 1000)
+	u.feed(more[more.len - 13..])
+	assert c.unsent(1) == 0
+	out.clear()
+	c.limit_output(10)
+	c.write_response_body(mut out, 1, []u8{len: 30}, true)
+	assert c.unsent(1) == 20 && c.holds_output()
+	c.limit_output(0)
+	c.resume_output(mut out)
+	assert c.unsent(1) == 0 && !c.is_open(1) // over
+	assert c.unsent(99) == 0
+}
