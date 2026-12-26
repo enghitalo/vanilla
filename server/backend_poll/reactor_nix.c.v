@@ -252,6 +252,7 @@ fn (mut w WorkerState) end_staged_closes(active_conns &core.Counter) {
 	for i < w.conns.len {
 		at := w.conns[i].close_at
 		if at != 0 && at <= now {
+			discard_input(mut w.conns[i]) // unread, it would reset the connection
 			w.close_conn_at(i, active_conns)
 			continue // swap-remove: re-check index i
 		}
@@ -844,7 +845,8 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 		w.idle_ns = u64(idle_ms) * 1_000_000
 	}
 	// sweep_ms > 0 iff any timeout (read, write, idle) is on. With none set
-	// there are no clock reads, no sweep and poll() blocks forever.
+	// there is no sweep, and but for a staged close (close_wait) no clock read
+	// and no end to the poll.
 	sweep_ms := limits.sweep_interval_ms()
 	sweep_on := sweep_ms > 0
 	sweep_ns := u64(sweep_ms) * 1_000_000
@@ -1037,6 +1039,9 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 	}
 	w.stop_accepting(mut listener)
 	for w.conns.len > 0 {
+		if w.conns.last().close_at != 0 {
+			discard_input(mut w.conns[w.conns.len - 1]) // as in end_staged_closes
+		}
 		w.close_conn_at(w.conns.len - 1, active_conns)
 	}
 	if on_worker_stop != unsafe { nil } {

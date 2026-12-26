@@ -566,7 +566,11 @@ fn (mut w WinWorker) stop(mut unserved []iocp.Completion, exited bool) {
 	for i in 0 .. w.conns.len {
 		mut cs := w.conns[i]
 		if unsafe { cs != nil } {
-			w.close_conn(cs.fd, mut cs)
+			if cs.close_timer >= 0 {
+				w.end_staged_close(cs.fd, mut cs)
+			} else {
+				w.close_conn(cs.fd, mut cs)
+			}
 		}
 	}
 	if w.closed_q.len > 0 {
@@ -810,7 +814,7 @@ fn win_conn_buf(size int) []u8 {
 // makes the kernel answer with a reset, which costs the client what it has not
 // read of the response yet (RFC 9112 §9.6, vanilla#272). A client that has ended
 // its side already is closed at once. Nothing more is served, so buffers that
-// grew go back now; not a read buffer a receive in the kernel may write to.
+// grew go back now; not a read buffer that a receive in the kernel writes to.
 fn (mut w WinWorker) staged_close(fd int, mut cs WinConn) {
 	if cs.close_timer >= 0 {
 		return // already: room_op was still in the kernel
@@ -825,12 +829,22 @@ fn (mut w WinWorker) staged_close(fd int, mut cs WinConn) {
 		return
 	}
 	socket.shutdown_write(fd)
-	if cs.receiving == win_recv_none {
+	if cs.receiving != win_recv_data {
 		win_trim_buf(mut cs.read_buf, w.read_buf_cap())
 	}
 	win_trim_buf(mut cs.write_buf, w.write_buf_cap())
 	w.timer_add(u64(core.staged_close_ms) * 1_000_000, fd, win_timer_close)
 	w.arm_recv(fd, mut cs)
+}
+
+// end_staged_close closes a connection whose client did not end its side: its time
+// is up, or the worker ends. What has arrived is read first: unread, it would
+// reset the connection.
+fn (mut w WinWorker) end_staged_close(fd int, mut cs WinConn) {
+	if cs.receiving != win_recv_data {
+		win_discard_input(fd, mut cs)
+	}
+	w.close_conn(fd, mut cs)
 }
 
 // win_discard_input reads and drops what a closing connection's client sent, up

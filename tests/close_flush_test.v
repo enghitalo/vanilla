@@ -737,8 +737,6 @@ fn check_takeover_close_backpressure(backend server.IOBackend) ! {
 	assert out.active_after == 0
 }
 
-// --- epoll -------------------------------------------------------------------------
-
 // --- the staged close (vanilla#272) -------------------------------------------
 
 // cf_dial opens a blocking connection with a small receive buffer: most of a
@@ -752,16 +750,28 @@ fn cf_dial(port int, rcvbuf int) !int {
 	socket.set_blocking(fd, true)
 	sz := i32(rcvbuf)
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &sz, u32(sizeof(i32)))
+	$if windows {
+		ms := i32(10_000)
+		C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVTIMEO, &ms, u32(sizeof(i32)))
+	} $else {
+		tv := C.timeval{
+			tv_sec: 10
+		}
+		C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVTIMEO, &tv, u32(sizeof(C.timeval)))
+	}
 	return fd
 }
 
 // cf_read reads until it has `want` bytes, or to the end. It returns how many
-// came, and whether the end was a reset.
+// came, and whether the end was a reset (or nothing for 10 s: cf_dial).
 fn cf_read(fd int, want int) (int, bool) {
 	mut buf := [8192]u8{}
 	mut got := 0
 	for got < want {
 		n := C.vanilla_recv(fd, &buf[0], u64(int_min(want - got, 8192)), 0)
+		if n < 0 && C.errno == C.EINTR {
+			continue // with a receive timeout, a signal ends it (the collector's)
+		}
 		if n <= 0 {
 			return got, n < 0
 		}
@@ -835,7 +845,10 @@ fn check_staged_close_late_bytes(backend server.IOBackend) ! {
 }
 
 fn cf_big_or_second(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
-	if req.len > 6 && req[5] == `s` {
+	if req.len > 6 && req[5] == `w` {
+		time.sleep(600 * time.millisecond)
+	}
+	if req.len > 6 && req[5] in [`s`, `w`] {
 		res << cf_second
 		return .done
 	}
@@ -915,6 +928,43 @@ fn check_staged_close_is_no_work_in_progress(backend server.IOBackend) ! {
 	assert srv.shutdown(4000)
 	assert sw.elapsed().milliseconds() < 3000, '${backend}: shutdown() waited'
 	assert cf_conns(h) == 0
+}
+
+// shutdown() reads what a closing connection's client sent before it closes it,
+// also when the worker had no time to: it was in another request's handler.
+fn check_shutdown_reads_what_a_staged_close_got(backend server.IOBackend) ! {
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         cf_big_or_second
+		workers:         1
+	})!
+	defer {
+		h.stop()
+	}
+	other := cf_dial(h.port(), 4096)!
+	defer {
+		transport.close_fd(other)
+	}
+	fd := cf_dial(h.port(), 64 * 1024)!
+	defer {
+		transport.close_fd(fd)
+	}
+	left := 300_000
+	want := cf_big_close_head.len + cf_big_len
+	assert testkit.fd_write_all(fd, cf_req, 5000)
+	got, _ := cf_read(fd, want - left)
+	assert got == want - left
+	for _ in 0 .. 2 {
+		assert testkit.fd_write_all(other, cf_second_req, 5000)
+		n, _ := cf_read(other, cf_second.len)
+		assert n == cf_second.len
+	}
+	assert testkit.fd_write_all(other, 'GET /wait HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+	time.sleep(100 * time.millisecond) // the worker is in the handler
+	assert testkit.fd_write_all(fd, cf_second_req, 5000)
+	assert h.server_ref().shutdown(100)
+	rest, reset := cf_read(fd, want)
+	assert rest == left && !reset, '${backend}: ${rest} of the last ${left} bytes, reset=${reset}'
 }
 
 // CfBlast is a client that sends without a pause until it is cut.
@@ -1002,6 +1052,8 @@ fn check_a_deadline_closes_at_once(backend server.IOBackend) ! {
 	assert got > 0, 'no 408'
 	assert cf_conns_until(h, 0, 1000) >= 0, '${backend}: open after the 408'
 }
+
+// --- epoll -------------------------------------------------------------------------
 
 fn test_epoll_resume_close() ! {
 	$if linux {
@@ -1283,6 +1335,14 @@ fn test_poll_staged_close_is_no_work_in_progress() ! {
 	}
 }
 
+fn test_poll_shutdown_reads_what_a_staged_close_got() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_shutdown_reads_what_a_staged_close_got(.poll)!
+		}
+	}
+}
+
 fn test_poll_staged_close_of_a_client_that_goes_on() ! {
 	$if linux {
 		$if vanilla_poll ? {
@@ -1533,6 +1593,12 @@ fn test_iocp_staged_close_ends_at_the_limit() ! {
 fn test_iocp_staged_close_is_no_work_in_progress() ! {
 	$if windows {
 		check_staged_close_is_no_work_in_progress(.iocp)!
+	}
+}
+
+fn test_iocp_shutdown_reads_what_a_staged_close_got() ! {
+	$if windows {
+		check_shutdown_reads_what_a_staged_close_got(.iocp)!
 	}
 }
 

@@ -196,7 +196,7 @@ fn (mut w WinWorker) fire_timers() {
 			w.cancel_park_timer(mut cs)
 			w.on_park_timeout(t.fd, mut cs)
 		} else if t.kind == win_timer_close {
-			w.close_conn(t.fd, mut cs)
+			w.end_staged_close(t.fd, mut cs)
 		} else {
 			w.cancel_wake_timer(mut cs)
 			w.deliver_wake(t.fd, mut cs, .timeout, 0, unsafe { nil }, 0)

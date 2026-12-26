@@ -434,12 +434,12 @@ struct CiConn {
 	worker int
 }
 
-// ci_once opens a connection, asks GET /bye, reads to the server's close and
-// closes its own end. The server closed its fd before the client saw the
-// EOF, and the client's own number is free again: the next connection gets
-// the same two numbers, unless something else took one meanwhile.
-fn ci_once(port int) !CiConn {
-	mut c := ci_dial(port)!
+// ci_once opens a connection, asks GET /bye, reads to the end, and ends its own
+// side, which the server may wait for (core.staged_close_ms). The server closes
+// its fd first, the client then its own: the next connection gets the same two
+// numbers, unless something else took one meanwhile. h has no other connection.
+fn ci_once(mut h vtest.Harness) !CiConn {
+	mut c := ci_dial(h.port())!
 	defer {
 		c.close()
 	}
@@ -447,6 +447,15 @@ fn ci_once(port int) !CiConn {
 	if !c.eof(3000) {
 		return error('the server did not close: ${c.acc.bytestr()}')
 	}
+	socket.shutdown_write(c.fd)
+	srv := h.server_ref()
+	for _ in 0 .. 3000 {
+		if stdatomic.load_i64(&srv.active_conns.n) == 0 {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	assert stdatomic.load_i64(&srv.active_conns.n) == 0, 'the server did not close its fd'
 	s := c.acc.bytestr()
 	ids := ci_fields(s, ' id=')
 	fds := ci_fields(s, ' fd=')
@@ -479,7 +488,7 @@ fn check_conn_id_differs_on_a_reused_fd(backend server.IOBackend) ! {
 		mut reused := 0
 		mut prev := -1
 		for _ in 0 .. 8 {
-			c := ci_once(h.port())!
+			c := ci_once(mut h)!
 			assert c.id != 0, '${backend}: the worker knows its connections (read_timeout_ms ${limits.read_timeout_ms})'
 			assert c.id !in seen, '${backend}: id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd} (read_timeout_ms ${limits.read_timeout_ms})'
 			seen[c.id] = c.fd
@@ -709,7 +718,7 @@ fn check_conn_id_unique_across_workers(backend server.IOBackend) ! {
 	mut seen := map[u64]int{}
 	mut workers_of := map[int]int{} // fd -> the workers that served it, a bit each
 	for _ in 0 .. 32 {
-		c := ci_once(h.port())!
+		c := ci_once(mut h)!
 		assert c.id != 0
 		assert c.id !in seen, '${backend}: id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd} on worker ${c.worker}'
 		seen[c.id] = c.fd
@@ -737,7 +746,7 @@ fn check_conn_id_unique_across_servers(backend server.IOBackend) ! {
 	mut seen := map[u64]int{}
 	mut servers_of := map[int]int{} // fd -> the servers that served it, a bit each
 	for i in 0 .. 8 {
-		c := ci_once(if i % 2 == 0 { a.port() } else { b.port() })!
+		c := if i % 2 == 0 { ci_once(mut a)! } else { ci_once(mut b)! }
 		assert c.id != 0
 		assert c.id !in seen, '${backend}: id ${c.id} named the connection on fd ${seen[c.id]} before fd ${c.fd}'
 		seen[c.id] = c.fd
@@ -761,8 +770,7 @@ fn check_conn_id_unique_across_backends() ! {
 		}
 		mut seen := map[u64]bool{}
 		for _ in 0 .. 20 {
-			for port in [a.port(), b.port()] {
-				c := ci_once(port)!
+			for c in [ci_once(mut a)!, ci_once(mut b)!] {
 				assert c.id != 0 && c.id !in seen
 				seen[c.id] = true
 			}

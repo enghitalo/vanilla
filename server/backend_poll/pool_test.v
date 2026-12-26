@@ -43,15 +43,47 @@ fn test_a_copy_of_the_request_can_grow() {
 	assert req.bytestr() == '/x' && buf.bytestr() == 'GET / HTTP/1.1'
 }
 
+fn pl_pair() (int, int) {
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	socket.set_blocking(int(sv[0]), false)
+	socket.set_blocking(int(sv[1]), false)
+	return int(sv[0]), int(sv[1])
+}
+
+// The staged close (vanilla#272) gives the buffers that grew back at once, and at
+// its limit reads what has arrived before it closes: unread, that would reset the
+// connection.
+fn test_a_staged_close_gives_buffers_back_and_reads_first() {
+	mut w := WorkerState{}
+	active := &core.Counter{
+		n: 1
+	}
+	fd, client := pl_pair()
+	mut cs := w.conn_for(fd)
+	cs.read_buf << []u8{len: 2 * pl_read_buf_cap}
+	cs.write_buf << []u8{len: 2 * pl_write_buf_cap}
+	w.staged_close(0, active)
+	assert w.closing == 1 && cs.close_at != 0
+	assert cs.read_buf.cap == pl_read_buf_cap && cs.write_buf.cap == pl_write_buf_cap
+	mut b := u8(0)
+	assert C.vanilla_recv(client, &b, 1, 0) == 0 // the server's side ended
+	assert C.vanilla_send(client, &b, 1, 0) == 1
+	w.end_staged_closes(active)
+	assert w.conns.len == 1, 'closed before its time'
+	cs.close_at = 1
+	w.next_close = 1
+	w.end_staged_closes(active)
+	assert w.conns.len == 0 && w.closing == 0
+	assert C.vanilla_recv(client, &b, 1, 0) == 0, 'reset'
+	socket.close_socket(client)
+}
+
 // One event drops no more than pl_discard_most of what a closing connection's
 // client sent (vanilla#272): the rest waits for the next poll, behind the other
 // connections.
 fn test_one_event_drops_so_much_and_no_more() {
-	mut sv := [2]i32{}
-	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
-	fd, client := int(sv[0]), int(sv[1])
-	socket.set_blocking(fd, false)
-	socket.set_blocking(client, false)
+	fd, client := pl_pair()
 	room := i32(4 * pl_discard_most)
 	C.setsockopt(client, C.SOL_SOCKET, C.SO_SNDBUF, &room, u32(sizeof(i32)))
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &room, u32(sizeof(i32)))

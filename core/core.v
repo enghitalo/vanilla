@@ -611,7 +611,8 @@ pub const max_pending_write_bytes = 8 * 1024 * 1024
 // connection, and cost it the part of the response it has not read yet.
 // Such a connection counts in Limits.max_connections until it is closed, and is
 // no work in progress: Server.drain() does not wait for it, and
-// Server.shutdown() closes it. One that a Limits timeout ends is closed at once.
+// Server.shutdown() closes it. One that a read, write or idle timeout ends is
+// closed at once.
 // Fixed, not a Limits field, and in force without any. The poll and IOCP workers
 // do so, over plain HTTP; the others, and HTTPS, close at once (vanilla#272).
 pub const staged_close_ms = 5000

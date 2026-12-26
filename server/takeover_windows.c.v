@@ -234,12 +234,16 @@ fn (mut w WinWorker) drain_takeover(fd int, mut cs WinConn) bool {
 	if flood {
 		// One flush, then the close: a flush that waited for room would let a
 		// peer that reads nothing hold the connection, and its 8 MiB, open.
-		// What the one flush could not send is dropped, so the caller's
-		// end_pass finds nothing owed and closes.
+		// What the one flush could not send is dropped, and its deadline with
+		// it, so the caller's end_pass finds nothing owed and closes
+		// (staged_close).
 		w.begin_close(mut cs)
 		if w.flush(fd, mut cs) != 1 {
-			unsafe {
-				cs.write_buf.len = cs.write_off
+			cs.write_buf.clear()
+			cs.write_off = 0
+			if cs.write_deadline != 0 {
+				cs.write_deadline = 0
+				w.parked--
 			}
 		}
 		return false

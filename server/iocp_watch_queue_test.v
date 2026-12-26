@@ -1122,3 +1122,37 @@ fn test_one_event_drops_so_much_and_no_more() {
 	assert win_discard_input(fd, mut cs) == 0 // the client's end
 	C.close(fd)
 }
+
+// The staged close (vanilla#272) gives the buffers that grew back at once, also
+// behind a receive that only tells of input (the kernel writes nothing then), and
+// at its limit reads what has arrived before it closes: unread, that would reset
+// the connection.
+fn test_a_staged_close_gives_buffers_back_and_reads_first() {
+	mut w := qt_worker()
+	w.life = &core.Counter{}
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	fd, client := int(sv[0]), int(sv[1])
+	socket.set_blocking(fd, false)
+	assert iocp.associate(w.port, fd, u64(fd))
+	mut cs := w.conn_for(fd)
+	first := cs.read_buf.cap
+	cs.close_after_flush = true
+	assert w.arm_recv(fd, mut cs) && cs.receiving == win_recv_notice
+	cs.read_buf << []u8{len: 2 * first}
+	w.staged_close(fd, mut cs)
+	assert cs.close_timer == 0 && w.timers.len == 1
+	assert cs.read_buf.cap == first, 'the read buffer has ${cs.read_buf.cap} bytes'
+	mut b := u8(0)
+	assert C.vanilla_recv(client, &b, 1, 0) == 0 // the server's side ended
+	assert C.vanilla_send(client, &b, 1, 0) == 1
+	C.Sleep(50)
+	w.now = w.timers[0].at - 1
+	w.fire_timers()
+	assert w.is_conn(fd), 'closed before its time'
+	w.now++
+	w.fire_timers()
+	assert !w.is_conn(fd) && w.timers.len == 0
+	assert C.vanilla_recv(client, &b, 1, 0) == 0, 'reset'
+	C.close(client)
+}
