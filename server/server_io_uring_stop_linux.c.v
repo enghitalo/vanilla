@@ -173,7 +173,7 @@ fn (mut env IouEnv) iou_stop_accepting() {
 // IouEnding counts what a worker that ends still has in its ring.
 struct IouEnding {
 mut:
-	transfers int // connections with a recv or a send posted: one each
+	transfers int // recvs and sends that are posted
 	polls     int // armed polls, of watches and for hangups
 	idle      int // waits in a row that no completion ended
 }
@@ -262,7 +262,10 @@ fn (mut env IouEnv) iou_empty_ring() bool {
 		if c.hangup_armed {
 			left.polls++
 		}
-		if c.awaiting_fd < 0 || c.out_buf.len > 0 {
+		if c.takeover != unsafe { nil } {
+			left.transfers += int(c.recv_armed) + int(c.out_buf.len > 0)
+			C.shutdown(c.fd, C.SHUT_RDWR)
+		} else if c.awaiting_fd < 0 || c.out_buf.len > 0 {
 			left.transfers++
 			C.shutdown(c.fd, C.SHUT_RDWR) // completes it (see iou_sweep_timeouts)
 		}
@@ -318,7 +321,7 @@ fn (mut env IouEnv) iou_take_completions(mut left IouEnding) bool {
 		cqe := cqes[i]
 		more := cqe.flags & io_uring.ioring_cqe_f_more != 0 // its request is still armed
 		match io_uring.decode_op_type(cqe.user_data) {
-			io_uring.op_read, io_uring.op_write, io_uring.op_parked_write {
+			io_uring.op_read, io_uring.op_write, io_uring.op_parked_write, io_uring.op_takeover_read {
 				left.transfers--
 			}
 			io_uring.op_poll {

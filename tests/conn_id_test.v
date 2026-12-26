@@ -499,7 +499,7 @@ fn check_conn_id_differs_on_a_reused_fd(backend server.IOBackend) ! {
 // a request after all of them. A connection that upgrades keeps its upgrade
 // request's id in its ConnHandler and (push) in its wake fn, .closed
 // included, and it is not the first one's.
-fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park_deadlines bool, takeover bool) ! {
+fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park_deadlines bool, push bool) ! {
 	ci_reset()
 	mut h := vtest.start(ci_config(backend, 1, server.Limits{}, false))!
 	defer {
@@ -540,9 +540,6 @@ fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park
 	for id in ids {
 		assert id == ids[0], '${backend}: one connection, two ids: ${got}'
 	}
-	if !takeover {
-		return
-	}
 	$if tinyc {
 		eprintln('[test] takeover is inert under tcc; skipping its half')
 		return
@@ -553,10 +550,12 @@ fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park
 	u.send('id\n')!
 	mut ups := u.reports(2, 3000)
 	assert ups.len == 2, u.acc.bytestr()
-	u.send('wait\n')!
-	ups = u.reports(3, 3000)
-	assert ups.len == 3, u.acc.bytestr()
-	assert u.acc.bytestr().contains('wake id='), u.acc.bytestr()
+	if push {
+		u.send('wait\n')!
+		ups = u.reports(3, 3000)
+		assert ups.len == 3, u.acc.bytestr()
+		assert u.acc.bytestr().contains('wake id='), u.acc.bytestr()
+	}
 	up := u.acc.bytestr()
 	assert up.contains('up id=') && up.contains('lines id='), up
 	assert ups[0] != 0, up
@@ -565,6 +564,9 @@ fn check_conn_id_is_one_per_keep_alive_connection(backend server.IOBackend, park
 	}
 	assert ups[0] != ids[0], '${backend}: two connections, one id: ${got} / ${up}'
 	u.close()
+	if !push {
+		return
+	}
 	// Its last call names it too: drop what is kept under the id there.
 	s := unsafe { ci }
 	assert ci_until(&s.closed_runs, 1, 3000) == 1, '${backend}: no .closed'
@@ -774,7 +776,7 @@ fn check_conn_id_unique_across_backends() ! {
 }
 
 // --- io_uring (Linux) --------------------------------------------------------
-// No takeover there.
+// No server push there.
 
 fn test_iouring_conn_id_is_one_per_keep_alive_connection() ! {
 	$if linux {

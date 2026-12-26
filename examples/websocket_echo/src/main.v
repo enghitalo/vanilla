@@ -84,7 +84,7 @@ fn handle(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event
 		return .close
 	}
 	// The takeover FIRST: only append the 101 if this worker can actually flip
-	// the connection's mode (queue_takeover is false on io_uring, poll and tcc
+	// the connection's mode (queue_takeover is false on poll and in tcc
 	// dev builds — the peer must then get a clear error, not a dead 101).
 	if !core.queue_takeover(ws_echo_conn, unsafe { nil }) {
 		core.append_str(mut res, cannot_upgrade_response)
@@ -156,7 +156,7 @@ fn ws_echo_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 }
 
 fn main() {
-	// The epoll (Linux), kqueue (macOS) and IOCP (Windows) workers take
+	// The epoll and io_uring (Linux), kqueue (macOS) and IOCP (Windows) workers take
 	// connections over (issue #136): elsewhere queue_takeover reports false and
 	// /ws answers 501 instead of a dead upgrade.
 	mut backend := unsafe { server.IOBackend(0) }

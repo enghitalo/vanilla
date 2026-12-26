@@ -68,7 +68,7 @@ fn iou_park(worker &io_uring.Worker, mut conn io_uring.Connection, ext_fd int, t
 		stdatomic.add_i64(&worker.inflight.n, 1)
 	}
 	conn.awaiting_fd = ext_fd
-	if !conn.hangup_armed || conn.fin {
+	if conn.takeover == unsafe { nil } && (!conn.hangup_armed || conn.fin) {
 		iou_arm_hangup(worker, mut conn)
 	}
 	if timeout_ms != 0 || worker.park_ns != 0 {
@@ -770,14 +770,15 @@ fn iou_event_loop(mut env IouEnv, client_fd int, conn_id u64) core.EventLoop {
 // iou_drain_requests answers every complete request currently buffered, appending
 // each response to response_buffer, and STOPS at the first request that suspends
 // (the connection parks; the rest stay buffered and are drained when the watch
-// resumes). The async twin of drain_iou_requests with the epoll async_drain step
-// contract. CALLER CONTRACT: env.cur_conn must be the connection being drained
+// resumes) or that hands the connection over (core.queue_takeover). It reports
+// whether one of the two did: iou_after_burst goes on from there. The async twin
+// of drain_iou_requests with the epoll async_drain step contract. CALLER CONTRACT: env.cur_conn must be the connection being drained
 // (register reads it to identify the parker).
 //
-// The caller flushes what was appended: iou_send_parked if the burst ends
-// parked.
+// The caller flushes what was appended.
 @[direct_array_access; manualfree]
-fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limits) {
+fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limits) bool {
+	mut left := false // it parked, or is taken over
 	mut pos := 0
 	// A borrowed static-asset buffer a handler queued via queue_buf, deferred so it
 	// can either be sent DIRECTLY (sole response of an unparked burst) or copied
@@ -806,7 +807,7 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 
 			conn.close_after_send = true
 			core.set_queue_buf_allowed(false)
-			return
+			return false
 		}
 		req := buf_view(conn.read_buf, pos, total)
 		// Borrowing is allowed only when the write buffer is empty, so a borrowed
@@ -840,6 +841,7 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 					// false: this request's first byte cleared it.
 					iou_park(env.worker, mut conn, event_loop.last_watched, event_loop.timeout_ms)
 					conn.read_deadline = 0
+					left = true
 				}
 			}
 			.close {
@@ -852,6 +854,15 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 			// w.watch — a contract violation): tear it down so no armed poll can
 			// later resume against this (soon-recycled) connection.
 			env.iou_detach_rejected_watch(event_loop.last_watched, env.cur_conn)
+		}
+		// On every step: the slot is the thread's, and what a call left there
+		// would reach the next request this worker serves.
+		if core.takeover_pending() {
+			iou_take_takeover(mut conn, step)
+			if conn.takeover != unsafe { nil } {
+				left = true
+				break // the rest is not HTTP
+			}
 		}
 		// Peer pipelines requests but never reads responses: bail before the pending
 		// batch grows without bound.
@@ -866,7 +877,7 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 		// response_buffer) or anything else is pending, copy it in order instead — the
 		// write-completion path handles send_buf and response_buffer as alternatives,
 		// never both.
-		if conn.response_buffer.len == 0 && conn.awaiting_fd < 0 && !conn.close_after_send {
+		if conn.response_buffer.len == 0 && !left && !conn.close_after_send {
 			conn.send_buf = pend
 			conn.send_total = int(pend_len)
 		} else {
@@ -885,6 +896,22 @@ fn iou_drain_requests(mut env IouEnv, mut conn io_uring.Connection, limits Limit
 		unsafe {
 			conn.read_buf.len = leftover
 		}
+	}
+	return left
+}
+
+// iou_after_burst goes on with a connection whose burst parked, or that was
+// taken over in it.
+@[noinline]
+fn iou_after_burst(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
+	if conn.takeover != unsafe { nil } && conn.awaiting_fd < 0 {
+		if conn.close_after_send {
+			iou_end_takeover(mut env, mut conn, limits, active_conns)
+		} else {
+			iou_serve_takeover(mut env, mut conn, limits, active_conns)
+		}
+	} else if conn.response_buffer.len > 0 {
+		iou_send_parked(mut env, mut conn, limits, active_conns)
 	}
 }
 
@@ -916,8 +943,11 @@ fn iou_start_body_drain(mut env IouEnv, mut conn io_uring.Connection, total int,
 	head := buf_view(conn.read_buf, 0, head_len)
 	core.set_queue_buf_allowed(false)
 	mut event_loop := iou_event_loop(mut env, conn.fd, conn.conn_id)
-	if call_handler(env.h, head, mut conn.response_buffer, conn.fd, env.state, mut event_loop) != .done {
-		// suspend/close on a streamed-body head is unsupported (as on epoll):
+	step := call_handler(env.h, head, mut conn.response_buffer, conn.fd, env.state, mut event_loop)
+	handed_over := core.takeover_pending()
+	iou_drop_takeover()
+	if step != .done || handed_over {
+		// suspend/close/takeover on a streamed-body head is unsupported (as on epoll):
 		// answer 400 and condemn. The handler may ALREADY have registered a watch
 		// (armed poll + submitted query) before suspending — tear it down, or the
 		// armed poll would later resume against this recycled connection (and a
@@ -959,15 +989,16 @@ fn iou_start_body_drain(mut env IouEnv, mut conn io_uring.Connection, total int,
 // flushes, then releases.
 fn iou_finish_resume(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
 	worker := env.worker
+	if conn.takeover != unsafe { nil } {
+		iou_after_burst(mut env, mut conn, limits, active_conns)
+		return
+	}
 	if conn.read_buf.len > 0 && !conn.close_after_send {
 		env.cur_conn = unsafe { &conn }
-		iou_drain_requests(mut env, mut conn, limits)
-	}
-	if conn.awaiting_fd >= 0 {
-		if conn.response_buffer.len > 0 {
-			iou_send_parked(mut env, mut conn, limits, active_conns)
+		if iou_drain_requests(mut env, mut conn, limits) {
+			iou_after_burst(mut env, mut conn, limits, active_conns)
+			return
 		}
-		return
 	}
 	if conn.out_buf.len > 0 {
 		return // the send of what it wrote while parked goes first, and comes back here
@@ -1055,6 +1086,9 @@ fn handle_io_uring_poll(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, active
 	mut event_loop := iou_event_loop(mut env, conn.fd, conn.conn_id)
 	step := call_wake(cont, mut conn.response_buffer, ext_fd, ready_err, udata, env.state, mut
 		event_loop)
+	if core.takeover_pending() {
+		iou_take_takeover(mut *conn, step)
+	}
 	if step != .suspend && event_loop.last_watched >= 0 {
 		// Continuation re-watched but did not park (.done/.close after w.watch):
 		// tear the stray watch down before the connection moves on / is released.
@@ -1086,6 +1120,9 @@ fn iou_resume_step(mut env IouEnv, mut conn io_uring.Connection, step core.Step,
 				if conn.response_buffer.len > 0 {
 					iou_send_parked(mut env, mut conn, limits, active_conns)
 				}
+				if conn.takeover != unsafe { nil } && !conn.close_after_send {
+					iou_takeover_recv(mut env, mut conn, limits, active_conns)
+				}
 			}
 		}
 		.close {
@@ -1105,6 +1142,7 @@ fn iou_start_background(on_worker_start core.WorkerStartFn, mut env IouEnv) {
 	core.set_queue_buf_allowed(false)
 	mut startup_loop := iou_event_loop(mut env, -1, 0)
 	on_worker_start(env.state, mut startup_loop)
+	iou_drop_takeover()
 }
 
 // iou_run_background runs the continuation of a clientless watch
@@ -1120,6 +1158,7 @@ fn iou_run_background(mut env IouEnv, ext_fd int, cont core.WakeFn, udata voidpt
 	}
 	mut bg_loop := iou_event_loop(mut env, -1, 0)
 	step := call_wake(cont, mut env.scratch, ext_fd, ready_err, udata, env.state, mut bg_loop)
+	iou_drop_takeover()
 	if step == .suspend && bg_loop.last_watched == ext_fd {
 		return
 	}
@@ -1209,6 +1248,7 @@ fn iou_run_tombstone(mut env IouEnv, ext_fd int, slot IouParkSlot, ready_err boo
 	env.dead_held = hold >= 0
 	dead_step := call_wake(slot.cont, mut env.scratch, ext_fd, ready_err, slot.udata, env.state, mut
 		dead_loop)
+	iou_drop_takeover()
 	if hold >= 0 {
 		iou_release_hold(env.life.stop_fd, hold)
 	}
@@ -1285,6 +1325,9 @@ fn drain_pipelined_iou(mut env IouEnv, ext_fd int, ready_err bool, limits Limits
 		env.refused = false
 		step := call_wake(slot.cont, mut conn.response_buffer, ext_fd, ready_err, slot.udata,
 			env.state, mut event_loop)
+		if core.takeover_pending() {
+			iou_take_takeover(mut *conn, step)
+		}
 		if step != .suspend && event_loop.last_watched >= 0
 			&& (event_loop.last_watched != ext_fd || !env.iou_heads(ext_fd, &slot)) {
 			// Continuation watched a DIFFERENT fd but did not park: stray watch —

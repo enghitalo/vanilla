@@ -17,7 +17,7 @@ module server
 // the same: held until the client has read, it would hold up those that wait
 // behind it on a shared fd (watch_fd_persistent).
 //
-// A request that writes faster than its client reads is cut when it writes more
+// A connection that writes faster than its client reads is cut when it writes more
 // while over core.max_pending_write_bytes wait behind the send in flight. Only
 // they count: how much of the send the socket has taken is not known until it
 // completes, and then the client is reading. The newest piece does not count
@@ -34,7 +34,7 @@ fn iou_send_parked(mut env IouEnv, mut conn io_uring.Connection, limits Limits, 
 	if conn.out_buf.len > 0 {
 		if conn.out_waiting > core.max_pending_write_bytes
 			&& conn.response_buffer.len > conn.out_waiting {
-			iou_cut_parked(mut env, mut conn, limits, active_conns)
+			iou_cut(mut env, mut conn, limits, active_conns)
 			return
 		}
 		conn.out_waiting = conn.response_buffer.len
@@ -50,20 +50,21 @@ fn iou_send_parked(mut env IouEnv, mut conn io_uring.Connection, limits Limits, 
 	}
 }
 
-// iou_cut_parked ends the connection of a parked request that can answer nobody
-// any more: its watch is torn down as for a client that left, and what it wrote
-// is dropped.
+// iou_cut ends a connection that can answer nobody any more, parked or taken
+// over: its watch is torn down as for a client that left, and what it wrote is
+// dropped.
 @[noinline]
-fn iou_cut_parked(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
+fn iou_cut(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
 	ext_fd := conn.awaiting_fd
 	iou_unpark(env.worker, mut conn)
 	env.iou_detach_rejected_watch(ext_fd, unsafe { &conn })
-	if conn.out_buf.len == 0 {
+	if conn.out_buf.len == 0 && !conn.recv_armed {
 		iou_release(env.worker, mut conn, active_conns, limits.max_connections > 0)
 		return
 	}
-	// The kernel still reads out_buf: the shutdown completes the send, and the
-	// connection is released there.
+	// The kernel still reads out_buf, or writes to read_buf: the shutdown
+	// completes both, and the connection is released by the last of them.
+	conn.read_deadline = 0
 	conn.response_buffer.clear()
 	conn.close_after_send = true
 	C.shutdown(conn.fd, C.SHUT_RDWR)
@@ -97,14 +98,10 @@ fn handle_io_uring_parked_write(cqe &io_uring.Cqe, mut env IouEnv, limits Limits
 	conn.write_deadline = 0
 	if failed {
 		// The client is gone, or nothing would ever send the rest.
-		if conn.awaiting_fd >= 0 {
-			iou_cut_parked(mut env, mut *conn, limits, active_conns)
-		} else {
-			iou_release(env.worker, mut *conn, active_conns, limits.max_connections > 0)
-		}
+		iou_cut(mut env, mut *conn, limits, active_conns)
 		return
 	}
-	if conn.awaiting_fd < 0 {
+	if conn.awaiting_fd < 0 && (conn.takeover == unsafe { nil } || conn.close_after_send) {
 		iou_finish_resume(mut env, mut *conn, limits, active_conns)
 	} else if conn.response_buffer.len > 0 {
 		iou_send_parked(mut env, mut *conn, limits, active_conns)

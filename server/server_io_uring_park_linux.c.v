@@ -180,7 +180,7 @@ fn iou_on_park_timeout(mut env IouEnv, mut conn io_uring.Connection, limits Limi
 	if cont == unsafe { nil } {
 		// A park always has its watch, so this does not happen; if it did,
 		// nothing could ever resume the request: close it.
-		iou_cut_parked(mut env, mut conn, limits, active_conns)
+		iou_cut(mut env, mut conn, limits, active_conns)
 		return
 	}
 	if owned {
@@ -196,6 +196,9 @@ fn iou_on_park_timeout(mut env IouEnv, mut conn io_uring.Connection, limits Limi
 	event_loop.reason = .timeout
 	step := call_wake(cont, mut conn.response_buffer, ext_fd, false, udata, env.state, mut
 		event_loop)
+	if core.takeover_pending() {
+		iou_take_takeover(mut conn, step)
+	}
 	// Any other watch stays in place while the continuation runs, so a re-arm
 	// of the same fd updates it there. One it stops waiting on ends as any
 	// that its request leaves: a tombstone consumes the reply still due on a
@@ -276,6 +279,9 @@ fn iou_disarm_hangup(worker &io_uring.Worker, mut conn io_uring.Connection) {
 // to go on answering, and the client may still be reading. If it is not, the
 // socket fails, and that watch reports it.
 //
+// A taken-over connection is closed whatever came before the FIN
+// (core.ConnHandler): its protocol has a goodbye of its own.
+//
 // A connection that is not parked needs none of this: its recv or its send
 // reports the same.
 @[noinline]
@@ -293,7 +299,7 @@ fn handle_io_uring_hangup(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, acti
 		return
 	}
 	failed := u32(cqe.res) & (io_uring.pollerr | io_uring.pollhup) != 0
-	if !failed {
+	if !failed && conn.takeover == unsafe { nil } {
 		if conn.read_buf.len > 0 {
 			return
 		}
@@ -312,7 +318,7 @@ fn handle_io_uring_hangup(cqe &io_uring.Cqe, mut env IouEnv, limits Limits, acti
 // have closed only its half, and still read (RFC 9112 §9.6).
 fn iou_client_left(mut env IouEnv, mut conn io_uring.Connection, failed bool, limits Limits, active_conns &core.Counter) {
 	if failed {
-		iou_cut_parked(mut env, mut conn, limits, active_conns)
+		iou_cut(mut env, mut conn, limits, active_conns)
 		return
 	}
 	iou_inflight_add(env.worker, 1) // until what it owes is counted by its send
