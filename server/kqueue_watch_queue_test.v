@@ -933,6 +933,19 @@ fn test_only_its_own_request_watches_a_clients_socket() {
 	}
 	assert w.watches[c].udata == voidptr(u64(1))
 	assert !w.conns[c].write_armed
+	// Closed, its number may be another file's before the batch ends. That one is
+	// anybody's to watch.
+	mut cs := w.conns[c]
+	w.close_conn(c, mut cs)
+	r, _ := qt_pipe()
+	if r != c {
+		assert C.dup2(r, c) == c
+	}
+	for client in [-1, other] {
+		mut l := qt_loop(w, client)
+		l.watch_fd(c, .readable, qt_cont, voidptr(u64(4)))
+		assert l.last_watched == c, 'connection ${client}: a file with the number of a closed connection'
+	}
 }
 
 // kqueue does not take every fd for every interest: a kqueue is never writable.
