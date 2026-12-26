@@ -81,21 +81,19 @@ fn (mut w KqWorker) stop() {
 	}
 	w.notify_closed()
 	// What is left in the kqueue: out, so that close_unseen finds connections
-	// only.
+	// only. An idle fd of the program's, which it watched before, is there too.
 	for fd in 0 .. w.watches.len {
-		if !w.watches[fd].armed || w.closed_under(fd) {
+		if w.watches[fd].gen == 0 || w.is_unseen(fd) {
 			continue
 		}
-		if w.watches[fd].client_fd == kq_watch_background && !w.watches[fd].persistent
-			&& w.watches[fd].queue.len == 0 {
+		if w.watches[fd].armed && w.watches[fd].client_fd == kq_watch_background
+			&& !w.watches[fd].persistent && w.watches[fd].queue.len == 0 && !w.closed_under(fd) {
 			C.close(fd)
 			continue
 		}
-		kqueue.change_fd_in_kqueue(w.kq, fd, if w.watches[fd].writable {
-			kqueue.evfilt_write
-		} else {
-			kqueue.evfilt_read
-		}, kqueue.ev_delete, unsafe { nil })
+		for filter in [kqueue.evfilt_read, kqueue.evfilt_write]! {
+			kqueue.change_fd_in_kqueue(w.kq, fd, filter, kqueue.ev_delete, unsafe { nil })
+		}
 	}
 }
 

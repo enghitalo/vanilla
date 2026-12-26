@@ -1,4 +1,4 @@
-// vtest build: linux
+// vtest build: !windows
 // A caller-owned fd that several requests wait on, some to write and some to
 // read (vanilla#445). It is watched for what the first of them waits for; the
 // interest of one behind counts once its turn comes (core/stream_watch.v).
@@ -23,7 +23,8 @@
 //   - a head that asks for something else once it has run once keeps its turn;
 //   - a hang-up runs them all;
 //   - a refused watch_fd_stream leaves the fd as it was.
-// Takeover is inert under tcc (#173): run with gcc or clang.
+// Takeover is inert under tcc (#173): run with gcc or clang. On epoll and on
+// kqueue.
 import core
 import server
 import sync.stdatomic
@@ -47,6 +48,9 @@ fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
 
 const sf_max = 10
+const sf_backend = unsafe { server.IOBackend(0) } // epoll, or kqueue
+// new_server ignores SIGPIPE, for a macOS without the flag.
+const sf_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
 
 // SfWait is what one wait is given (its payload).
 struct SfWait {
@@ -115,7 +119,7 @@ fn sf_run(mut out []u8, fd int, failed bool, mut w SfWait, mut el core.EventLoop
 	n := if w.kind == `r` {
 		C.vanilla_recv(fd, &c, 1, C.MSG_DONTWAIT)
 	} else {
-		C.vanilla_send(fd, &b, 1, C.MSG_DONTWAIT | C.MSG_NOSIGNAL)
+		C.vanilla_send(fd, &b, 1, C.MSG_DONTWAIT | sf_msg_nosignal)
 	}
 	if n != 1 {
 		stdatomic.add_i64(&s.unready, 1)
@@ -207,12 +211,13 @@ fn sf_start(parked bool) !SfRig {
 	}
 	mut sv := [2]i32{}
 	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	C.fcntl(int(sv[0]), C.F_SETFL, C.O_NONBLOCK) // on macOS MSG_DONTWAIT does not stop a large send from waiting
 	stdatomic.store_i64(&s.fd, i64(sv[0]))
 	mut rig := SfRig{
 		parked: parked
 		peer:   int(sv[1])
 		h:      vtest.start(server.ServerConfig{
-			io_multiplexing: .epoll
+			io_multiplexing: sf_backend
 			workers:         1
 			handler:         sf_handler
 		})!
