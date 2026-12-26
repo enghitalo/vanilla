@@ -26,12 +26,23 @@ import time
 //   - a response may end with trailers: write_response_body(end_stream=false)
 //     then write_response_trailers, which waits behind any DATA still parked
 //     on flow control (gRPC's grpc-status travels this way).
+//   - so does one that has no end in sight (server-sent events): its parts may
+//     come from any later call, while is_open. unsent tells how much of them
+//     the client has not made room for.
 //   - how much one call appends to `out` is up to the caller: limit_output
 //     holds the response DATA past a bound back, resume_output goes on with it.
 //   - trailers are decoded (HPACK state is connection-global and MUST see
 //     every block) but not surfaced; PRIORITY is parsed and ignored.
 //   - errors follow RFC 9113 §5.4: connection-fatal ones append a GOAWAY and
 //     report close; refused/overflowing streams get RST_STREAM.
+//
+// The least that answers a request, with `block` a const made once with the
+// encode_* functions (hpack.v):
+//
+//   if req.method() == 'GET' && req.path() == '/' {
+//       conn.write_response_headers(mut out, req.stream_id, block, false)
+//       conn.write_response_data(mut out, req.stream_id, body)
+//   }
 
 // Http2Request is one complete request: decoded header list (pseudo-headers
 // like :method/:path included, in wire order) plus the reassembled body. Both
@@ -44,6 +55,33 @@ pub:
 	stream_id u32           // the stream to answer on
 	headers   []HeaderField // pseudo-headers first, then the regular fields, as sent
 	body      []u8          // the DATA payloads, reassembled
+}
+
+// method is the request's :method, a view that lives as long as `headers`.
+pub fn (r &Http2Request) method() string {
+	return r.pseudo_header(':method')
+}
+
+// path is the request's :path, query included: a view that lives as long as
+// `headers`. Empty for CONNECT, which has none.
+pub fn (r &Http2Request) path() string {
+	return r.pseudo_header(':path')
+}
+
+// pseudo_header is the value of one of them. They come before the other fields:
+// consume lets no other request through.
+@[direct_array_access]
+fn (r &Http2Request) pseudo_header(name string) string {
+	for i in 0 .. r.headers.len {
+		f := unsafe { &r.headers[i] }
+		if f.name == name {
+			return f.value
+		}
+		if f.name[0] != `:` {
+			break
+		}
+	}
+	return ''
 }
 
 // max_concurrent_streams is advertised in the server preface SETTINGS and
@@ -1446,7 +1484,7 @@ pub fn (mut c ServerConn) write_response_data(mut out []u8, stream_id u32, body 
 
 // write_response_body is write_response_data with the ending left to the
 // caller: end_stream=false sends the body without END_STREAM and keeps the
-// stream open for write_response_trailers.
+// stream open, for the next part or for write_response_trailers.
 pub fn (mut c ServerConn) write_response_body(mut out []u8, stream_id u32, body []u8, end_stream bool) {
 	mut s := c.streams.get(stream_id) or { return }
 	if body.len == 0 {
@@ -1537,6 +1575,22 @@ fn (mut c ServerConn) drop_sent(mut s StreamState) {
 		}
 	}
 	s.pending_off = 0
+}
+
+// unsent is how many bytes of a stream's response DATA wait, for the client's
+// windows or for limit_output. An open response is kept whole however much its
+// caller writes: one that writes for as long as the client stays asks this
+// first, and leaves out what a slow client has no room for.
+//
+// 0 is also the answer for a stream that is over: is_open tells the two apart.
+// And it does not count what went to `out` already: a client that opens huge
+// windows, and then stops reading its socket, has it at 0 while the server's own
+// buffer fills, up to limit_output, or without one until the server closes the
+// connection (core.max_pending_write_bytes). To write only when what came before
+// has left the server, ask for a wake_on_flush (core.EventLoop).
+pub fn (c &ServerConn) unsent(stream_id u32) int {
+	s := c.streams.get(stream_id) or { return 0 }
+	return s.pending.len - s.pending_off
 }
 
 // write_response_trailers ends an open response (write_response_body with

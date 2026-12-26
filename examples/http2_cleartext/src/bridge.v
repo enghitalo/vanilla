@@ -64,15 +64,20 @@ mut:
 @[heap]
 struct Worker {
 	app core.Handler = handle // the application behind the bridge
+	// what answers before it, without the bridge (native.v); nil: nothing does
+	native NativeRoute = unsafe { nil }
 	// how long an upload may pause: what HTTP/1.1 gives a whole request
 	upload_wait_ms int = limits.read_timeout_ms
+	tick_ms        int = 1000 // how often GET /events sends one
 mut:
 	free_bridges []&BridgeState
 	free_waits   []&StreamWait
 }
 
 fn make_worker() voidptr {
-	return &Worker{}
+	return &Worker{
+		native: native_route
+	}
 }
 
 // app_of is the handler that serves the requests of HTTP/2 connections.
@@ -311,6 +316,13 @@ fn serve_or_refuse(mut bridge BridgeState, req http2.Http2Request, mut out []u8,
 	if bridge.waits.len >= http2.max_concurrent_streams {
 		bridge.conn.abort_stream(mut out, req.stream_id, .refused_stream)
 		return
+	}
+	if worker_state != unsafe { nil } {
+		native := unsafe { &Worker(worker_state) }.native
+		if native != unsafe { nil }
+			&& call_native(native, mut bridge, req, mut out, worker_state, mut event_loop) {
+			return
+		}
 	}
 	serve_http2_request(mut bridge, req, mut out, client_fd, worker_state, mut event_loop)
 }

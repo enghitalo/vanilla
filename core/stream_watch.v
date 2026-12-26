@@ -116,7 +116,8 @@ pub type StreamWatchFn = fn (mut event_loop EventLoop, fd int, interest WatchInt
 //     over or is closing;
 //   - for a fd below 0, one that the event loop does not take (a regular
 //     file, on epoll), the connection's own socket, and one that has a wait
-//     already and is not `persistent`;
+//     already, unless both are `persistent` (a parked request whose
+//     continuation runs may still count as one);
 //   - for a payload whose wait is on another fd (cancel that one, or move it
 //     from its own continuation); and, in the .timeout run of a persistent
 //     fd, for its payload on another fd: the reply of this one is still due to
