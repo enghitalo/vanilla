@@ -199,6 +199,10 @@ fn iou_end_worker(mut env IouEnv, limits Limits, active_conns &core.Counter, on_
 	w.accept_armed = false
 	env.iou_stop_accepting()
 
+	if env.pushing {
+		env.iou_cancel_all_waits()
+	}
+
 	// The sockets of connections, which a watch may be on too: closed once.
 	mut is_conn := []bool{len: env.watches.len}
 	for i in w.used_lo .. w.conns.len {
@@ -220,7 +224,7 @@ fn iou_end_worker(mut env IouEnv, limits Limits, active_conns &core.Counter, on_
 			iou_release(w, mut w.conns[i], active_conns, limits.max_connections > 0)
 		}
 	}
-	iou_notify_closed(mut env)
+	iou_notify_closed(mut env, limits, active_conns)
 	if on_worker_stop != unsafe { nil } {
 		on_worker_stop(env.state)
 	}
