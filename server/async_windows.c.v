@@ -1097,7 +1097,7 @@ fn (mut w WinWorker) serve(fd int, mut cs WinConn, got int) {
 // (drain_requests) and keeps the per-request state in step; a taken-over
 // connection's bytes go to its ConnHandler instead (drain_takeover). Returns false
 // when the connection is now closing (begin_close): a framing error, a
-// .close, a flood, or a request past Limits.max_request_bytes.
+// .close, or a request past Limits.max_request_bytes.
 @[direct_array_access]
 fn (mut w WinWorker) dispatch(fd int, mut cs WinConn) bool {
 	if cs.takeover != unsafe { nil } {
@@ -1147,10 +1147,11 @@ fn (mut w WinWorker) dispatch(fd int, mut cs WinConn) bool {
 
 // drain_requests answers every complete buffered request into write_buf, in
 // order, until one parks: the requests behind a parked one wait for its
-// continuation, and those behind a large file region may have to wait for the
-// file (file_first). Returns false if the connection must close once what was
-// appended is out (a framing error, .close, a flood, or a .suspend that armed
-// no watch, which nothing would ever resume).
+// continuation, and those behind a large file region, or more than
+// core.max_pending_write_bytes unsent, may have to wait for that (file_first).
+// Returns false if the connection must close once what was appended is out (a
+// framing error, .close, or a .suspend that armed no watch, which nothing would
+// ever resume).
 @[direct_array_access]
 fn (mut w WinWorker) drain_requests(fd int, mut cs WinConn) bool {
 	mut pos := 0
@@ -1167,11 +1168,12 @@ fn (mut w WinWorker) drain_requests(fd int, mut cs WinConn) bool {
 		// A file region an earlier request queued goes ahead of anything
 		// appended from here on: this request's response, or the error that
 		// ends the batch. After a short read, what is there goes out, then the
-		// close.
-		if cs.file_remaining > 0 {
+		// close. And with more than the cap unsent, all of that goes out first:
+		// the client may be reading, so it is not cut (#512).
+		if cs.file_remaining > 0 || cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
 			sent := w.file_first(fd, mut cs, core.max_pending_write_bytes)
 			if sent == 0 {
-				break // held: this request waits for the file
+				break // held: this request waits for what is unsent
 			}
 			if sent < 0 {
 				alive = false
@@ -1223,10 +1225,6 @@ fn (mut w WinWorker) drain_requests(fd int, mut cs WinConn) bool {
 			// the write buffer first; one that came short, or is too large
 			// for that, ends the connection once what is there is out.
 			alive = win_takeover_file(mut cs)
-			break
-		}
-		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
-			alive = false // peer pipelines without reading responses
 			break
 		}
 	}
@@ -1381,7 +1379,7 @@ fn (mut w WinWorker) flush(fd int, mut cs WinConn) int {
 // sent ones (flush, at a full socket): the epoll worker's drop_sent, which has
 // the reasons (#479). Only past core.max_pending_write_bytes, with at least as
 // much sent as waits, and no more than that cap waiting: a larger rest has the next
-// upload wait for it, and most else that adds to it cut. No send is in the kernel meanwhile
+// request wait for it, and an application that adds to it cut. No send is in the kernel meanwhile
 // (they are not overlapped), and one that TLS has to retry may come from another
 // address (tls.Session.write_from).
 @[inline]

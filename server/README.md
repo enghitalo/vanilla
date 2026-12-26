@@ -254,7 +254,8 @@ pipelined behind a file is answered once the file is out: until then the
 connection reads and answers nothing more (the plain path instead reads the
 rest of the file into its write buffer, which past the 8 MiB cap closes the
 connection; not on IOCP, where a file past that cap holds a plain connection
-the same way).
+the same way). On poll and IOCP the cap itself closes nobody: the next request
+waits until what is unsent is out, for as long as `write_timeout_ms` lets it.
 `tls_config.set_ktls(false)` keeps every new connection on Mbed TLS (tests of
 that path, or an operator kill switch).
 

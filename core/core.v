@@ -582,11 +582,18 @@ pub:
 // backend falls back to it, and http2 caps a stream's body at it.
 pub const default_max_request_bytes = 8 * 1024 * 1024
 
-// max_pending_write_bytes is the write-side cap: a connection whose unsent
-// responses exceed it is closed, since a peer that pipelines requests but
-// never reads the answers would otherwise grow its write buffer without bound.
+// max_pending_write_bytes is the write-side cap: a peer that pipelines requests
+// but never reads the answers would otherwise grow its write buffer without
+// bound. With more than it unsent, the next request is neither read nor served
+// until all of that is out, so memory stops at about the cap plus one response.
+// Nobody is closed for it: a peer that never reads keeps its connection until
+// Limits.write_timeout_ms, which a server that faces clients it does not trust
+// should set. The poll and IOCP workers do so; epoll, io_uring and kqueue still
+// close the connection instead (vanilla#512).
+// Every backend closes it where the application writes without being asked by a
+// request: a taken-over connection, a parked request that goes on writing, and
+// server push.
 // Fixed, not a Limits field; it also caps ServerConfig.push_watermark_bytes.
-// Enforced by every backend.
 pub const max_pending_write_bytes = 8 * 1024 * 1024
 
 // idle_ms resolves the keep-alive idle budget: idle_timeout_ms when > 0,

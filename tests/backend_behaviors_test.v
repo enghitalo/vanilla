@@ -670,6 +670,143 @@ fn check_uploads_behind_a_file(backend server.IOBackend) ! {
 	assert sender.wait() == uploads
 }
 
+// BbParked is what a request of bb_pipelined_start parks with.
+struct BbParked {
+	ready  int // a fd that stays ready
+	served &core.Counter
+	most   &core.Counter
+}
+
+// bb_pipelined_start is a server that answers request n with bb_slow_answer(n):
+// at once, or, with parks, from the continuation of a park.
+fn bb_pipelined_start(backend server.IOBackend, served &core.Counter, most &core.Counter, parks bool, limits core.Limits) !&vtest.Harness {
+	mut handler := bb_slow_handler(served, most)
+	if parks {
+		wait := &BbParked{
+			ready:  testkit.signal_fd(true)
+			served: served
+			most:   most
+		}
+		handler = fn [wait] (_req []u8, mut _res []u8, _client_fd int, _worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+			event_loop.watch_fd_persistent(wait.ready, .readable, bb_parked_answer, voidptr(wait))
+			return .suspend
+		}
+	}
+	return vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		workers:         1
+		handler:         handler
+		limits:          limits
+	})
+}
+
+fn bb_parked_answer(mut out []u8, _ready_fd int, _failed bool, payload voidptr, _worker_state voidptr, mut _event_loop core.EventLoop) core.Step {
+	wait := unsafe { &BbParked(payload) }
+	if i64(out.len) > stdatomic.load_i64(&wait.most.n) {
+		stdatomic.store_i64(&wait.most.n, i64(out.len))
+	}
+	out << bb_slow_answer(stdatomic.load_i64(&wait.served.n))
+	stdatomic.add_i64(&wait.served.n, 1)
+	return .done
+}
+
+// bb_read_slow_answers reads n answers, each what bb_slow_answer says, and
+// returns how many came.
+fn bb_read_slow_answers(fd int, n int) int {
+	mut got := []u8{len: bb_slow_answer(0).len}
+	for i in 0 .. n {
+		mut at := 0
+		for at < got.len {
+			read := C.vanilla_recv(fd, unsafe { &got[at] }, u64(got.len - at), 0)
+			if read <= 0 {
+				return i
+			}
+			at += read
+		}
+		if got != bb_slow_answer(i) {
+			return i
+		}
+	}
+	return n
+}
+
+// check_pipelined_requests_wait_for_their_client: a client that sends a burst of
+// requests and reads nothing has the next one wait once more than
+// core.max_pending_write_bytes are unsent. It is not cut: it gets every answer,
+// in order, when it reads (vanilla#512). It ended its side meanwhile.
+fn check_pipelined_requests_wait_for_their_client(backend server.IOBackend, parks bool) ! {
+	served := &core.Counter{}
+	most := &core.Counter{} // bytes that were found in the write buffer
+	mut h := bb_pipelined_start(backend, served, most, parks, core.Limits{})!
+	defer {
+		h.stop()
+	}
+	fd := bb_slow_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	requests := 40
+	assert testkit.fd_write_all(fd, bb_pipeline(requests), 5000)
+	C.shutdown(fd, C.SHUT_WR)
+	mut answered := i64(-1)
+	for answered < 1 || answered != stdatomic.load_i64(&served.n) {
+		answered = stdatomic.load_i64(&served.n)
+		time.sleep(300 * time.millisecond)
+	}
+	assert answered < requests, '${backend}: all ${answered} requests were answered with nothing read'
+	got := bb_read_slow_answers(fd, requests)
+	assert got == requests, '${backend}: ${got} of ${requests} answers came'
+	assert bb_read_total(fd, 1) == 0, '${backend}: more than the answers came'
+	held := stdatomic.load_i64(&most.n)
+	assert held < 2 * core.max_pending_write_bytes + bb_slow_len, '${backend}: the write buffer held ${held} bytes'
+}
+
+// check_pipelined_requests_of_a_reader_are_all_answered: a client that sends
+// bursts and reads at the same time, as fast as it can, is not cut.
+fn check_pipelined_requests_of_a_reader_are_all_answered(backend server.IOBackend, parks bool) ! {
+	mut h := bb_pipelined_start(backend, &core.Counter{}, &core.Counter{}, parks, core.Limits{})!
+	defer {
+		h.stop()
+	}
+	fd := transport.dial_tcp('127.0.0.1', h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	assert testkit.fd_wait_writable(fd, 5000)
+	socket.set_blocking(fd, true)
+	requests := 100
+	sender := spawn testkit.fd_write_all(fd, bb_pipeline(requests), 20_000)
+	want := i64(requests) * bb_slow_answer(0).len
+	total := bb_read_total(fd, want)
+	assert total == want, '${backend}: cut after ${total} of ${want} bytes'
+	assert sender.wait()
+}
+
+// check_a_waiting_request_ends_with_the_write_timeout: for a client that never
+// reads, write_timeout_ms is what ends the wait (vanilla#339).
+fn check_a_waiting_request_ends_with_the_write_timeout(backend server.IOBackend) ! {
+	mut h := bb_pipelined_start(backend, &core.Counter{}, &core.Counter{}, false, core.Limits{
+		write_timeout_ms: 500
+		max_connections:  1
+	})!
+	defer {
+		h.stop()
+	}
+	fd := bb_slow_dial(h.port())!
+	defer {
+		transport.close_fd(fd)
+	}
+	assert testkit.fd_write_all(fd, bb_pipeline(40), 5000)
+	time.sleep(100 * time.millisecond)
+	for _ in 0 .. 100 {
+		if stdatomic.load_i64(&h.server_ref().active_conns.n) == 0 {
+			return
+		}
+		time.sleep(50 * time.millisecond)
+	}
+	assert false, '${backend}: still open'
+}
+
 // bb_read_total reads until it has want bytes, or the connection ends.
 fn bb_read_total(fd int, want i64) i64 {
 	mut got := []u8{len: 256 * 1024}
@@ -1964,6 +2101,36 @@ fn test_iocp_uploads_of_a_reader_are_all_answered() ! {
 	}
 }
 
+fn test_iocp_pipelined_requests_wait_for_their_client() ! {
+	$if windows {
+		check_pipelined_requests_wait_for_their_client(unsafe { server.IOBackend(0) }, false)!
+	}
+}
+
+fn test_iocp_pipelined_requests_of_a_reader_are_all_answered() ! {
+	$if windows {
+		check_pipelined_requests_of_a_reader_are_all_answered(unsafe { server.IOBackend(0) }, false)!
+	}
+}
+
+fn test_iocp_a_waiting_request_ends_with_the_write_timeout() ! {
+	$if windows {
+		check_a_waiting_request_ends_with_the_write_timeout(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_iocp_requests_that_park_wait_for_their_client() ! {
+	$if windows {
+		check_pipelined_requests_wait_for_their_client(unsafe { server.IOBackend(0) }, true)!
+	}
+}
+
+fn test_iocp_requests_that_park_of_a_reader_are_all_answered() ! {
+	$if windows {
+		check_pipelined_requests_of_a_reader_are_all_answered(unsafe { server.IOBackend(0) }, true)!
+	}
+}
+
 // Under tcc queue_file is refused.
 fn test_iocp_uploads_behind_a_file() ! {
 	$if windows && !tinyc {
@@ -2335,6 +2502,30 @@ fn test_poll_uploads_of_a_reader_are_all_answered() ! {
 	$if linux {
 		$if vanilla_poll ? {
 			check_uploads_of_a_reader_are_all_answered(.poll)!
+		}
+	}
+}
+
+fn test_poll_pipelined_requests_wait_for_their_client() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_pipelined_requests_wait_for_their_client(.poll, false)!
+		}
+	}
+}
+
+fn test_poll_pipelined_requests_of_a_reader_are_all_answered() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_pipelined_requests_of_a_reader_are_all_answered(.poll, false)!
+		}
+	}
+}
+
+fn test_poll_a_waiting_request_ends_with_the_write_timeout() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_a_waiting_request_ends_with_the_write_timeout(.poll)!
 		}
 	}
 }
