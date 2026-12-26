@@ -90,6 +90,7 @@ pub fn dial_tcp(ipv4 string, port int) !int {
 	if fd < 0 {
 		return error('dial_tcp: socket creation failed (WSA ${C.WSAGetLastError()})')
 	}
+	no_inherit(fd)
 	if C.connect(fd, voidptr(&addr), sizeof(C.transport_sockaddr_in)) != 0 {
 		e := C.WSAGetLastError()
 		C.closesocket(fd)
@@ -119,6 +120,7 @@ pub fn dial_unix(path string) !int {
 	if fd < 0 {
 		return error('dial_unix: socket creation failed (WSA ${C.WSAGetLastError()})')
 	}
+	no_inherit(fd)
 	if C.connect(fd, voidptr(&addr), sizeof(UnixAddr)) != 0 {
 		e := C.WSAGetLastError()
 		C.closesocket(fd)
@@ -127,6 +129,12 @@ pub fn dial_unix(path string) !int {
 	mut nb := u32(1)
 	C.ioctlsocket(fd, int(C.FIONBIO), &nb)
 	return fd
+}
+
+// no_inherit keeps a dialed socket out of the processes this one starts, as
+// transport_dial does (vanilla#315).
+fn no_inherit(fd int) {
+	C.SetHandleInformation(voidptr(u64(fd)), u32(C.HANDLE_FLAG_INHERIT), 0)
 }
 
 // close_fd closes a dialed fd — here so callers need no C declarations.

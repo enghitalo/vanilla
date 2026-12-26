@@ -284,23 +284,30 @@ fn test_only_the_head_decides_the_interest() {
 	assert unsafe { op != nil } && op.poll.events & iocp.afd_send != 0
 }
 
-// A clientless watch on the socket of a client that is parked on that socket: the
-// head has no poll there (its connection's receive resumes it), so the watch
-// arms one, for what the head waits for.
-fn test_a_watch_behind_a_head_on_its_own_socket() {
+// The socket of a connection is its own request's to watch. A watch on it for
+// anyone else is refused, and changes nothing there, whether its request waits on
+// it or not (vanilla#510).
+fn test_only_its_own_request_watches_a_clients_socket() {
 	mut w := qt_worker()
 	c := qt_conn(mut w, -1)
-	mut l := qt_loop(w, c)
-	l.watch_fd(c, .readable, qt_cont, voidptr(u64(1)))
-	assert !qt_at(w, c).armed()
-	mut bg := qt_loop(w, -1)
-	bg.watch_fd(c, .writable, qt_cont, voidptr(u64(2)))
-	assert bg.last_watched == c && qt_queue(w, c) == [win_watch_background]
-	assert qt_at(w, c).armed() && !qt_at(w, c).writable
-	w.next_head(c)
-	assert qt_at(w, c).client_fd == win_watch_background
-	op := unsafe { qt_wait(mut w) }
-	assert unsafe { op != nil } && op.poll.events & iocp.afd_send != 0
+	other := qt_conn(mut w, -1)
+	for parked in [false, true] {
+		mut own := qt_loop(w, c)
+		if parked {
+			own.watch_fd(c, .readable, qt_cont, voidptr(u64(1)))
+			assert own.last_watched == c
+		}
+		assert !own.watch_fd_background(c, .writable, qt_cont, voidptr(u64(2)))
+		for client in [-1, other] {
+			mut l := qt_loop(w, client)
+			l.watch_fd(c, .writable, qt_cont, voidptr(u64(3)))
+			assert l.last_watched == -1, 'connection ${client} watches the socket of ${c}'
+		}
+		at := qt_at(w, c)
+		assert at.client_fd == if parked { c } else { win_watch_free }
+		assert !at.armed() && at.queue.len == 0
+	}
+	assert qt_at(w, c).udata == voidptr(u64(1))
 }
 
 // A report runs the waiters it is for, in order, up to the first that waits

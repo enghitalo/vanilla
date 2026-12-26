@@ -256,7 +256,7 @@ fn (mut w WinWorker) deliver_wake(fd int, mut cs WinConn, reason core.WakeReason
 		unsafe {
 			cs.write_buf.len = 0
 		}
-		win_trim_buf(mut cs.write_buf)
+		win_trim_buf(mut cs.write_buf, w.write_buf_cap())
 		return true
 	}
 	if el.last_watched >= 0 && el.last_watched != cs.awaiting_fd {

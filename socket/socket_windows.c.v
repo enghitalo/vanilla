@@ -41,6 +41,15 @@ fn C.closesocket(s int) int
 fn C.ioctlsocket(s int, cmd int, argptr &u32) int
 fn C.htonl(hostlong u32) u32
 
+// no_inherit keeps a new socket out of the processes this one starts: Winsock
+// makes it inheritable. One that inherited it would hold the connection, or the
+// listener's port, after the server closed it (vanilla#315). Unlike SOCK_CLOEXEC
+// it comes after the socket: one started in between still inherits it, and
+// accept() has no way around that.
+fn no_inherit(fd int) {
+	C.SetHandleInformation(voidptr(u64(fd)), u32(C.HANDLE_FLAG_INHERIT), 0)
+}
+
 // Helper for client connections (for testing)
 pub fn connect_to_server_on_windows(port int) !int {
 	init_winsock() or {
@@ -85,6 +94,7 @@ pub fn create_server_socket_on_windows(port int) !int {
 	if server_fd < 0 {
 		return wsa_listen_error(-1, 'socket', port)
 	}
+	no_inherit(server_fd)
 
 	// The listening socket stays BLOCKING on purpose: the IOCP backend accepts
 	// from a plain blocking accept() loop (no readiness reactor exists to poll

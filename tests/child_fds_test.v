@@ -1,4 +1,4 @@
-// vtest build: macos
+// vtest build: !linux
 // suite: one-at-a-time io_uring
 // A process a handler starts must not inherit the server's descriptors (#315).
 // One that did would hold the listener, so its port or its path stays taken
@@ -10,8 +10,7 @@
 // on Windows the flag of each socket tells what one would inherit. What was there
 // before the server existed (the test runner's own) does not count.
 //
-// macOS only for now. Linux and Windows still leak (#315): a system joins with
-// its branch in cf_child_fds and its name in the header above.
+// Not on Linux for now, which still leaks (#315).
 import os
 import server
 import core

@@ -588,7 +588,8 @@ concatenates, interpolates or allocates per request. The
 - **Found while verifying:** [#290](https://github.com/enghitalo/vanilla/issues/290)
   (`VANILLA_PIN_CPUS` pins to absolute CPU numbers and escapes a `taskset`
   mask), [#296](https://github.com/enghitalo/vanilla/issues/296) (the epoll
-  pool keeps grown per-connection buffers for good; io_uring frees them).
+  pool keeps grown per-connection buffers for good; io_uring, IOCP and poll
+  free them).
 
 ### 46. Example Walkthroughs — ✅ RESOLVED
 - **Resolution:** every example directory has a README, on one template

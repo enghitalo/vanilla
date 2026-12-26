@@ -22,7 +22,7 @@ mut:
 const tw = &TwShared{}
 
 // tw_file_len is the region GET /file and GET /take hand off: more than a
-// pooled write buffer may keep (win_write_buf_keep), and than Windows takes for
+// pooled write buffer may keep (win_write_buf_cap), and than Windows takes for
 // a client that reads nothing (two sends of win_send_chunk).
 const tw_file_len = i64(4 * 1024 * 1024)
 
@@ -130,7 +130,7 @@ fn tw_closed_mid_response(reqs string) !&WinConn {
 }
 
 // A connection's state goes back to the pool as a fresh one would be, with a
-// write buffer no larger than win_write_buf_keep, whatever the connection was
+// write buffer no larger than win_write_buf_cap, whatever the connection was
 // doing when it closed:
 //   - an upgrade whose file region was read in, still going out;
 //   - an upgrade whose file region was too large to read in (the takeover is
@@ -165,23 +165,65 @@ fn test_a_pooled_state_starts_afresh() ! {
 		assert next.http_end == 0, '${what}: the next connection starts with http_end ${next.http_end}'
 		assert next.takeover == unsafe { nil }, what
 		assert next.write_buf.len == 0 && next.write_off == 0 && next.read_buf.len == 0, what
-		assert next.write_buf.cap <= win_write_buf_keep, '${what}: the pool kept a write buffer of ${next.write_buf.cap} bytes'
+		assert next.write_buf.cap == win_write_buf_cap, '${what}: the pool kept a write buffer of ${next.write_buf.cap} bytes'
 		assert next.file_fd == -1 && next.file_remaining == 0 && next.file_off == 0, what
 		assert !next.held && !next.eof && !next.close_after_flush && !next.closing, what
 		assert win_pending_own(next) == 0, what
 	}
 }
 
-// A buffer within the bound is kept as it is; one that grew past it is
-// replaced by a fresh, empty one.
+// A buffer of its first size is kept as it is; one that grew is replaced by a
+// fresh, empty one.
 fn test_win_trim_buf() {
-	mut small := []u8{len: 10, cap: win_write_buf_keep}
+	mut small := []u8{len: 10, cap: win_write_buf_cap}
 	kept := small.data
-	win_trim_buf(mut small)
-	assert small.data == kept && small.len == 10 && small.cap == win_write_buf_keep
-	mut big := []u8{len: 3, cap: win_write_buf_keep + 1}
-	win_trim_buf(mut big)
+	win_trim_buf(mut small, win_write_buf_cap)
+	assert small.data == kept && small.len == 10 && small.cap == win_write_buf_cap
+	mut big := []u8{len: 3, cap: win_write_buf_cap + 1}
+	win_trim_buf(mut big, win_write_buf_cap)
 	assert big.len == 0 && big.cap == win_write_buf_cap
+	$if !gcboehm ? {
+		assert big.flags.has(.noslices)
+	}
+}
+
+// A request is a window on the read buffer. An append to the handler's own copy
+// of that array moves it to a new block, and leaves the read buffer alone.
+fn test_a_copy_of_the_request_can_grow() {
+	mut buf := win_conn_buf(64)
+	buf << 'GET / HTTP/1.1'.bytes()
+	mut req := win_buf_view(buf, 4, 1)
+	req << `x`
+	assert req.bytestr() == '/x' && buf.bytestr() == 'GET / HTTP/1.1'
+}
+
+// A closed connection leaves the pool buffers of their first size, whatever it
+// needed. Its read buffer stays as it is while the kernel has a receive into it
+// (vanilla#296).
+fn test_a_closed_connection_leaves_small_buffers() ! {
+	port := iocp.create_iocp(1)!
+	mut w := &WinWorker{
+		port:   port
+		conns:  []&WinConn{len: win_table_min, init: unsafe { nil }}
+		active: &core.Counter{
+			n: 1
+		}
+	}
+	mut l := net.listen_tcp(.ip, '127.0.0.1:0')! // for a socket that close_conn may close
+	fd := l.sock.handle
+	mut cs := w.conn_for(fd)
+	cs.read_buf << []u8{len: 2 * win_read_buf_cap}
+	cs.write_buf << []u8{len: 2 * win_write_buf_cap}
+	cs.receiving = win_recv_data
+	into := cs.read_buf.data
+	w.close_conn(fd, mut cs)
+	assert w.free_conns.len == 0
+	assert cs.read_buf.data == into && cs.read_buf.cap > win_read_buf_cap
+	cs.receiving = win_recv_none
+	w.release(mut cs)
+	assert w.free_conns.len == 1
+	assert cs.read_buf.cap == win_read_buf_cap && cs.write_buf.cap == win_write_buf_cap
+	iocp.close_handle(port)
 }
 
 // What counts against the limits on a peer that does not read: everything

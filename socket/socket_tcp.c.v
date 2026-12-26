@@ -146,8 +146,8 @@ pub fn set_nosigpipe(fd int) {
 
 // accept_client accepts a connection and returns a NON-BLOCKING client fd
 // (or <0). On Linux this is a single accept4() syscall; elsewhere it falls
-// back to accept() + fcntl (+ SO_NOSIGPIPE on darwin). On macOS a process the
-// server starts does not inherit it (vanilla#315).
+// back to accept() + fcntl (+ SO_NOSIGPIPE on darwin). On macOS and Windows a
+// process the server starts does not inherit it; on Linux it does (vanilla#315).
 pub fn accept_client(server_fd int) int {
 	$if linux {
 		return C.accept4(server_fd, C.NULL, C.NULL, C.SOCK_NONBLOCK)
@@ -162,6 +162,7 @@ pub fn accept_client(server_fd int) int {
 		// (the epoll backend gets the same safety from O_NONBLOCK + EAGAIN).
 		fd := C.accept(server_fd, C.NULL, C.NULL)
 		if fd >= 0 {
+			no_inherit(fd)
 			set_blocking(fd, false)
 		}
 		return fd
