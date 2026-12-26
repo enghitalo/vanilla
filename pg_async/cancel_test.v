@@ -289,8 +289,8 @@ fn ct_listener() !CtListener {
 
 // A CancelRequest whose connect is still in progress waits for it on a
 // background watch, then goes out as protocol 3.0 lays it out. Where no
-// background watch can run (the poll backend) cancel()
-// fails and leaves nothing behind; while one is in flight a second cancel()
+// background watch can run (the poll backend) cancel() fails, unless the connect
+// was over at once, and leaves nothing behind; while one is in flight a second cancel()
 // is a no-op; without BackendKeyData there is nothing to send.
 fn test_cancel_waits_for_its_connect_on_a_background_watch() ! {
 	ls := ct_listener()!
@@ -333,7 +333,8 @@ fn test_cancel_waits_for_its_connect_on_a_background_watch() ! {
 	in_flight := l.fd
 	c.cancel(mut el)! // one is on its way: no second connection
 	assert l.fd == in_flight
-	// Accepting the session frees the queue: the retransmitted SYN gets in.
+	// Where the queue is full, accepting the session frees it: the retransmitted
+	// SYN gets in.
 	server_side := C.accept(ls.lfd, unsafe { nil }, unsafe { nil })
 	defer {
 		C.close(server_side)
@@ -344,16 +345,16 @@ fn test_cancel_waits_for_its_connect_on_a_background_watch() ! {
 	for sent > 0 {
 		assert C.pg_async_wait(ls.lfd, C.POLLIN, 5000) > 0, '${sent} requests did not arrive'
 		cancel_side := C.accept(ls.lfd, unsafe { nil }, unsafe { nil })
-		mut got := [16]u8{}
+		mut got := [32]u8{} // room for a second one, which must not be there
 		assert C.pg_async_wait(cancel_side, C.POLLIN, 2000) > 0
-		n := C.vanilla_read(cancel_side, &got[0], 16)
+		n := C.vanilla_read(cancel_side, &got[0], 32)
 		C.close(cancel_side)
 		if n == 0 && ct_connects_at_once {
 			continue // the one that found no background watch: it had connected
 		}
 		assert n == 16
 		// Int32(16) Int32(80877102) Int32(42) and the key.
-		assert got == [u8(0), 0, 0, 16, 0x04, 0xd2, 0x16, 0x2e, 0, 0, 0, 42, 1, 2, 3, 4]!
+		assert got[..16] == [u8(0), 0, 0, 16, 0x04, 0xd2, 0x16, 0x2e, 0, 0, 0, 42, 1, 2, 3, 4]
 		sent--
 	}
 }
