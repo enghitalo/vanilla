@@ -47,8 +47,8 @@ const tp_ok_head = 'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: keep-ali
 // small (SO_SNDBUF, which also stops its autotuning) and tp_slow_reader the
 // client's receive buffer, so the worker must park it and drain it on
 // EPOLLOUT, whatever the host's tcp_wmem / tcp_rmem. It stays well under the
-// 8 MiB pending-write cap (core.max_pending_write_bytes), which would close
-// the connection instead.
+// 8 MiB pending-write cap (core.max_pending_write_bytes), past which the next
+// request would wait as well.
 const tp_big_req = 'GET /big HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const tp_big_len = 2 * 1024 * 1024
 const tp_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nConnection: keep-alive\r\n\r\n'.bytes()

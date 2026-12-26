@@ -145,8 +145,8 @@ fn tls_send(mut cs ConnState, fd int, ptr &u8, len int) int {
 // handshake's next step. Returns true when the caller goes on to serve the
 // connection (established, maybe with a request already waiting), false
 // while the handshake waits, after it failed and closed the connection, or
-// while the connection is held behind a file (send_file_first): what the
-// client sent then waits until the file is out, as on the plain path.
+// while the connection is held behind what it owes (ConnState.held): what the
+// client sent then waits until that is out, as on the plain path.
 @[noinline]
 fn tls_on_readable(epoll_fd int, fd int, ev u32, mut cs ConnState, active_conns &core.Counter, mut st PlainState) bool {
 	fin := ev & u32(C.EPOLLRDHUP) != 0
@@ -330,6 +330,7 @@ fn tls_file_chunk(mut cs ConnState) int {
 	}
 	cs.write_off = 0
 	cs.resp_seen = 0 // count_response's marks were places in what was there
+	cs.http_end = 0
 	want := if cs.file_remaining > tls_file_chunk_bytes {
 		i64(tls_file_chunk_bytes)
 	} else {

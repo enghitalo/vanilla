@@ -595,9 +595,8 @@ fn on_writable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev u32
 		return // connection closed — skip the EPOLLIN half of this event
 	}
 	mut cs := unsafe { known }
-	// The file that held the connection is out (send_file_first): serve what
-	// waited behind it now (an HTTPS request, or a 100 Continue owed), as if
-	// the client had spoken; no edge reports bytes already read.
+	// What held the connection is out (send_file_first): serve what waited behind
+	// it now, as if the client had spoken; no edge reports bytes already read.
 	resumed := cs.held && cs.write_off >= cs.write_buf.len && cs.file_remaining <= 0
 	if resumed {
 		cs.held = false

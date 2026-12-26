@@ -233,12 +233,15 @@ works over TLS too: pipelining, `.suspend` with park deadlines and
 `watch_fd_background`, takeover (WebSocket over TLS), server push
 (`subscribe`, the mailbox, `wake_after`), `on_worker_start`, streamed large
 uploads and `Expect: 100-continue`, and a `.close` that sends all of its
-response before it closes. The limits are the same as well: a peer that
-pipelines without reading is closed once the worker holds 8 MiB unsent for
-it (`core.max_pending_write_bytes`), so hand a large body off with
-`core.queue_file` rather than appending it whole. Two things differ: a read
-timeout closes silently (no 408: it would go out as plaintext), and code that
-touches the client socket itself sees TLS records, not HTTP, on a
+response before it closes. The limits are the same as well: once the worker
+holds more than 8 MiB unsent for a peer (`core.max_pending_write_bytes`), the
+peer's next request waits until all of it is out. Nobody is closed for that, so
+a peer that never reads stays until `write_timeout_ms`: set it on a server whose
+clients you do not trust. (What a taken-over connection, a parked request or
+server push goes on writing does close the connection past that cap.) Hand a
+large body off with `core.queue_file` rather than appending it whole. Two things
+differ: a read timeout closes silently (no 408: it would go out as plaintext),
+and code that touches the client socket itself sees TLS records, not HTTP, on a
 userspace-TLS connection (a readable watch on the client's own fd, or the
 fd-handoff pattern of `examples/video_stream`, where another thread writes to
 it).

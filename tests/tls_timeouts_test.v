@@ -56,7 +56,7 @@ const tt_ok_response = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep
 // (SO_SNDBUF, which also stops its autotuning) and the client pins its
 // receive buffer. So the worker must park the response and drain it on
 // EPOLLOUT. It stays well under the 8 MiB pending-write cap
-// (core.max_pending_write_bytes), which would close the connection instead.
+// (core.max_pending_write_bytes), past which the next request would wait as well.
 const tt_big_req = 'GET /big HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const tt_big_len = 2 * 1024 * 1024
 const tt_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: 2097152\r\nConnection: keep-alive\r\n\r\n'.bytes()

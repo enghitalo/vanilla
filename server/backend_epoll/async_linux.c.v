@@ -856,7 +856,7 @@ fn handle_readable(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, ev
 		cs.fin = true
 	}
 	// TLS (tls_conn_linux.c.v): the handshake comes first, a userspace session
-	// learns of every edge, and a connection held behind a file waits.
+	// learns of every edge, and a held connection waits (ConnState.held).
 	if cs.tls != tls_plain && !tls_on_readable(epoll_fd, fd, ev, mut cs, active_conns, mut st) {
 		return
 	}
@@ -1034,6 +1034,7 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 	// it, so the read loop below tests a local instead of loading the field
 	// before every recv.
 	plain := cs.tls == tls_plain
+	st.turn_sent = 0
 	// Drain requests ALREADY buffered before reading more. A `.done` resume hands
 	// this function a read_buf holding the requests that were pipelined BEHIND the
 	// parked one — they arrived long ago, so no further readable edge is coming on
@@ -1425,20 +1426,21 @@ fn install_takeover(mut cs ConnState, qt core.QueuedTakeover) bool {
 }
 
 // pending_own is how many unsent bytes count against the limits on a peer that
-// does not read (core.max_pending_write_bytes, the push watermark): on a
-// taken-over connection, not the file region that HTTP/1.1 left in the buffer
-// (up to http_end), which is a response's body, owed whatever its size, as one
-// sent with sendfile(2) is. file_fd says whether one is still there: the flush
-// that empties the buffer resets it.
+// does not read (core.max_pending_write_bytes, the push watermark): what a
+// parked request or a taken-over connection wrote that no request asks for one
+// by one. Not what was in the buffer when it parked, or was taken over (up to
+// http_end): the responses to the requests before it, a file region among them,
+// which only make the next request wait (drain_requests), and what it wrote before
+// it parked, which its client may be reading while it writes nothing more.
 @[inline]
 fn pending_own(cs &ConnState) int {
-	from := if cs.file_fd >= 0 && cs.http_end > cs.write_off { cs.http_end } else { cs.write_off }
-	return cs.write_buf.len - from
+	return cs.write_buf.len - int_max(cs.http_end, cs.write_off)
 }
 
 // cut_slow_reader closes a parked connection whose peer does not read what the
-// request goes on writing, once a flush has sent what it could: the cap that
-// drain_requests and drain_takeover hold a pipelining peer to (vanilla#471).
+// request goes on writing, once a flush has sent what it could (vanilla#471).
+// Nothing can make the request wait, as drain_requests does the next one: it is
+// woken by a fd of the app's.
 // True: the connection is closed, its watch with it.
 @[inline]
 fn cut_slow_reader(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainState, cs &ConnState) bool {
@@ -1594,10 +1596,9 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 	// of anything appended below, as in drain_requests. That also keeps drain_off
 	// honest, since everything before it answers earlier requests.
 	//
-	// Answered before its body is read, an upload would add its answer to all that
-	// a client which sends more of them than it reads has waiting (vanilla#506).
-	// Past the cap it is held until that is out: the client may well be reading,
-	// so it is not cut as in drain_requests.
+	// So do more unsent bytes than the cap, as there: answered before its body is
+	// read, an upload would add its answer to all that a client which sends more of
+	// them than it reads has waiting (vanilla#506).
 	if cs.file_remaining > 0 || cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
 		sent := send_file_first(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 		if sent < 0 {
@@ -1705,9 +1706,9 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 // response to write_buf, and STOPS at the first request that suspends (it parks;
 // the rest stay buffered and are drained when the watch resumes). Mirrors the
 // synchronous drain_requests but with the async step contract. Returns false if
-// the connection was closed (the caller must not touch it), or held: its file
-// did not fit the socket ahead of the next request (send_file_first), and the
-// caller leaves it as it is.
+// the connection was closed (the caller must not touch it), or held: its file,
+// or too many unsent bytes, go out ahead of the next request (send_file_first,
+// hold), and the caller leaves it as it is.
 @[direct_array_access; manualfree]
 fn drain_requests(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState, state voidptr) bool {
 	mut pos := 0
@@ -1727,9 +1728,12 @@ fn drain_requests(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, lim
 		// batch. If the socket cannot take all of it, the connection is held
 		// (send_file_first), and this request, complete, waits with no read
 		// deadline. Read into the buffer, a large file would take its size in
-		// memory, and be cut short at the cap below (#338). A small one is read
-		// into it, and goes out with the batch (file_ahead).
-		if cs.file_remaining > 0 {
+		// memory (#338). A small one is read into it, and goes out with the batch
+		// (file_ahead). More than core.max_pending_write_bytes of responses goes
+		// out first too: they pile up when the client pipelines and does not read,
+		// or not as fast (#512).
+		if cs.file_remaining > 0
+			|| cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
 			sent := file_ahead(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 			if sent < 0 {
 				return false
@@ -1816,22 +1820,12 @@ fn drain_requests(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, lim
 					return false
 				}
 				park_conn(mut st, mut cs, fd, event_loop.last_watched, event_loop.timeout_ms) // leftover stays buffered for resume
+				cs.http_end = cs.write_buf.len // what it writes from here on counts (pending_own)
 			}
 			.close {
 				flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 				return false
 			}
-		}
-
-		// Peer pipelines without reading responses: bail before the batch is
-		// unbounded. One flush, then the close — not flush_then_close: a peer
-		// that reads nothing would hold the connection open.
-		if cs.write_buf.len - cs.write_off > core.max_pending_write_bytes {
-			compact_read_buf(mut cs, pos)
-			if flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) {
-				close_conn(epoll_fd, fd, active_conns, mut st)
-			}
-			return false
 		}
 	}
 	compact_read_buf(mut cs, pos)
