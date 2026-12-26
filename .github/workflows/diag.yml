@@ -1,21 +1,28 @@
-name: diag windows hang-up
+name: diag windows takeover
 on:
   push:
-    branches: [ 'diag/**' ]
+    branches: [ 'diag/windows-takeover' ]
 jobs:
   diag:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: vlang/setup-v@v1.7
         with:
           version-file: .v-version
           clean: false
       - shell: bash
         run: |
-          rm -rf vlang || true
           set +e
-          v -cc gcc -o diag3.exe -run-only 'test_iocp_close_serves_nothing_more' tests/diag_close_test.v
-          for i in $(seq 1 40); do ./diag3.exe > out.txt 2>&1; rc=$?; echo "DIAG serves_nothing_more $i rc=$rc $(grep -o '[0-9]* of [0-9]* bytes.*' out.txt | head -1)"; if [ $rc != 0 ]; then grep -A3 'assert\|Message\|error' out.txt | head -8; fi; done
+          T=test_iocp_takeover_from_continuation_and_streamed_head
+          git worktree add ../w_main origin/main
+          git worktree add ../w_524 origin/fix/296-poll-iocp-buffers
+          git worktree add --detach ../w_fit origin/main
+          sed -i "s/'b'.repeat(16 \* 1024)/'b'.repeat(8 * 1024 - 'POST \/up HTTP\/1.1\\\\r\\\\nHost: x\\\\r\\\\nContent-Length: 2097152\\\\r\\\\n\\\\r\\\\n'.len)/" ../w_fit/tests/takeover_test.v
+          git -C ../w_fit diff | grep '^[+-]'
+          for w in main 524 fit; do (cd ../w_$w && v -cc gcc -no-parallel -run-only $T -o t.exe tests/takeover_test.v > b.txt 2>&1; ls -la t.exe); done
+          for r in 1 2 3; do for w in main 524 fit; do f=0; m=; for i in $(seq 1 40); do ../w_$w/t.exe > out.txt 2>&1 || { f=$((f+1)); m=$(grep Message out.txt | head -1); }; done; echo "DIAG $w round $r: $f of 40 failed $m"; done; done
           exit 0
