@@ -35,6 +35,8 @@
 //   * a client that is always some MiB behind gets every byte, in order: the
 //     worker moves what waits in its write buffer (vanilla#479) while Mbed TLS
 //     holds a record that has to be retried;
+//   * an upload waits, unread, while more than core.max_pending_write_bytes are
+//     owed to its client, and is answered once they are out (vanilla#506, kqueue);
 //   * event_loop.conn_id (vanilla#350): one id per connection, in its
 //     requests and their continuations, and another for the next one.
 // Each case runs over userspace Mbed TLS (set_ktls(false)) and, when the
@@ -110,6 +112,10 @@ const ta_more_len = 1 << 20
 // An upload large enough to be streamed (backend_epoll's sm_stream_body_above
 // is 1 MiB) rather than buffered.
 const ta_upload_len = 3 * 1024 * 1024
+// The answer to POST /big: two are more than core.max_pending_write_bytes and
+// what the sockets hold.
+const ta_big_len = 6 * 1024 * 1024
+const ta_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: 6291456\r\n\r\n'
 // GET /file: a 12 MiB sparse file handed to the worker (core.queue_file),
 // larger than the 8 MiB pending-write cap.
 const ta_file_len = 12 << 20
@@ -146,6 +152,7 @@ mut:
 	timeouts i64 // continuation runs of GET /hang with event_loop.timed_out()
 	closed   i64 // .closed notifications of push subscriptions
 	more     i64 // bytes that `more` lines were answered with
+	big      i64 // POST /big answered
 	mu       &sync.Mutex = sync.new_mutex()
 	handle   core.ConnHandle // the latest subscription, for the test to post to
 }
@@ -307,6 +314,17 @@ fn ta_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		// The head of a streamed upload (or a small buffered one): answered
 		// once the body is drained.
 		core.append_str(mut out, ta_up)
+		return .done
+	}
+	if ta_prefix(req, 'POST /big ') {
+		mut s := unsafe { ta }
+		stdatomic.add_i64(&s.big, 1)
+		core.append_str(mut out, ta_big_head)
+		old := out.len
+		unsafe {
+			out.grow_len(ta_big_len)
+			vmemset(&out[old], `u`, ta_big_len)
+		}
 		return .done
 	}
 	if ta_prefix(req, 'GET /sub ') {
@@ -477,8 +495,8 @@ fn ta_hang_done(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload v
 
 // ta_lines is the taken-over protocol: `ping` -> `pong`, `close` closes,
 // `wait` waits on a pipe that the test writes (ta.wait_w) without parking the
-// connection, `more` gets the next ta_more_len bytes of a pattern, anything
-// else is echoed.
+// connection, `hold` parks it on one, `more` gets the next ta_more_len bytes of
+// a pattern, anything else is echoed.
 fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker_state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
 	mut consumed := 0
 	for {
@@ -503,6 +521,13 @@ fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 			stdatomic.store_i64(&s.wait_w, i64(fds[1]))
 			ok := event_loop.watch_fd_stream(int(fds[0]), .readable, ta_stream_done, voidptr(ta))
 			core.append_str(mut out, if ok { 'waiting\n' } else { 'refused\n' })
+		} else if line.len == 4 && ta_prefix(line, 'hold') {
+			mut fds := [2]i32{}
+			C.pipe(&fds[0])
+			mut s := unsafe { ta }
+			stdatomic.store_i64(&s.wait_w, i64(fds[1]))
+			event_loop.watch_fd(int(fds[0]), .readable, ta_held, unsafe { nil })
+			return consumed, core.Step.suspend
 		} else if line.len == 4 && ta_prefix(line, 'more') {
 			small := 64 * 1024 // what waits does so in the write buffer
 			C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &small, 4)
@@ -517,6 +542,13 @@ fn ta_lines(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worke
 		}
 	}
 	return consumed, core.Step.done
+}
+
+// ta_held ends a `hold`.
+fn ta_held(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	C.close(ready_fd)
+	core.append_str(mut out, 'held\n')
+	return .done
 }
 
 // ta_stream_done answers a `wait`, with more than one TLS record.
@@ -1224,6 +1256,35 @@ fn check_tls_taken_over_client_close_is_noticed(backend server.IOBackend) ! {
 	}
 }
 
+// A taken-over client dies (a FIN, no close_notify) while its connection is
+// parked behind a full buffer, with more in the socket: the connection ends then,
+// not with the park, and nothing of what it had sent is served.
+fn check_tls_client_dies_behind_a_full_buffer(backend server.IOBackend) ! {
+	limit := 8192
+	for ktls in ta_ktls_runs() {
+		for more in [100, 3000, 12_000, 40_000] {
+			mut h := ta_start(backend, ktls, 1, server.Limits{ max_request_bytes: limit })!
+			mut s := unsafe { ta }
+			stdatomic.store_i64(&s.wait_w, -1)
+			mut c := ta_dial(h.port())!
+			c.write_string('GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+			greet := ta_read_n(mut c, ta_101.len + 'sub\n'.len)
+			c.write_string('hold\n' + 'line\n'.repeat((limit + more) / 5))!
+			time.sleep(100 * time.millisecond) // the buffer is full
+			C.shutdown(c.handle, C.SHUT_WR)
+			left := ta_until_none(mut h)
+			one := u8(1)
+			C.vanilla_write(int(stdatomic.load_i64(&s.wait_w)), &one, 1)
+			got := ta_read_until_close(mut c)
+			h.stop()
+			C.close(int(stdatomic.load_i64(&s.wait_w)))
+			assert greet == ta_101 + 'sub\n', 'ktls=${ktls}: got ${greet}'
+			assert left == 0, 'ktls=${ktls}, ${more} more: the connection outlived its client'
+			assert got == '', 'ktls=${ktls}, ${more} more: served after its client died: ${got.len} bytes'
+		}
+	}
+}
+
 // ta_with_end sends `reqs` and then the end of the stream (a close_notify,
 // or with `bare` a FIN and no close_notify) while the one worker naps in
 // another client's request, so it reads both in one pass. Returns what came
@@ -1414,6 +1475,25 @@ fn check_tls_uploads_wait_for_the_client(backend server.IOBackend) ! {
 	}
 }
 
+// The client ends its side in the middle of an upload: the answer before it, still
+// going out, arrives whole, and then the connection closes (vanilla#538).
+fn check_tls_cut_upload_keeps_the_answer_before_it(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_slow_dial(h.port())!
+		c.write_string('POST /much HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n')!
+		c.write_string('POST /up HTTP/1.1\r\nHost: x\r\nContent-Length: ${ta_upload_len}\r\n\r\n')!
+		c.write([]u8{len: 10_000})!
+		C.shutdown(c.handle, C.SHUT_WR)
+		time.sleep(200 * time.millisecond)
+		got := ta_read_until_close(mut c)
+		h.stop()
+		want := ta_much_head.len + ta_much_len
+		assert got.len == want, 'ktls=${ktls}: ${got.len} of ${want} bytes before the close'
+		assert got.starts_with(ta_much_head)
+	}
+}
+
 // The client is always 7 MiB behind, less than the cap: the write buffer is
 // never empty, and the socket is full in the middle of a record.
 fn check_tls_slow_reader_gets_every_byte(backend server.IOBackend) ! {
@@ -1440,6 +1520,42 @@ fn check_tls_slow_reader_gets_every_byte(backend server.IOBackend) ! {
 				got += n
 			}
 		}
+		c.shutdown() or {}
+		h.stop()
+	}
+}
+
+// Three uploads whose answers the client does not read: the third waits, with
+// part of its body in the TLS session and part in the socket.
+fn check_tls_upload_waits_for_the_answers_before_it(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut s := unsafe { ta }
+		stdatomic.store_i64(&s.big, 0)
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_slow_dial(h.port())!
+		chunk := []u8{len: 64 * 1024, init: `u`}
+		head := 'POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: ${ta_upload_len}\r\n\r\n'
+		for _ in 0 .. 2 {
+			c.write_string(head)!
+			for sent := 0; sent < ta_upload_len; sent += chunk.len {
+				c.write(chunk)!
+			}
+		}
+		c.write_string(head)!
+		c.write(chunk)!
+		time.sleep(300 * time.millisecond)
+		answered := stdatomic.load_i64(&s.big)
+		assert answered == 2, 'ktls=${ktls}: ${answered} uploads were answered, with none of it read'
+		answer := ta_big_head + 'u'.repeat(ta_big_len)
+		mut same := ta_read_n(mut c, 2 * answer.len) == answer + answer
+		assert same, 'ktls=${ktls}: not the two answers'
+		for sent := chunk.len; sent < ta_upload_len; sent += chunk.len {
+			c.write(chunk)!
+		}
+		same = ta_read_n(mut c, answer.len) == answer
+		assert same, 'ktls=${ktls}: not the answer to the one that waited'
+		c.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		assert ta_read_n(mut c, ta_ok.len) == ta_ok
 		c.shutdown() or {}
 		h.stop()
 	}
@@ -1576,6 +1692,12 @@ fn test_kqueue_tls_taken_over_client_close_is_noticed() ! {
 	}
 }
 
+fn test_kqueue_tls_client_dies_behind_a_full_buffer() ! {
+	$if macos {
+		check_tls_client_dies_behind_a_full_buffer(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_tls_upgrade_with_end_of_stream() ! {
 	$if macos {
 		check_tls_upgrade_with_end_of_stream(unsafe { server.IOBackend(0) })!
@@ -1603,6 +1725,24 @@ fn test_kqueue_tls_close_sends_everything() ! {
 fn test_kqueue_tls_large_upload_and_expect_100() ! {
 	$if macos {
 		check_tls_large_upload_and_expect_100(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_cut_upload_keeps_the_answer_before_it() ! {
+	$if macos {
+		check_tls_cut_upload_keeps_the_answer_before_it(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_slow_reader_gets_every_byte() ! {
+	$if macos {
+		check_tls_slow_reader_gets_every_byte(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_upload_waits_for_the_answers_before_it() ! {
+	$if macos {
+		check_tls_upload_waits_for_the_answers_before_it(unsafe { server.IOBackend(0) })!
 	}
 }
 

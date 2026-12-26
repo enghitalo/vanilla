@@ -282,7 +282,7 @@ Buffers grow past that size when a request or a response needs it:
   `max_body_bytes` to refuse oversized requests early (431, 413).
 - **Responses.** A response larger than 16 KiB grows the write buffer. Past
   8 MiB of responses unsent to a peer, its next request waits until they are out
-  on poll and IOCP; epoll, io_uring and kqueue disconnect it (#512).
+  on poll, IOCP and kqueue; epoll and io_uring disconnect it (#512).
   Large files bypass the buffer: `static_assets` hands files of at least
   `sendfile_min_bytes` (256 KiB) to `sendfile(2)` on epoll and kqueue, io_uring
   sends preloaded assets straight from memory, and IOCP reads the file from disk

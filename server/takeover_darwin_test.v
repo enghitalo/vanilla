@@ -106,14 +106,15 @@ fn tw_closed_mid_response(reqs string) !&KqConn {
 	return next
 }
 
-// A connection's state goes back to the pool as a fresh one would be, with a
-// write buffer no larger than kq_write_buf_keep, whatever the connection was
-// doing when it closed:
+// A connection's state goes back to the pool as a fresh one would be, with
+// buffers no larger than kq_read_buf_keep and kq_write_buf_keep, whatever the
+// connection was doing when it closed:
 //   - an upgrade whose file region was read in, still going out;
 //   - an upgrade whose file region was too large to read in (the takeover is
 //     undone, and the response is still going out);
 //   - the same behind a response whose own region was read in, 2 MiB;
-//   - no takeover at all: a plain request pipelined behind that response.
+//   - no takeover at all: a plain request pipelined behind that response;
+//   - an upload of 100,000 bytes, which its read buffer held whole.
 // A mark left in http_end would make the next connection's pending-write
 // count too small, until its buffer first drains.
 fn test_a_pooled_state_starts_afresh() ! {
@@ -135,12 +136,15 @@ fn test_a_pooled_state_starts_afresh() ! {
 	s.file_fd = f.fd
 	end := ' HTTP/1.1\r\nHost: x\r\n\r\n'
 	for reqs in ['GET /take' + end, 'GET /up' + end, 'GET /file' + end + 'GET /up' + end,
-		'GET /file' + end + 'GET /plain' + end] {
-		what := reqs.replace(end, ' ').trim_space()
+		'GET /file' + end + 'GET /plain' + end, 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 100000\r\n\r\n' + 'b'.repeat(100_000) +
+			'GET /up' + end] {
+		what := reqs.replace(end, ' ').trim_space().limit(40)
 		next := tw_closed_mid_response(reqs)!
 		assert next.http_end == 0, '${what}: the next connection starts with http_end ${next.http_end}'
 		assert next.takeover == unsafe { nil }, what
 		assert next.write_buf.len == 0 && next.write_off == 0, what
+		assert next.read_buf.len == 0, what
+		assert next.read_buf.cap <= kq_read_buf_keep, '${what}: the pool kept a read buffer of ${next.read_buf.cap} bytes'
 		assert next.write_buf.cap <= kq_write_buf_keep, '${what}: the pool kept a write buffer of ${next.write_buf.cap} bytes'
 		assert kq_pending_own(next) == 0, what
 	}
@@ -156,6 +160,23 @@ fn test_kq_trim_buf() {
 	mut big := []u8{len: 3, cap: 16384}
 	kq_trim_buf(mut big, 8192, 1024)
 	assert big.len == 0 && big.cap == 1024
+}
+
+// Without a garbage collector, a connection's buffer frees the block that it
+// outgrows; a view of one, which a handler may append to, frees nothing.
+fn test_a_buffer_frees_what_it_outgrows_and_a_view_does_not() {
+	buf := kq_conn_buf(16)
+	$if gcboehm ? {
+		assert !buf.flags.has(.noslices)
+	} $else {
+		assert buf.flags.has(.noslices)
+	}
+	mut request := kq_conn_buf(16)
+	request << 'GET / HTTP/1.1'.bytes()
+	mut view := kq_buf_view(request, 4, 1)
+	assert !view.flags.has(.noslices)
+	view << `x`
+	assert view.bytestr() == '/x' && request.bytestr() == 'GET / HTTP/1.1'
 }
 
 // What counts against the limits on a peer that does not read: everything
@@ -264,4 +285,28 @@ fn test_half_a_frame_before_the_fin_does_not_cut_the_parts() ! {
 		client.close()!
 	}
 	assert srv.shutdown(1000)
+}
+
+// What a flush at a full socket leaves in the buffer (drop_sent): every place in
+// it moves with the bytes that wait, and none before its start.
+fn test_drop_sent_takes_every_place_with_it() {
+	sent := core.max_pending_write_bytes
+	mut cs := KqConn{
+		write_buf: []u8{len: sent + 1000, init: u8(index % 251)}
+		write_off: sent
+		drain_off: sent - 1
+		http_end:  sent + 200
+	}
+	drop_sent(mut cs)
+	assert [cs.write_off, cs.drain_off, cs.http_end] == [0, 0, 200]
+	same := cs.write_buf == []u8{len: 1000, init: u8((sent + index) % 251)}
+	assert same
+	// Not while more waits than was sent, nor while more than the cap does, nor in
+	// a buffer that is not past the cap.
+	for at in [[sent / 2, sent + 2], [sent + 1, 2 * sent + 2], [sent - 1, sent]] {
+		cs.write_buf = []u8{len: at[1]}
+		cs.write_off = at[0]
+		drop_sent(mut cs)
+		assert cs.write_off == at[0] && cs.write_buf.len == at[1]
+	}
 }

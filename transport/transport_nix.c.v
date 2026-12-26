@@ -66,10 +66,15 @@ fn C.vanilla_memcpy(voidptr, voidptr, u64) voidptr
 // NUL — the smaller BSD size, so Linux configs stay portable).
 pub const max_unix_path = 103
 
-fn set_nonblocking(fd int) {
+// set_dial_flags makes a new socket non-blocking and, but on Linux, one that a
+// process the server starts does not inherit (vanilla#315).
+fn set_dial_flags(fd int) {
 	flags := C.fcntl(fd, C.F_GETFL, 0)
 	if flags != -1 {
 		C.fcntl(fd, C.F_SETFL, flags | C.O_NONBLOCK)
+	}
+	$if !linux {
+		C.fcntl(fd, C.F_SETFD, C.FD_CLOEXEC)
 	}
 }
 
@@ -90,7 +95,7 @@ pub fn dial_tcp(ipv4 string, port int) !int {
 	if fd < 0 {
 		return error('dial_tcp: socket creation failed')
 	}
-	set_nonblocking(fd)
+	set_dial_flags(fd)
 	if C.connect(fd, voidptr(&addr), sizeof(C.transport_sockaddr_in)) < 0 {
 		if C.errno != C.EINPROGRESS {
 			C.close(fd)
@@ -118,7 +123,7 @@ pub fn dial_unix(path string) !int {
 	if fd < 0 {
 		return error('dial_unix: socket creation failed')
 	}
-	set_nonblocking(fd)
+	set_dial_flags(fd)
 	if C.connect(fd, voidptr(&addr), sizeof(C.transport_sockaddr_un)) < 0 {
 		e := C.errno
 		C.close(fd)

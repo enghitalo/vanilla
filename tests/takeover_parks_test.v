@@ -1,4 +1,3 @@
-// vtest build: !macos
 // A taken-over connection whose ConnHandler parks on every small frame
 // (vanilla#498): what its client has sent meanwhile stays where it is in the
 // read buffer. Moved to the front at each park, a full buffer cost the square of
@@ -19,10 +18,11 @@ import vtest
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.close(fd int) int
 fn C.shutdown(fd int, how int) int
+fn C.clock() i64 // CPU time of the process, in us
 fn C.vanilla_read(fd int, buf voidptr, count u64) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 
-const pk_backend = $if windows { server.IOBackend.iocp } $else { server.IOBackend.epoll }
+const pk_backend = unsafe { server.IOBackend(0) } // epoll, kqueue or IOCP
 const pk_frame = 5 // a number, then a `;`
 const pk_frames = 100_000
 
@@ -76,7 +76,22 @@ fn pk_frames_in(buf []u8, mut out []u8, _fd int, _takeover voidptr, _state voidp
 	return pk_frame, core.Step.suspend
 }
 
-fn pk_handler(_req []u8, mut out []u8, _fd int, _state voidptr, mut _el core.EventLoop) core.Step {
+// pk_handler hands the connection over; for a POST, once the gate opens.
+fn pk_handler(req []u8, mut out []u8, _fd int, _state voidptr, mut el core.EventLoop) core.Step {
+	if req[0] == `P` {
+		el.watch_fd_persistent(int(pk.gate), .readable, pk_hand_over, unsafe { nil })
+		return .suspend
+	}
+	return pk_take(mut out)
+}
+
+fn pk_hand_over(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut _el core.EventLoop) core.Step {
+	mut b := u8(0)
+	C.vanilla_read(fd, &b, 1)
+	return pk_take(mut out)
+}
+
+fn pk_take(mut out []u8) core.Step {
 	if !core.queue_takeover(pk_frames_in, unsafe { nil }) {
 		return .close
 	}
@@ -189,6 +204,17 @@ fn test_a_client_that_leaves_behind_a_full_buffer() ! {
 	$if tinyc {
 		return
 	}
+	check_leaves_behind_a_full_buffer(false)!
+}
+
+// The same, and the buffer was full before the connection was handed over.
+fn test_kqueue_a_client_that_leaves_behind_a_buffer_full_since_http() ! {
+	$if macos && !tinyc {
+		check_leaves_behind_a_full_buffer(true)!
+	}
+}
+
+fn check_leaves_behind_a_full_buffer(late bool) ! {
 	mut s := unsafe { pk }
 	mut b := [2]i32{}
 	C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &b[0])
@@ -207,14 +233,29 @@ fn test_a_client_that_leaves_behind_a_full_buffer() ! {
 		}
 	})!
 	fd := transport.dial_tcp('127.0.0.1', h.port())!
-	assert testkit.fd_write_all(fd, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
-	assert testkit.fd_read_until(fd, 'up\n', 5000) == 'up\n'
+	if late {
+		assert testkit.fd_write_all(fd, 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n'.bytes(), 5000)
+	} else {
+		assert testkit.fd_write_all(fd, 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+		assert testkit.fd_read_until(fd, 'up\n', 5000) == 'up\n'
+	}
 	mut frames := []u8{cap: 4000 * pk_frame}
 	for n in 0 .. 4000 {
 		frames << [u8(n), u8(n >> 8), u8(n >> 16), u8(n >> 24), `;`]
 	}
 	assert testkit.fd_write_all(fd, frames, 5000)
 	time.sleep(100 * time.millisecond)
+	if late {
+		one := u8(1)
+		C.vanilla_write(int(b[1]), &one, 1)
+		assert testkit.fd_read_until(fd, 'up\n', 5000) == 'up\n'
+	}
+	$if macos {
+		cpu0 := C.clock()
+		time.sleep(300 * time.millisecond)
+		cpu_us := C.clock() - cpu0
+		assert cpu_us < 20_000, 'the worker spun on what it has no room for: ${cpu_us} us of CPU in 300 ms'
+	}
 	C.shutdown(fd, C.SHUT_WR)
 	srv := h.server_ref()
 	mut left := i64(1)

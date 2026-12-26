@@ -388,11 +388,7 @@ fn (mut w KqWorker) wake_closed_conn(fd int, mut cs KqConn, armed int) {
 	unsafe {
 		cs.write_buf.len = 0
 	}
-	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, if w.tls_cfg == unsafe { nil } {
-		kq_write_buf_cap
-	} else {
-		kq_tls_write_buf_cap
-	})
+	kq_trim_buf(mut cs.write_buf, kq_write_buf_keep, w.write_buf_cap())
 }
 
 // holds_watch reports whether connection fd still has a watch on ext_fd, the
