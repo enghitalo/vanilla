@@ -146,7 +146,7 @@ mut:
 	// One of them was on a fd the app closed: the connection closes at the end
 	// of this loop iteration (strand_wait).
 	stranded bool
-	held     bool // an interim 100 Continue waits for the file region to be out (file_first)
+	held     bool // what the client sent waits for what it is owed to be out (out_first)
 	// TLS only (tls_darwin.c.v). tls: how the connection's bytes move
 	// (kq_tls_plain for plain HTTP). tls_pend: the length a write that stopped
 	// midway must be retried with (kq_tls_send). sess: the Mbed TLS session.
@@ -822,6 +822,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				match w.start_body_drain(fd, mut cs, target) {
 					1 { continue } // draining started; keep consuming the body
 					2 { w.begin_close(fd, mut cs) }
+					3 { return } // held, or closed
 					else {}
 				}
 
@@ -903,7 +904,7 @@ fn (mut w KqWorker) serve(fd int, mut cs KqConn, peer_eof bool) {
 				// A file region still owed to an earlier response goes out
 				// first: the 100 must not land inside its body. Held, the 100
 				// comes once the file is out (on_writable).
-				if cs.file_remaining > 0 && !w.file_first(fd, mut cs) {
+				if cs.file_remaining > 0 && !w.out_first(fd, mut cs) {
 					return
 				}
 				cs.write_buf << response.status_100_continue_response
@@ -1053,7 +1054,8 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 // start_body_drain is the streamed large-body path (drain-then-respond),
 // mirroring the epoll and poll backends: answer from the complete HEAD, hold
 // the response, discard the body as it arrives. Returns 1 drained/started,
-// 2 must-close, 0 head incomplete (grow + recv more). A streamed head cannot
+// 2 must-close, 0 head incomplete (grow + recv more), 3 not now: it waits for
+// what the client is owed, or the connection was closed. A streamed head cannot
 // park or hand its connection over: a handler that does not answer .done, or
 // that queued a takeover, gets a 400, and its watch goes.
 fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
@@ -1062,11 +1064,18 @@ fn (mut w KqWorker) start_body_drain(fd int, mut cs KqConn, total int) int {
 		return 0
 	}
 	content_length := total - head_len
-	// A file region an earlier response still owes goes out, as bytes, ahead
-	// of anything appended below (as in drain_requests), which also keeps
-	// drain_off the start of this request's own output.
-	if cs.file_remaining > 0 && !kq_materialise_file(mut cs) {
-		return 2
+	// A client that uploads and does not read would pile up an answer per upload
+	// (#506). With a file region, or more than the pending-write cap, still to go
+	// out, the upload waits for all of it, unread and unanswered. The client is
+	// not closed for it (as drain_requests does): one that reads at full speed gets
+	// here too, because an answer is held while the body arrives.
+	if (cs.file_remaining > 0
+		|| cs.write_buf.len - cs.write_off > core.max_pending_write_bytes)
+		&& !w.out_first(fd, mut cs) {
+		if cs.held {
+			w.read_filter(fd, mut cs, false) // the rest of the upload would be reported on every wait
+		}
+		return 3
 	}
 	if w.limits.max_body_bytes > 0 && content_length > w.limits.max_body_bytes {
 		cs.write_buf << response.status_413_response
@@ -1145,6 +1154,7 @@ fn (mut w KqWorker) flush(fd int, mut cs KqConn) int {
 				cs.write_deadline = w.now + u64(w.limits.write_timeout_ms) * 1_000_000
 				w.parked++
 			}
+			drop_sent(mut cs)
 			return 0
 		}
 		return -1
@@ -1164,6 +1174,35 @@ fn (mut w KqWorker) flush(fd int, mut cs KqConn) int {
 		w.parked--
 	}
 	return 1
+}
+
+// drop_sent moves the bytes that wait in write_buf to its front, over the sent
+// ones (flush, at a full socket): the epoll worker's drop_sent, which has the
+// reasons (#479). Only past core.max_pending_write_bytes, with at least as much
+// sent as waits, and no more than that cap waiting: a larger rest is of one long
+// response, and nothing is added to it (start_body_drain).
+@[inline]
+fn drop_sent(mut cs KqConn) {
+	waits := cs.write_buf.len - cs.write_off
+	if cs.write_buf.len > core.max_pending_write_bytes && cs.write_off >= waits
+		&& waits <= core.max_pending_write_bytes {
+		move_unsent(mut cs)
+	}
+}
+
+// move_unsent is drop_sent's move. Every place in write_buf that KqConn keeps
+// moves too; one among the sent bytes becomes the start. A write that TLS has to
+// retry may come from another address (kq_tls_send: only the length counts).
+@[noinline]
+fn move_unsent(mut cs KqConn) {
+	sent := cs.write_off
+	unsafe {
+		C.vanilla_memmove(cs.write_buf.data, &u8(cs.write_buf.data) + sent, u64(cs.write_buf.len - sent))
+		cs.write_buf.len -= sent
+	}
+	cs.write_off = 0
+	cs.http_end = int_max(cs.http_end - sent, 0)
+	cs.drain_off = int_max(cs.drain_off - sent, 0)
 }
 
 // end_burst ends a pass over a connection: it sends what the pass appended,
@@ -1226,11 +1265,14 @@ fn (mut w KqWorker) on_writable(fd int, mut cs KqConn, failed bool) {
 		w.queue_flushed(fd, mut cs)
 	}
 	if cs.held {
-		// The file that held the connection is out (file_first): serve what
-		// waited behind it, the 100 Continue it owes, as if the client had
-		// spoken. No event reports bytes already read.
+		// What held the connection is out (out_first): serve what waited behind
+		// it, the 100 Continue it owes or an upload, as if the client had spoken.
+		// No event reports bytes already read.
 		cs.held = false
 		if !cs.close_after_flush {
+			if cs.read_off {
+				w.read_filter(fd, mut cs, true) // an upload waited (start_body_drain)
+			}
 			w.serve(fd, mut cs, failed)
 			return
 		}

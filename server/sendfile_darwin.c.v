@@ -8,8 +8,9 @@
 //     .close, dropped on .suspend and for a streamed head the worker rejects;
 //   • nothing is appended while a region is pending. What must follow it (the
 //     next pipelined response, an error response) has it read into the write
-//     buffer first (kq_materialise_file); an interim 100 Continue waits for
-//     the file instead, which then keeps sendfile(2) (file_first);
+//     buffer first (kq_materialise_file); an interim 100 Continue, and an upload
+//     that is answered from its head, wait for the file instead, which then keeps
+//     sendfile(2) (out_first);
 //   • a watch continuation cannot queue a file: nothing takes the slot after
 //     one, so the gate is closed around it (core.set_queue_file_allowed).
 //     Every call that is not a core.Handler call has the same: a ConnHandler
@@ -135,7 +136,7 @@ fn (mut w KqWorker) send_file(fd int, mut cs KqConn) int {
 			// All of it is out, whatever rc says. Asked for exactly the room
 			// the socket has, macOS sends every byte and still answers
 			// EAGAIN: taken for a full socket, that would arm a write
-			// deadline nothing clears, and leave file_first holding the
+			// deadline nothing clears, and leave out_first holding the
 			// connection for a region that is gone.
 			break
 		}
@@ -168,23 +169,27 @@ fn (mut w KqWorker) send_file(fd int, mut cs KqConn) int {
 	return 1
 }
 
-// file_first sends the file region an earlier response still owes, and what
-// is buffered ahead of it, before an interim 100 Continue is appended: the
-// 100 must not land inside that body, and the region keeps sendfile(2),
-// where kq_materialise_file would read all of it into write_buf. Returns
-// true when all of it is out. False when the connection was closed (an
-// error), or when the socket could not take it all: the connection is then
-// held (KqConn.held) and on_writable serves it again once the file is out.
-// The request that waits for its 100 has no read deadline meanwhile (its
-// client waits too; the file runs on write_timeout_ms).
+// out_first sends what the client is owed before anything is added to it:
+//   • a file region an earlier response still owes, and what is buffered ahead
+//     of it, before an interim 100 Continue or the answer to an upload is
+//     appended: neither may land inside that body, and the region keeps
+//     sendfile(2), where kq_materialise_file would read all of it into write_buf;
+//   • more than core.max_pending_write_bytes, before an upload is answered
+//     (start_body_drain).
+// Returns true when no file is left and at most that cap waits. False when the
+// connection was closed (an error), or when the socket did not take enough: the
+// connection is then held (KqConn.held) and on_writable serves it again once all
+// of it is out. The request that waits has no read deadline meanwhile (its client
+// waits too; what it is owed runs on write_timeout_ms).
 @[noinline]
-fn (mut w KqWorker) file_first(fd int, mut cs KqConn) bool {
+fn (mut w KqWorker) out_first(fd int, mut cs KqConn) bool {
 	sent := w.flush(fd, mut cs)
 	if sent < 0 {
 		w.close_conn(fd, mut cs)
 		return false
 	}
-	if sent == 0 {
+	if sent == 0 && (cs.file_remaining > 0
+		|| cs.write_buf.len - cs.write_off > core.max_pending_write_bytes) {
 		cs.held = true
 		if cs.read_deadline != 0 {
 			cs.read_deadline = 0

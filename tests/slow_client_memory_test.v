@@ -1,0 +1,270 @@
+// vtest build: macos
+// What a slow client costs the kqueue worker's memory.
+//   - What it has read does not stay in the write buffer, though the buffer is
+//     never empty (vanilla#479).
+//   - An upload above 1 MiB is answered on a path of its own, from its head. With
+//     more than core.max_pending_write_bytes waiting, or a file, it waits, unread
+//     and unanswered, until all of that is out (vanilla#506). Nobody is closed
+//     for it: a client that reads gets every answer. One that never does keeps
+//     its connection until Limits.write_timeout_ms, or until it leaves, and does
+//     not keep the worker busy.
+import core
+import os
+import server
+import socket
+import sync.stdatomic
+import testkit
+import time
+import transport
+import vtest
+
+#include <sys/socket.h>
+#include "@VMODROOT/core/libc_shim.h"
+
+fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
+fn C.vanilla_recv(fd int, buf voidptr, n u64, flags int) int
+fn C.clock() i64 // CPU time of the process, in us
+
+const sc_backend = unsafe { server.IOBackend(0) } // kqueue
+const sc_mib = 1024 * 1024
+const sc_get = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'
+const sc_body_len = 1_200_000
+const sc_file_len = 32 * sc_mib
+
+struct Sc {
+mut:
+	served i64
+	most   i64 // bytes that the handler found in the write buffer
+	len    int // of an answer's body
+	file   int = -1
+}
+
+const sc = &Sc{}
+
+// sc_answer is the whole response to request n.
+fn sc_answer(n i64, len int) []u8 {
+	mut out := 'HTTP/1.1 200 OK\r\nContent-Length: ${len}\r\n\r\n'.bytes()
+	out << []u8{len: len, init: u8((n * 31 + index) % 251)}
+	return out
+}
+
+fn sc_handler(req []u8, mut out []u8, _fd int, _state voidptr, mut _el core.EventLoop) core.Step {
+	mut s := unsafe { sc }
+	if i64(out.len) > stdatomic.load_i64(&s.most) {
+		stdatomic.store_i64(&s.most, i64(out.len))
+	}
+	if req[4] == `/` && req[5] == `f` { // GET /file
+		core.append_str(mut out, 'HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n')
+		assert core.queue_file(s.file, 0, sc_file_len)
+	} else {
+		out << sc_answer(stdatomic.load_i64(&s.served), s.len)
+	}
+	stdatomic.add_i64(&s.served, 1)
+	return .done
+}
+
+struct ScRig {
+mut:
+	h  &vtest.Harness = unsafe { nil }
+	fd int
+}
+
+fn sc_start(len int, limits server.Limits) !ScRig {
+	mut s := unsafe { sc }
+	stdatomic.store_i64(&s.served, 0)
+	stdatomic.store_i64(&s.most, 0)
+	s.len = len
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: sc_backend
+		workers:         1
+		handler:         sc_handler
+		limits:          limits
+	})!
+	fd := transport.dial_tcp('127.0.0.1', h.port())!
+	window := 128 * 1024 // and it does not grow
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &window, sizeof(window))
+	assert testkit.fd_wait_writable(fd, 5000)
+	return ScRig{
+		h:  h
+		fd: fd
+	}
+}
+
+fn (mut r ScRig) open() i64 {
+	return stdatomic.load_i64(&r.h.server_ref().active_conns.n)
+}
+
+// sc_upload sends n uploads, and returns how many went out.
+fn sc_upload(fd int, n int) int {
+	mut upload := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${sc_body_len}\r\n\r\n'.bytes()
+	upload << []u8{len: sc_body_len}
+	for i in 0 .. n {
+		if !testkit.fd_write_all(fd, upload, 20_000) {
+			return i
+		}
+	}
+	return n
+}
+
+// sc_settled waits until no more requests are answered, and returns how many were.
+fn sc_settled() i64 {
+	mut answered := i64(-1)
+	for answered != stdatomic.load_i64(&sc.served) {
+		answered = stdatomic.load_i64(&sc.served)
+		time.sleep(300 * time.millisecond)
+	}
+	return answered
+}
+
+// sc_read fills buf, and returns how much came before the end, or 10 s of nothing.
+fn sc_read(fd int, mut buf []u8) int {
+	mut got := 0
+	mut idle := 0
+	for got < buf.len {
+		n := C.vanilla_recv(fd, unsafe { &buf[got] }, u64(buf.len - got), 0)
+		if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) && idle < 10_000 {
+			idle++
+			time.sleep(time.millisecond)
+			continue
+		}
+		if n <= 0 {
+			break
+		}
+		idle = 0
+		got += n
+	}
+	return got
+}
+
+// The client reads all the time, and is always 6 responses behind.
+fn test_what_was_read_does_not_stay() ! {
+	mut r := sc_start(sc_mib, server.Limits{})!
+	behind := 6
+	assert testkit.fd_write_all(r.fd, sc_get.repeat(behind).bytes(), 5000)
+	mut got := []u8{len: sc_answer(0, sc_mib).len}
+	for n in 0 .. 60 {
+		assert testkit.fd_write_all(r.fd, sc_get.bytes(), 5000)
+		for _ in 0 .. 5000 {
+			if stdatomic.load_i64(&sc.served) == n + behind + 1 {
+				break
+			}
+			time.sleep(time.millisecond)
+		}
+		read := sc_read(r.fd, mut got)
+		assert read == got.len, 'cut in response ${n}, after ${read} bytes'
+		same := got == sc_answer(n, sc_mib)
+		assert same, 'response ${n} is not what was sent'
+	}
+	most := stdatomic.load_i64(&sc.most)
+	transport.close_fd(r.fd)
+	r.h.stop()
+	assert most < 2 * core.max_pending_write_bytes + sc_mib, 'the write buffer held ${most} bytes'
+}
+
+// Nothing is read until the worker answers no more. Then all of it.
+fn test_an_upload_waits_for_the_answers_before_it() ! {
+	mut r := sc_start(4 * sc_mib, server.Limits{})!
+	uploads := 20
+	sender := spawn sc_upload(r.fd, uploads)
+	answered := sc_settled()
+	most := stdatomic.load_i64(&sc.most)
+	assert answered < uploads && most < 2 * core.max_pending_write_bytes, '${answered} of ${uploads} uploads were answered, with up to ${most} bytes in the write buffer before one'
+	assert r.open() == 1, 'the client was closed after ${answered} answers'
+	cpu0 := C.clock()
+	time.sleep(300 * time.millisecond)
+	cpu_us := C.clock() - cpu0
+	assert cpu_us < 100_000, 'the worker spun on the upload that waits: ${cpu_us} us of CPU in 300 ms'
+	mut got := []u8{len: sc_answer(0, 4 * sc_mib).len}
+	for n in 0 .. uploads {
+		read := sc_read(r.fd, mut got)
+		assert read == got.len, 'cut in answer ${n}, after ${read} bytes'
+		same := got == sc_answer(n, 4 * sc_mib)
+		assert same, 'answer ${n} is not what was sent'
+	}
+	sent := sender.wait()
+	assert sent == uploads
+	// And the connection is read again.
+	assert testkit.fd_write_all(r.fd, sc_get.bytes(), 5000)
+	read := sc_read(r.fd, mut got)
+	assert read == got.len, 'a request behind the uploads got ${read} bytes'
+	transport.close_fd(r.fd)
+	r.h.stop()
+}
+
+// The client uploads and reads at the same time.
+fn test_uploads_of_a_client_that_reads() ! {
+	mut r := sc_start(4 * sc_mib, server.Limits{})!
+	uploads := 20
+	sender := spawn sc_upload(r.fd, uploads)
+	mut got := []u8{len: uploads * sc_answer(0, 4 * sc_mib).len}
+	read := sc_read(r.fd, mut got)
+	assert read == got.len, 'cut after ${read} of ${got.len} bytes'
+	sent := sender.wait()
+	assert sent == uploads
+	transport.close_fd(r.fd)
+	r.h.stop()
+}
+
+// A file that is owed ahead of the upload goes out from the file.
+fn test_an_upload_waits_for_the_file_before_it() ! {
+	path := os.join_path(os.vtmp_dir(), 'slow_client_${os.getpid()}')
+	os.write_file_array(path, []u8{len: sc_file_len, init: u8(index % 253)})!
+	mut f := os.open(path)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut s := unsafe { sc }
+	s.file = f.fd
+	mut r := sc_start(sc_mib, server.Limits{})!
+	assert testkit.fd_write_all(r.fd, 'GET /file HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+	sender := spawn sc_upload(r.fd, 2)
+	answered := sc_settled()
+	assert answered == 1, 'the upload was answered with the file still owed'
+	mut head := []u8{len: 'HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n'.len}
+	assert sc_read(r.fd, mut head) == head.len
+	mut body := []u8{len: sc_file_len}
+	assert sc_read(r.fd, mut body) == body.len
+	same := body == []u8{len: sc_file_len, init: u8(index % 253)}
+	assert same, 'not the bytes of the file'
+	mut got := []u8{len: sc_answer(0, sc_mib).len}
+	for n in 1 .. 3 {
+		assert sc_read(r.fd, mut got) == got.len
+		assert got == sc_answer(n, sc_mib)
+	}
+	sent := sender.wait()
+	assert sent == 2
+	most := stdatomic.load_i64(&sc.most)
+	transport.close_fd(r.fd)
+	r.h.stop()
+	assert most < core.max_pending_write_bytes, 'the file was read into the write buffer: ${most} bytes'
+}
+
+// A client that reads nothing is closed by the write deadline, or when it leaves.
+fn test_an_upload_does_not_wait_for_ever() ! {
+	for leaves in [false, true] {
+		mut r := sc_start(4 * sc_mib, server.Limits{
+			write_timeout_ms: if leaves { 0 } else { 1500 }
+		})!
+		sender := spawn sc_upload(r.fd, 20)
+		sc_settled()
+		if leaves {
+			assert r.open() == 1
+			socket.shutdown_socket(r.fd)
+			sender.wait()
+			transport.close_fd(r.fd)
+		}
+		for _ in 0 .. 5000 {
+			if r.open() == 0 {
+				break
+			}
+			time.sleep(time.millisecond)
+		}
+		assert r.open() == 0, 'leaves ${leaves}: the connection is still open'
+		if !leaves {
+			transport.close_fd(r.fd)
+			sender.wait()
+		}
+		r.h.stop()
+	}
+}
