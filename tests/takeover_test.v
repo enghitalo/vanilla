@@ -52,7 +52,11 @@
 //   - an upgrade request that arrives with its FIN still gets its switching
 //     response, and the responses pipelined before it;
 //   - the read deadline of a frame that arrived in part ends with that
-//     frame: a client whose frames all complete is not reaped.
+//     frame: a client whose frames all complete is not reaped;
+//   - a burst of small frames buffered behind a park costs its size, not its
+//     square: another client of the worker is not held for seconds (#485).
+//     Every frame is seen once and in order, across a second park in the
+//     middle and a last frame that comes in two parts.
 // Takeover is inert under tcc (#173): run with gcc or clang.
 import os
 import server
@@ -98,6 +102,13 @@ const tk_big_len = 2 * 1024 * 1024
 // What GET /uplarge puts behind its 101: above core.max_pending_write_bytes.
 const tk_large_len = 9 * 1024 * 1024
 
+// GET /count's frames: 4 MiB of them, below the bound of what a parked
+// connection buffers (Limits.max_request_bytes). Moved once per frame, they
+// held a worker for half a minute.
+const tk_count_len = 5
+const tk_count_frames = 4 * 1024 * 1024 / tk_count_len
+const tk_count_ms = 5000
+
 // GET /plainfile's answer: below core.max_pending_write_bytes, so it alone is
 // no flood, and more than the socket takes from a client that is not reading.
 const tk_ahead_len = 6 * 1024 * 1024
@@ -115,6 +126,8 @@ mut:
 	bg_runs   i64 // and the runs of that watch's continuation
 	q_r       i64 = -1 // the pipe `retakeq` parks on, shared by its callers (never blocks),
 	q_parked  i64 // and how many are parked there
+	count     i64 // the frames of tk_count so far,
+	miscount  i64 // and those that did not carry their number
 }
 
 const tk = &TkShared{}
@@ -129,6 +142,8 @@ fn tk_reset() {
 	stdatomic.store_i64(&s.bg_runs, 0)
 	stdatomic.store_i64(&s.q_r, -1)
 	stdatomic.store_i64(&s.q_parked, 0)
+	stdatomic.store_i64(&s.count, 0)
+	stdatomic.store_i64(&s.miscount, 0)
 }
 
 // tk_close_park closes the last `park` pipe's write end.
@@ -221,6 +236,14 @@ fn tk_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 	}
 	if tk_prefix(req, 'GET /hold ') {
 		if !core.queue_takeover(tk_hold, unsafe { nil }) {
+			core.append_str(mut out, tk_501)
+			return .close
+		}
+		core.append_str(mut out, tk_101)
+		return .done
+	}
+	if tk_prefix(req, 'GET /count ') {
+		if !core.queue_takeover(tk_count, unsafe { nil }) {
 			core.append_str(mut out, tk_501)
 			return .close
 		}
@@ -354,6 +377,35 @@ fn tk_hold(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker
 	}
 	unsafe { out.push_many(buf.data, buf.len) }
 	return buf.len, core.Step.done
+}
+
+// tk_count is GET /count's protocol: frames of tk_count_len bytes, each its own
+// number, then a `;`. The first and the middle one park, as `park` does, and
+// the last is answered.
+fn tk_count(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, worker_state voidptr, mut event_loop core.EventLoop) (int, core.Step) {
+	if buf.len < tk_count_len {
+		return 0, core.Step.done
+	}
+	mut s := unsafe { tk }
+	n := int(stdatomic.load_i64(&s.count))
+	stdatomic.store_i64(&s.count, i64(n) + 1)
+	got := int(buf[0]) | int(buf[1]) << 8 | int(buf[2]) << 16 | int(buf[3]) << 24
+	if got != n || buf[4] != `;` {
+		stdatomic.add_i64(&s.miscount, 1)
+	}
+	if n == 0 || n == tk_count_frames / 2 {
+		mut fds := [2]i32{}
+		if C.pipe(&fds[0]) != 0 {
+			return tk_count_len, core.Step.close
+		}
+		stdatomic.store_i64(&s.park_w, i64(fds[1]))
+		event_loop.watch_fd(int(fds[0]), .readable, tk_park_done, unsafe { nil })
+		return tk_count_len, core.Step.suspend
+	}
+	if n == tk_count_frames - 1 {
+		core.append_str(mut out, 'counted\n')
+	}
+	return tk_count_len, core.Step.done
 }
 
 // tk_park_done is `park`'s continuation: it takes the byte, closes the pipe's
@@ -987,6 +1039,51 @@ fn check_takeover_queued_by_conn_handler_is_dropped(backend server.IOBackend) ! 
 	assert a.until('pong\n', 3000), '${backend}: ${a.acc.bytestr()}'
 }
 
+fn check_takeover_burst_behind_a_park(backend server.IOBackend) ! {
+	tk_reset()
+	mut s := unsafe { tk }
+	mut h := vtest.start(tk_config(backend, server.Limits{}))!
+	defer {
+		h.stop()
+	}
+	mut burst := []u8{cap: tk_count_frames * tk_count_len}
+	for n in 0 .. tk_count_frames {
+		burst << u8(n)
+		burst << u8(n >> 8)
+		burst << u8(n >> 16)
+		burst << u8(n >> 24)
+		burst << `;`
+	}
+	mut c := tk_up(h.port(), '/count')!
+	defer {
+		c.close()
+	}
+	mut other := tk_dial(h.port())!
+	defer {
+		other.close()
+	}
+	c.send(burst[..burst.len - 2].bytestr())!
+	for resumed in 1 .. 3 {
+		sw := time.new_stopwatch()
+		for stdatomic.load_i64(&s.park_w) < 0 && sw.elapsed().milliseconds() < tk_count_ms {
+			time.sleep(time.millisecond)
+		}
+		time.sleep(50 * time.millisecond) // what the client sent is buffered
+		b := u8(1)
+		w := int(stdatomic.load_i64(&s.park_w))
+		stdatomic.store_i64(&s.park_w, -1) // before the write: the worker may park again right after it
+		assert C.vanilla_write(w, &b, 1) == 1, '${backend}: no park ${resumed}'
+		C.close(w)
+		time.sleep(5 * time.millisecond) // the worker is in the burst
+		other.acc.clear()
+		other.send('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		assert other.until(tk_ok, tk_count_ms), '${backend}: a burst of small frames held the worker'
+	}
+	c.send(burst[burst.len - 2..].bytestr())!
+	assert c.until('counted\n', tk_count_ms), '${backend}: ${stdatomic.load_i64(&s.count)} frames of ${tk_count_frames}'
+	assert stdatomic.load_i64(&s.miscount) == 0
+}
+
 // tk_start_takeover is an on_worker_start that queues a takeover: no request
 // is being answered, so it must go nowhere. It also watches the check's pipe
 // with no client (tk_bg_takeover).
@@ -1500,6 +1597,14 @@ fn test_kqueue_takeover_park_buffers_frames() ! {
 	}
 }
 
+fn test_kqueue_takeover_burst_behind_a_park() ! {
+	$if macos {
+		if !tk_skip() {
+			check_takeover_burst_behind_a_park(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
 fn test_kqueue_takeover_fin_while_parked() ! {
 	$if macos {
 		if !tk_skip() {
@@ -1674,6 +1779,14 @@ fn test_epoll_takeover_park_buffers_frames() ! {
 	$if linux {
 		if !tk_skip() {
 			check_takeover_park_buffers_frames(.epoll)!
+		}
+	}
+}
+
+fn test_epoll_takeover_burst_behind_a_park() ! {
+	$if linux {
+		if !tk_skip() {
+			check_takeover_burst_behind_a_park(.epoll)!
 		}
 	}
 }
@@ -1884,6 +1997,14 @@ fn test_iocp_takeover_park_buffers_frames() ! {
 	$if windows {
 		if !tk_skip() {
 			check_takeover_park_buffers_frames(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_takeover_burst_behind_a_park() ! {
+	$if windows {
+		if !tk_skip() {
+			check_takeover_burst_behind_a_park(.iocp)!
 		}
 	}
 }
