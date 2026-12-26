@@ -79,7 +79,8 @@ fn win_materialise_file(mut cs WinConn) bool {
 // file_first gets the file region an earlier response still owes out of the way
 // of what is about to be appended behind it: the next response, an error, a
 // 100 Continue. A region that leaves no more than `keep` bytes unsent goes into
-// write_buf; a larger one is sent first. The caller passes
+// write_buf; a larger one is sent first, as is a write_buf with more than `keep`
+// unsent and no region behind it (start_body_drain). The caller passes
 // core.max_pending_write_bytes, past which a peer that does not read is cut
 // off, or 0 when what follows must not be waiting in write_buf while its
 // request's read deadline runs (the 100). Returns:
