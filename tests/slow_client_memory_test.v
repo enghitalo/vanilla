@@ -8,6 +8,8 @@
 //     for it: a client that reads gets every answer. One that never does keeps
 //     its connection until Limits.write_timeout_ms, or until it leaves, and does
 //     not keep the worker busy.
+//   - So does any request behind a file (vanilla#410): the rest of the file is not
+//     read into the write buffer, and the connection stays open.
 import core
 import os
 import server
@@ -37,6 +39,7 @@ mut:
 	most   i64 // bytes that the handler found in the write buffer
 	len    int // of an answer's body
 	file   int = -1
+	nap    i64
 }
 
 const sc = &Sc{}
@@ -48,18 +51,35 @@ fn sc_answer(n i64, len int) []u8 {
 	return out
 }
 
-fn sc_handler(req []u8, mut out []u8, _fd int, _state voidptr, mut _el core.EventLoop) core.Step {
+fn sc_handler(req []u8, mut out []u8, _fd int, _state voidptr, mut el core.EventLoop) core.Step {
 	mut s := unsafe { sc }
 	if i64(out.len) > stdatomic.load_i64(&s.most) {
 		stdatomic.store_i64(&s.most, i64(out.len))
 	}
-	if req[4] == `/` && req[5] == `f` { // GET /file
+	if req[5] == `n` { // GET /nap: the worker is in here until the test says so
+		stdatomic.store_i64(&s.nap, 1)
+		for i := 0; stdatomic.load_i64(&s.nap) == 1 && i < 5000; i++ {
+			time.sleep(time.millisecond)
+		}
+	}
+	if req[5] == `p` { // GET /park
+		el.watch_fd(testkit.timer_fd(300, 0, true), .readable, sc_parked, unsafe { nil })
+		stdatomic.add_i64(&s.served, 1)
+		return .suspend
+	}
+	if req[5] == `f` { // GET /file
 		core.append_str(mut out, 'HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n')
 		assert core.queue_file(s.file, 0, sc_file_len)
 	} else {
 		out << sc_answer(stdatomic.load_i64(&s.served), s.len)
 	}
 	stdatomic.add_i64(&s.served, 1)
+	return .done
+}
+
+fn sc_parked(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut _el core.EventLoop) core.Step {
+	transport.close_fd(fd)
+	out << sc_answer(7, 100)
 	return .done
 }
 
@@ -238,6 +258,98 @@ fn test_an_upload_waits_for_the_file_before_it() ! {
 	transport.close_fd(r.fd)
 	r.h.stop()
 	assert most < core.max_pending_write_bytes, 'the file was read into the write buffer: ${most} bytes'
+}
+
+// Requests behind a file, in the same write or once its response has begun, and
+// with the client's FIN behind them: all are answered, in order.
+fn test_a_request_waits_for_the_file_before_it() ! {
+	path := os.join_path(os.vtmp_dir(), 'slow_client_get_${os.getpid()}')
+	os.write_file_array(path, []u8{len: sc_file_len, init: u8(index % 253)})!
+	mut f := os.open(path)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut s := unsafe { sc }
+	s.file = f.fd
+	get_file := 'GET /file HTTP/1.1\r\nHost: x\r\n\r\n'
+	head := 'HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n'
+	for burst in [true, false] {
+		for leaves in [false, true] {
+			mut r := sc_start(100, server.Limits{})!
+			if burst {
+				assert testkit.fd_write_all(r.fd, (get_file + sc_get + get_file + sc_get).bytes(), 5000)
+			} else {
+				assert testkit.fd_write_all(r.fd, get_file.bytes(), 5000)
+				time.sleep(50 * time.millisecond)
+				assert testkit.fd_write_all(r.fd, (sc_get + get_file + sc_get).bytes(), 5000)
+			}
+			if leaves {
+				socket.shutdown_write(r.fd)
+			}
+			answered := sc_settled()
+			assert answered == 1, 'burst ${burst}: a request was answered with the file still owed'
+			cpu0 := C.clock()
+			time.sleep(200 * time.millisecond)
+			cpu_us := C.clock() - cpu0
+			assert cpu_us < 20_000, 'the worker spun on the request that waits: ${cpu_us} us of CPU in 200 ms'
+			mut got := []u8{len: head.len + sc_file_len + sc_answer(0, 100).len}
+			for n in [1, 3] {
+				read := sc_read(r.fd, mut got)
+				assert read == got.len, 'burst ${burst}, leaves ${leaves}: cut after ${read} bytes'
+				same := got[..head.len] == head.bytes()
+					&& got[head.len..head.len + sc_file_len] == []u8{len: sc_file_len, init: u8(index % 253)}
+					&& got[head.len + sc_file_len..] == sc_answer(n, 100)
+				assert same, 'burst ${burst}, leaves ${leaves}: not what was sent'
+			}
+			if !leaves {
+				assert testkit.fd_write_all(r.fd, sc_get.bytes(), 5000)
+			}
+			got.trim(sc_answer(4, 100).len)
+			read := sc_read(r.fd, mut got)
+			assert read == if leaves { 0 } else { got.len }, 'burst ${burst}, leaves ${leaves}: ${read} bytes behind them'
+			most := stdatomic.load_i64(&sc.most)
+			transport.close_fd(r.fd)
+			r.h.stop()
+			assert most < 1000, 'burst ${burst}: the file was read into the write buffer: ${most} bytes'
+		}
+	}
+}
+
+// The request behind the file parks, and its client's FIN came with it: it is
+// answered, as one that parks at once is.
+fn test_a_request_that_waits_and_then_parks_outlives_the_fin() ! {
+	path := os.join_path(os.vtmp_dir(), 'slow_client_park_${os.getpid()}')
+	os.write_file_array(path, []u8{len: sc_file_len})!
+	mut f := os.open(path)!
+	defer {
+		f.close()
+		os.rm(path) or {}
+	}
+	mut s := unsafe { sc }
+	s.file = f.fd
+	mut r := sc_start(100, server.Limits{})!
+	// The worker sees the requests and the FIN at once: it is in the other's nap.
+	other := transport.dial_tcp('127.0.0.1', r.h.port())!
+	assert testkit.fd_write_all(other, 'GET /nap HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
+	for i := 0; stdatomic.load_i64(&s.nap) == 0 && i < 5000; i++ {
+		time.sleep(time.millisecond)
+	}
+	assert testkit.fd_write_all(r.fd, 'GET /file HTTP/1.1\r\nHost: x\r\n\r\nGET /park HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(),
+		5000)
+	socket.shutdown_write(r.fd)
+	time.sleep(50 * time.millisecond) // on loopback, both are there
+	stdatomic.store_i64(&s.nap, 0)
+	time.sleep(100 * time.millisecond)
+	mut got := []u8{len: 'HTTP/1.1 200 OK\r\nContent-Length: 33554432\r\n\r\n'.len + sc_file_len}
+	mut read := sc_read(r.fd, mut got)
+	assert read == got.len, 'the file: ${read} bytes'
+	got = []u8{len: sc_answer(7, 100).len + 1}
+	read = sc_read(r.fd, mut got)
+	transport.close_fd(r.fd)
+	transport.close_fd(other)
+	r.h.stop()
+	assert got[..read] == sc_answer(7, 100), 'the request that parked got ${read} bytes'
 }
 
 // A client that reads nothing is closed by the write deadline, or when it leaves.

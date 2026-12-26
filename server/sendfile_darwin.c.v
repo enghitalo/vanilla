@@ -7,10 +7,9 @@
 //     (the slot is the thread's, not the connection's): kept on .done and
 //     .close, dropped on .suspend and for a streamed head the worker rejects;
 //   • nothing is appended while a region is pending. What must follow it (the
-//     next pipelined response, an error response) has it read into the write
-//     buffer first (kq_materialise_file); an interim 100 Continue, and an upload
-//     that is answered from its head, wait for the file instead, which then keeps
-//     sendfile(2) (out_first);
+//     next pipelined response, an error response, an interim 100 Continue) waits
+//     until the region is out, and the connection is not read meanwhile
+//     (out_first): the region keeps sendfile(2), and none of it is buffered;
 //   • a watch continuation cannot queue a file: nothing takes the slot after
 //     one, so the gate is closed around it (core.set_queue_file_allowed).
 //     Every call that is not a core.Handler call has the same: a ConnHandler
@@ -95,8 +94,8 @@ fn kq_take_file(mut cs KqConn, keep bool) {
 }
 
 // kq_materialise_file reads the connection's pending file region into
-// write_buf (core.append_file_region) and clears it, for when its bytes must
-// go out ahead of something about to be appended. Returns false on a short
+// write_buf (core.append_file_region) and clears it, for a connection that is
+// taken over (kq_takeover_file). Returns false on a short
 // read (the file shrank after queue_file, or the read failed): the
 // Content-Length already in write_buf then promises bytes that do not exist,
 // and anything appended next would be read as the rest of that body, so the
@@ -107,7 +106,6 @@ fn kq_materialise_file(mut cs KqConn) bool {
 	got := core.append_file_region(mut cs.write_buf, cs.file_fd, cs.file_off, want)
 	cs.file_fd = -1
 	cs.file_remaining = 0
-	cs.held = false
 	return got == want
 }
 
@@ -171,32 +169,29 @@ fn (mut w KqWorker) send_file(fd int, mut cs KqConn) int {
 
 // out_first sends what the client is owed before anything is added to it:
 //   • a file region an earlier response still owes, and what is buffered ahead
-//     of it, before an interim 100 Continue or the answer to an upload is
-//     appended: neither may land inside that body, and the region keeps
-//     sendfile(2), where kq_materialise_file would read all of it into write_buf;
+//     of it: a response, an error or an interim 100 Continue may not land inside
+//     that body, and read into write_buf the region would have no cap (#410);
 //   • more than core.max_pending_write_bytes, before an upload is answered
 //     (start_body_drain).
-// Returns true when no file is left and at most that cap waits. False when the
-// connection was closed (an error), or when the socket did not take enough: the
-// connection is then held (KqConn.held) and on_writable serves it again once all
-// of it is out. The request that waits has no read deadline meanwhile (its client
-// waits too; what it is owed runs on write_timeout_ms).
+// Returns:
+//   1  no file is left, and at most that cap waits
+//   0  the socket did not take enough: the connection is held (KqConn.held). It
+//      is not read or served until on_writable has sent all of it. The request
+//      that waits has no read deadline meanwhile (its client waits too; what it
+//      is owed runs on write_timeout_ms)
+//  -1  a hard error: the caller must close
 @[noinline]
-fn (mut w KqWorker) out_first(fd int, mut cs KqConn) bool {
+fn (mut w KqWorker) out_first(fd int, mut cs KqConn) int {
 	sent := w.flush(fd, mut cs)
-	if sent < 0 {
-		w.close_conn(fd, mut cs)
-		return false
+	if sent != 0 || (cs.file_remaining == 0
+		&& cs.write_buf.len - cs.write_off <= core.max_pending_write_bytes) {
+		return if sent < 0 { -1 } else { 1 }
 	}
-	if sent == 0 && (cs.file_remaining > 0
-		|| cs.write_buf.len - cs.write_off > core.max_pending_write_bytes) {
-		cs.held = true
-		if cs.read_deadline != 0 {
-			cs.read_deadline = 0
-			w.parked--
-		}
-		return false
+	cs.held = true
+	w.read_filter(fd, mut cs, false)
+	if cs.read_deadline != 0 {
+		cs.read_deadline = 0
+		w.parked--
 	}
-	cs.held = false
-	return true
+	return 0
 }
