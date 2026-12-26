@@ -102,7 +102,7 @@ mut:
 	read_buf          []u8
 	write_buf         []u8
 	write_off         int
-	http_end          int // on a taken-over connection: where in write_buf what HTTP/1.1 appended ends, the upgrade response's file region included (take_takeover, kq_takeover_file); 0: not taken over, or the buffer drained since
+	http_end          int // where in write_buf what came before the current owner's bytes ends (kq_pending_own). On a taken-over connection: what HTTP/1.1 appended, the upgrade response's file region included (take_takeover, kq_takeover_file). With a parked request: the responses before its own (drain_requests). 0: neither, or the buffer drained since
 	read_deadline     u64 // monotonic ns; >0 while waiting on a request: from accept for the first, from its first byte for a later one, or an idle deadline (see idle)
 	write_deadline    u64 // monotonic ns; >0 while a batch is pending
 	file_off          i64 // the file region still to send after write_buf (core.queue_file, sendfile_darwin.c.v): where it starts,
@@ -1019,6 +1019,7 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 			break
 		}
 		req := kq_buf_view(cs.read_buf, pos, total)
+		own := cs.write_buf.len
 		event_loop.last_watched = -1
 		step := call_handler(w.handler, req, mut cs.write_buf, fd, w.state, mut event_loop)
 		pos += total
@@ -1029,6 +1030,7 @@ fn (mut w KqWorker) drain_requests(fd int, mut cs KqConn) bool {
 		w.take_takeover(mut cs, step)
 		if step == .suspend {
 			if armed >= 0 {
+				cs.http_end = own
 				w.park(mut cs, armed) // the leftover stays buffered for the resume
 			} else {
 				alive = false
@@ -1163,10 +1165,7 @@ fn (mut w KqWorker) flush(fd int, mut cs KqConn) int {
 				}
 				cs.write_armed = true
 			}
-			if w.limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
-				cs.write_deadline = w.now + u64(w.limits.write_timeout_ms) * 1_000_000
-				w.parked++
-			}
+			w.arm_write_deadline(mut cs)
 			drop_sent(mut cs)
 			return 0
 		}
@@ -1187,6 +1186,17 @@ fn (mut w KqWorker) flush(fd int, mut cs KqConn) int {
 		w.parked--
 	}
 	return 1
+}
+
+// arm_write_deadline gives a client Limits.write_timeout_ms to take what waits,
+// once: it runs until all of it is out. From now, not from w.now, which is older by
+// what the handlers of this batch took: the client had nothing to read yet.
+@[inline]
+fn (mut w KqWorker) arm_write_deadline(mut cs KqConn) {
+	if w.limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
+		cs.write_deadline = time.sys_mono_now() + u64(w.limits.write_timeout_ms) * 1_000_000
+		w.parked++
+	}
 }
 
 // drop_sent moves the bytes that wait in write_buf to its front, over the sent
@@ -1767,8 +1777,8 @@ fn (mut w KqWorker) resume(fd int, mut cs KqConn, ext_fd int, ready_err bool) {
 	}
 	if step == .suspend && armed >= 0 {
 		w.park(mut cs, armed)
-		// A parked request that keeps appending to a client that does not
-		// read is cut off: nothing holds it, as a next request is held.
+		// A parked request that has itself appended more than its client takes
+		// is cut off: nothing holds it, as a next request is held.
 		if w.end_burst(fd, mut cs) && kq_pending_own(cs) > core.max_pending_write_bytes {
 			w.close_conn(fd, mut cs)
 		}

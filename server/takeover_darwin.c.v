@@ -128,7 +128,8 @@ fn kq_takeover_file(mut cs KqConn) bool {
 // http_end), where the upgrade response's file region is. That region is a
 // response's body, owed whatever its size, as the one sendfile(2) sends for
 // an HTTP connection is, and the epoll worker counts neither. On an HTTP
-// connection http_end is 0 and this is write_buf.len - write_off.
+// connection whose request is parked it is what that request appended, not the
+// responses before it (vanilla#512).
 @[inline]
 fn kq_pending_own(cs &KqConn) int {
 	from := if cs.write_off > cs.http_end { cs.write_off } else { cs.http_end }

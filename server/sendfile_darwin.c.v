@@ -164,10 +164,7 @@ fn (mut w KqWorker) send_file(fd int, mut cs KqConn) int {
 			}
 			cs.write_armed = true
 		}
-		if w.limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
-			cs.write_deadline = w.now + u64(w.limits.write_timeout_ms) * 1_000_000
-			w.parked++
-		}
+		w.arm_write_deadline(mut cs)
 		return 0
 	}
 	cs.file_fd = -1 // borrowed: never closed here
@@ -193,18 +190,20 @@ fn (mut w KqWorker) file_ahead(fd int, mut cs KqConn) int {
 //   • more than core.max_pending_write_bytes, before the next request is
 //     answered (drain_requests, start_body_drain).
 // Returns:
-//   1  no file is left, and at most that cap waits
-//   0  the socket did not take enough: the connection is held (KqConn.held). It
-//      is not read or served until on_writable has sent all of it. The request
-//      that waits has no read deadline meanwhile (its client waits too; what it
-//      is owed runs on write_timeout_ms)
+//   1  all of it is out
+//   0  the socket did not take all of it: the connection is held (KqConn.held),
+//      also with less than the cap left. A client that reads as fast as it is
+//      answered always makes some room: its burst would go on until its end, and
+//      keep the worker from every other connection. The connection is not read or
+//      served until on_writable has sent all of it. The request that waits has no
+//      read deadline meanwhile (its client waits too; what it is owed runs on
+//      write_timeout_ms)
 //  -1  a hard error: the caller must close
 @[noinline]
 fn (mut w KqWorker) out_first(fd int, mut cs KqConn) int {
 	sent := w.flush(fd, mut cs)
-	if sent != 0 || (cs.file_remaining == 0
-		&& cs.write_buf.len - cs.write_off <= core.max_pending_write_bytes) {
-		return if sent < 0 { -1 } else { 1 }
+	if sent != 0 {
+		return sent
 	}
 	cs.held = true
 	w.read_filter(fd, mut cs, false)
