@@ -1,4 +1,4 @@
-// vtest build: windows
+// vtest build: !linux
 // suite: one-at-a-time io_uring
 // A process a handler starts must not inherit the server's descriptors (#315).
 // One that did would hold the listener, so its port or its path stays taken
@@ -6,12 +6,11 @@
 // response end while the child lives.
 //
 // The handler dials a socket of its own, as one that talks to an upstream does,
-// then lists what a child has open: on Linux a child does that itself, on
-// Windows the flag of each socket tells what one would inherit. What was there
+// then lists what a child has open: on Linux and macOS a child does that itself,
+// on Windows the flag of each socket tells what one would inherit. What was there
 // before the server existed (the test runner's own) does not count.
 //
-// Windows only for now. Linux and macOS still leak (#315): a system joins with
-// its branch in cf_child_fds and its name in the header above.
+// Not on Linux for now, which still leaks (#315).
 import os
 import server
 import core
@@ -43,7 +42,7 @@ mut:
 }
 
 // cf_child_fds starts a child and returns what is open in it past its standard
-// streams, as `number -> file`.
+// streams, as `number -> file` (the number alone on macOS and Windows).
 fn cf_child_fds() []string {
 	mut fds := []string{}
 	$if linux {
@@ -58,6 +57,13 @@ fn cf_child_fds() []string {
 				fds << '${number}${line[at..]}'
 			}
 		}
+	}
+	$if macos {
+		// `ls` reads its own directory through one more descriptor, which gets the
+		// lowest free number: the same one each time, unless something is inherited.
+		listed := os.exec(['ls', '/dev/fd'])
+		assert listed.exit_code == 0, listed.output
+		fds << listed.output.split_into_lines().filter(it.int() > 2)
 	}
 	$if windows {
 		for fd := 4; fd < 4 * 4096; fd += 4 {

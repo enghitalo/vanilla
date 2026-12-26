@@ -594,7 +594,7 @@ pub const default_max_request_bytes = 8 * 1024 * 1024
 // what was sent leaves it only once it is the larger part.
 // Nobody is closed for it: a peer that never reads keeps its connection until
 // Limits.write_timeout_ms, which a server that faces clients it does not trust
-// should set. The poll and IOCP workers do so; epoll, io_uring and kqueue still
+// should set. The poll, IOCP and kqueue workers do so; epoll and io_uring still
 // close the connection instead (vanilla#512).
 // Every backend closes it where the application writes without being asked by a
 // request: a taken-over connection, a parked request that goes on writing, and

@@ -252,11 +252,8 @@ userspace-TLS connection the worker reads it and sends it through Mbed TLS a
 chunk at a time (64 KiB), the first one behind the headers. A request
 pipelined behind a file is answered once the file is out: until then the
 connection reads and answers nothing more, plain or TLS. What is left of the
-file goes into the write buffer instead when that is at most 64 KiB. (On
-kqueue, and on IOCP for a file below the 8 MiB cap, all of it does; on kqueue
-a larger one closes the connection at that cap.) On poll and IOCP the cap itself
-closes nobody: the next request waits until what is unsent is out, for as long
-as `write_timeout_ms` lets it.
+file goes into the write buffer instead when that is at most 64 KiB (kqueue:
+1 MiB). (On IOCP, for a file below the 8 MiB cap, all of it does.)
 `tls_config.set_ktls(false)` keeps every new connection on Mbed TLS (tests of
 that path, or an operator kill switch).
 

@@ -146,8 +146,8 @@ pub fn set_nosigpipe(fd int) {
 
 // accept_client accepts a connection and returns a NON-BLOCKING client fd
 // (or <0). On Linux this is a single accept4() syscall; elsewhere it falls
-// back to accept() + fcntl (+ SO_NOSIGPIPE on darwin). On Windows a process the
-// server starts does not inherit it; elsewhere it does (#315).
+// back to accept() + fcntl (+ SO_NOSIGPIPE on darwin). On macOS and Windows a
+// process the server starts does not inherit it; on Linux it does (vanilla#315).
 pub fn accept_client(server_fd int) int {
 	$if linux {
 		return C.accept4(server_fd, C.NULL, C.NULL, C.SOCK_NONBLOCK)
@@ -169,7 +169,9 @@ pub fn accept_client(server_fd int) int {
 	} $else {
 		fd := C.accept(server_fd, C.NULL, C.NULL)
 		if fd >= 0 {
-			set_blocking(fd, false)
+			// A new socket has no other status flag to keep: no F_GETFL first.
+			C.fcntl(fd, C.F_SETFL, C.O_NONBLOCK)
+			C.fcntl(fd, C.F_SETFD, C.FD_CLOEXEC)
 			set_nosigpipe(fd)
 		}
 		return fd
@@ -316,6 +318,7 @@ pub fn create_server_socket(port int) !int {
 
 			eprintln('[socket] SO_REUSEPORT enabled for load balancing')
 		} $else {
+			C.fcntl(server_fd, C.F_SETFD, C.FD_CLOEXEC) // see accept_client
 			if C.setsockopt(server_fd, C.SOL_SOCKET, C.SO_REUSEADDR, &opt, sizeof(opt)) < 0 {
 				return listen_error(server_fd, 'setsockopt SO_REUSEADDR', port)
 			}
