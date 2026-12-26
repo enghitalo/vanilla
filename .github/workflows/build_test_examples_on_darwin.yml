@@ -208,6 +208,11 @@ jobs:
         shell: bash
         run: |
           v test tests/close_flush_test.v
+      # #315: a process that a handler starts has none of the server's sockets.
+      - name: What a child inherits on kqueue
+        shell: bash
+        run: |
+          v test tests/child_fds_test.v
       - name: Shutdown drain on kqueue
         shell: bash
         run: |
@@ -270,6 +275,11 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/shutdown_ends_test.v tests/listener_owner_test.v server/stop_darwin_test.v
+      # #479, #506: what it has read, and answers it never reads.
+      - name: What a slow client costs in memory on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/slow_client_memory_test.v
       # The park deadline suite runs under tcc (backend-behaviors), where its
       # takeover check skips. The takeover checks of backend_behaviors,
       # close_flush and epoll_timeouts run with clang in the file hand-off job.

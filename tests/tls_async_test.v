@@ -35,6 +35,8 @@
 //   * a client that is always some MiB behind gets every byte, in order: the
 //     worker moves what waits in its write buffer (vanilla#479) while Mbed TLS
 //     holds a record that has to be retried;
+//   * an upload waits, unread, while more than core.max_pending_write_bytes are
+//     owed to its client, and is answered once they are out (vanilla#506, kqueue);
 //   * event_loop.conn_id (vanilla#350): one id per connection, in its
 //     requests and their continuations, and another for the next one.
 // Each case runs over userspace Mbed TLS (set_ktls(false)) and, when the
@@ -110,6 +112,10 @@ const ta_more_len = 1 << 20
 // An upload large enough to be streamed (backend_epoll's sm_stream_body_above
 // is 1 MiB) rather than buffered.
 const ta_upload_len = 3 * 1024 * 1024
+// The answer to POST /big: two are more than core.max_pending_write_bytes and
+// what the sockets hold.
+const ta_big_len = 6 * 1024 * 1024
+const ta_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: 6291456\r\n\r\n'
 // GET /file: a 12 MiB sparse file handed to the worker (core.queue_file),
 // larger than the 8 MiB pending-write cap.
 const ta_file_len = 12 << 20
@@ -146,6 +152,7 @@ mut:
 	timeouts i64 // continuation runs of GET /hang with event_loop.timed_out()
 	closed   i64 // .closed notifications of push subscriptions
 	more     i64 // bytes that `more` lines were answered with
+	big      i64 // POST /big answered
 	mu       &sync.Mutex = sync.new_mutex()
 	handle   core.ConnHandle // the latest subscription, for the test to post to
 }
@@ -307,6 +314,17 @@ fn ta_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 		// The head of a streamed upload (or a small buffered one): answered
 		// once the body is drained.
 		core.append_str(mut out, ta_up)
+		return .done
+	}
+	if ta_prefix(req, 'POST /big ') {
+		mut s := unsafe { ta }
+		stdatomic.add_i64(&s.big, 1)
+		core.append_str(mut out, ta_big_head)
+		old := out.len
+		unsafe {
+			out.grow_len(ta_big_len)
+			vmemset(&out[old], `u`, ta_big_len)
+		}
 		return .done
 	}
 	if ta_prefix(req, 'GET /sub ') {
@@ -1488,6 +1506,42 @@ fn check_tls_slow_reader_gets_every_byte(backend server.IOBackend) ! {
 	}
 }
 
+// Three uploads whose answers the client does not read: the third waits, with
+// part of its body in the TLS session and part in the socket.
+fn check_tls_upload_waits_for_the_answers_before_it(backend server.IOBackend) ! {
+	for ktls in ta_ktls_runs() {
+		mut s := unsafe { ta }
+		stdatomic.store_i64(&s.big, 0)
+		mut h := ta_start(backend, ktls, 1, server.Limits{})!
+		mut c := ta_slow_dial(h.port())!
+		chunk := []u8{len: 64 * 1024, init: `u`}
+		head := 'POST /big HTTP/1.1\r\nHost: x\r\nContent-Length: ${ta_upload_len}\r\n\r\n'
+		for _ in 0 .. 2 {
+			c.write_string(head)!
+			for sent := 0; sent < ta_upload_len; sent += chunk.len {
+				c.write(chunk)!
+			}
+		}
+		c.write_string(head)!
+		c.write(chunk)!
+		time.sleep(300 * time.millisecond)
+		answered := stdatomic.load_i64(&s.big)
+		assert answered == 2, 'ktls=${ktls}: ${answered} uploads were answered, with none of it read'
+		answer := ta_big_head + 'u'.repeat(ta_big_len)
+		mut same := ta_read_n(mut c, 2 * answer.len) == answer + answer
+		assert same, 'ktls=${ktls}: not the two answers'
+		for sent := chunk.len; sent < ta_upload_len; sent += chunk.len {
+			c.write(chunk)!
+		}
+		same = ta_read_n(mut c, answer.len) == answer
+		assert same, 'ktls=${ktls}: not the answer to the one that waited'
+		c.write_string('GET / HTTP/1.1\r\nHost: x\r\n\r\n')!
+		assert ta_read_n(mut c, ta_ok.len) == ta_ok
+		c.shutdown() or {}
+		h.stop()
+	}
+}
+
 // ta_ids reads until `n` id reports (`#`-terminated) arrived, or the
 // connection ends, and returns the ids and the fds in them, in order.
 fn ta_ids(mut c openssl.SSLConn, n int) ([]u64, []u64, string) {
@@ -1652,6 +1706,18 @@ fn test_kqueue_tls_close_sends_everything() ! {
 fn test_kqueue_tls_large_upload_and_expect_100() ! {
 	$if macos {
 		check_tls_large_upload_and_expect_100(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_slow_reader_gets_every_byte() ! {
+	$if macos {
+		check_tls_slow_reader_gets_every_byte(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_tls_upload_waits_for_the_answers_before_it() ! {
+	$if macos {
+		check_tls_upload_waits_for_the_answers_before_it(unsafe { server.IOBackend(0) })!
 	}
 }
 
