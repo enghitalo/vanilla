@@ -89,6 +89,8 @@ pub const op_wake = u8(8)
 pub const op_parked_write = u8(9)
 // op_takeover_read: the recv of a taken-over connection (prepare_takeover_recv).
 pub const op_takeover_read = u8(10)
+// op_mailbox: the eventfd of the worker's mailbox was written (prepare_mailbox_poll).
+pub const op_mailbox = u8(11)
 
 // poll(2) event bits (asm-generic/poll.h; identical values to the epoll bits) for
 // prepare_poll masks and for decoding a poll CQE's res (which carries the RETURNED
@@ -553,6 +555,40 @@ pub fn submit(ring &Ring) int {
 		unsafe { nil }, 0)
 }
 
+// submit_and_look hands the queued SQEs to the kernel and has it post all the
+// completions there are, without waiting for any. True: it took them all, and
+// what the CQ does not show has not completed.
+pub fn submit_and_look(ring &Ring) bool {
+	mut r := unsafe { &Ring(ring) }
+	to_submit := flush_sq(mut r)
+	return enter(r, to_submit, 0, ioring_enter_getevents, unsafe { nil }, 0) == int(to_submit)
+		&& C.atomic_load_u32(r.sq_kflags) & ioring_sq_cq_overflow == 0
+}
+
+// take_parked_write takes the completion of c's prepare_parked_send, if the CQ
+// has it (true), ahead of the ones before it: its place in the CQ is left as one to
+// ignore. Not between a peek_batch_cqe and its cq_advance: some of what is there
+// is handled by then.
+@[direct_array_access]
+pub fn take_parked_write(ring &Ring, c &Connection, mut taken Cqe) bool {
+	head := unsafe { *ring.cq_khead }
+	ready := C.atomic_load_u32(ring.cq_ktail) - head
+	want := encode_user_data(op_parked_write, c)
+	for i in u32(0) .. ready {
+		mut cqe := unsafe { &ring.cqes[(head + i) & ring.cq_mask] }
+		if cqe.user_data == want {
+			taken = *cqe
+			unsafe {
+				*cqe = Cqe{
+					user_data: encode_user_data(op_ignored, nil)
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // submit_and_wait hands the queued SQEs to the kernel and blocks until at least
 // `wait_nr` (>= 1) completions are ready, in one io_uring_enter
 // (io_uring_submit_and_wait). With DEFER_TASKRUN this is also what runs the
@@ -745,17 +781,52 @@ pub mut:
 	takeover_state voidptr
 	// The recv of a taken-over connection is in flight, maybe beside a send.
 	recv_armed bool
+
+	// The subscription of a taken-over connection (core.EventLoop.subscribe): its
+	// core.WakeFn, nil without one, the state it gets, and where its wake_after
+	// timer is in Worker.timers, -1 without one.
+	wake_fn    voidptr
+	sub_state  voidptr
+	wake_timer int = -1
+	// It answered .shutdown with .suspend: one in-flight count until it closes.
+	drain_waits bool
+	// flush_asked: its wake fn is due .flushed once nothing waits to go out
+	// (wake_on_flush). flush_queued: the worker is to look at it, once
+	// (iou_notify_flushed). eof: its client ended its side, and it stays open for
+	// what it has yet to send (iou_takeover_eof).
+	flush_asked  bool
+	flush_queued bool
+	eof          bool
+
+	// Server.shutdown() waits for responses, not for what a wake fn wrote: how
+	// far the responses go in out_buf and in response_buffer, how much of the
+	// latter had been told apart by then, and whether an in-flight count is held
+	// for them.
+	out_resp    int
+	resp_len    int
+	resp_seen   int
+	out_counted bool
 	// Where the bytes its ConnHandler has not consumed begin in read_buf: they do
 	// not move while that recv is in flight.
 	read_head int
 }
 
-// ParkTimer is one armed park deadline (the server's iou_arm_park_timer): when
-// it is due (monotonic ns), and whose it is.
+// ParkTimer is one armed park deadline (the server's iou_arm_park_timer), or
+// with `wake` a wake_after timer: when it is due (monotonic ns), and whose it is.
 pub struct ParkTimer {
 pub:
 	at   u64
 	conn &Connection = unsafe { nil }
+	wake bool
+}
+
+// ClosedNote is a .closed notification due: the subscription that ended
+// (Connection.wake_fn, sub_state), and its connection's id.
+pub struct ClosedNote {
+pub:
+	wake_fn   voidptr
+	sub_state voidptr
+	conn_id   u64
 }
 
 // ==================== Worker Structure ====================
@@ -786,6 +857,8 @@ pub mut:
 	// the armed ones, a binary min-heap by `at`.
 	park_ns u64
 	timers  []ParkTimer
+	// Subscriptions whose connection closed, until the worker tells them.
+	closed_q []ClosedNote
 	// Graceful-shutdown plumbing (set in io_uring_worker_main):
 	//   inflight — this worker's own in-flight counter (requests being handled,
 	//     posted response sends, connections parked on a watch); Server.shutdown()
@@ -971,6 +1044,9 @@ fn pool_drop_out_buf(mut c Connection) {
 	}
 	c.out_buf = []u8{}
 	c.out_sent = 0
+	c.out_resp = 0
+	c.resp_len = 0
+	c.resp_seen = 0
 }
 
 // swap_out_buf makes the two write buffers of a connection change places.
@@ -996,6 +1072,7 @@ pub fn pool_free(mut w Worker) {
 		w.conns.free()
 		w.free_stack.free()
 		w.timers.free()
+		w.closed_q.free()
 	}
 }
 
@@ -1187,6 +1264,9 @@ pub fn prepare_parked_send(ring &Ring, mut c Connection) bool {
 	}
 	c.out_sent = 0
 	c.out_waiting = 0
+	c.out_resp = c.resp_len
+	c.resp_len = 0
+	c.resp_seen = 0
 	return true
 }
 
@@ -1221,6 +1301,7 @@ fn post_parked_send(ring &Ring, mut c Connection, data voidptr, data_len int) bo
 pub fn parked_send_done(mut c Connection) {
 	c.out_buf.clear()
 	c.out_sent = 0
+	c.out_resp = 0
 	if c.response_buffer.len == 0 {
 		swap_out_buf(mut c)
 	}
@@ -1250,6 +1331,12 @@ pub fn prepare_tagged_poll(ring &Ring, fd int, poll_mask u32, tag u16) bool {
 // (op_wake). Returns false if the SQ is full.
 pub fn prepare_wake(ring &Ring, fd int) bool {
 	return queue_poll(ring, fd, pollin, 0, encode_user_data(op_wake, nil))
+}
+
+// prepare_mailbox_poll polls the eventfd of the worker's mailbox (op_mailbox).
+// Returns false if the SQ is full.
+pub fn prepare_mailbox_poll(ring &Ring, fd int) bool {
+	return queue_poll(ring, fd, pollin, 0, encode_user_data(op_mailbox, nil))
 }
 
 // prepare_lasting_poll is prepare_tagged_poll that does not end with its first

@@ -1,12 +1,8 @@
 module main
 
-// Where a stream cannot be kept (a backend without server push, io_uring; or a tcc
-// build), a live server answers GET /events with 501 and closes,
-// POST /broadcast still answers 200, and nothing breaks. This runs on every
-// OS lane: on macOS (kqueue) and Windows (IOCP) in a tcc build, on Linux on
-// io_uring when the host has it. The epoll worker, and the kqueue and IOCP
-// workers built with gcc or clang, keep streams: server_end_to_end_test.v.
-import server
+// Where a stream cannot be kept (a tcc build), a live server answers GET /events
+// with 501 and closes, POST /broadcast still answers 200, and nothing breaks.
+// The workers built with gcc or clang keep streams: server_end_to_end_test.v.
 import vtest
 
 const fallback_subscribe = 'GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n'.bytes()
@@ -14,24 +10,11 @@ const fallback_subscribe = 'GET /events HTTP/1.1\r\nHost: localhost\r\n\r\n'.byt
 const fallback_broadcast = 'POST /broadcast HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nhi'.bytes()
 
 fn test_events_is_501_without_takeover() ! {
-	mut cfg := new_config(0, 1, new_hub(15_000))
-	$if macos || windows {
-		$if !tinyc {
-			eprintln('[test] this worker keeps streams in this build; skipping')
-			return
-		}
+	$if !tinyc {
+		eprintln('[test] this worker keeps streams in this build; skipping')
+		return
 	}
-	$if linux {
-		// Linux streams run on epoll; io_uring is the backend without them.
-		if !vtest.iouring_ready()! {
-			return
-		}
-		cfg = server.ServerConfig{
-			...cfg
-			io_multiplexing: .io_uring
-		}
-	}
-	out := vtest.drive(cfg, [
+	out := vtest.drive(new_config(0, 1, new_hub(15_000)), [
 		vtest.Script{
 			rounds:   [vtest.Round{
 				send: fallback_subscribe

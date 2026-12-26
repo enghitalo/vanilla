@@ -1,3 +1,4 @@
+// suite: one-at-a-time io_uring
 // Server.shutdown() and a taken-over connection whose wake fn asks to be
 // waited for (vanilla#141): the wake fn that returns .suspend to .shutdown
 // has more to do before its connection may close (HTTP/2 streams still open,
@@ -149,6 +150,14 @@ fn ss_all(backend server.IOBackend) ! {
 fn test_epoll_shutdown_of_a_subscribed_connection() ! {
 	$if linux {
 		ss_all(.epoll)!
+	}
+}
+
+fn test_iouring_shutdown_of_a_subscribed_connection() ! {
+	$if linux {
+		if vtest.iouring_ready()! {
+			ss_all(.io_uring)!
+		}
 	}
 }
 

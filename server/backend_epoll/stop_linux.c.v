@@ -138,7 +138,7 @@ pub fn discard_mailboxes(mailboxes []voidptr) {
 // retire ends the mailbox with its worker: from here on nothing writes its
 // eventfd, which is closed, and a post is never delivered. The mailbox itself
 // stays: a ConnHandle may outlive the server.
-fn (mut m Mailbox) retire() {
+pub fn (mut m Mailbox) retire() {
 	stdatomic.store_u64(&m.state, sig_early) // Server.shutdown() has nothing to signal
 	stdatomic.store_u64(&m.sleeping, 0) // a producer has no one to wake
 	for stdatomic.load_u64(&m.writers) != 0 {

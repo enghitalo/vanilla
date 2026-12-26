@@ -1,12 +1,13 @@
 module main
 
-// The chat end to end on the epoll worker (Linux), the kqueue worker (macOS)
+// The chat end to end on the epoll and io_uring workers (Linux), the kqueue worker (macOS)
 // and the IOCP worker (Windows), vanilla#230, with raw WebSocket clients: two
 // members on different workers talk both ways; the keepalive pings through
 // wake_after and closes a peer that never answers (1001); a member that leaves
 // is gone from the room (.closed), and a message sent after that reaches only
 // those still there. Takeover is inert under tcc (#173): these run with gcc /
 // clang.
+import server
 import socket
 import time
 import transport
@@ -21,6 +22,18 @@ fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 fn C.vanilla_recv(fd int, buf voidptr, len u64, flags int) int
 
 const ws_msg_nosignal = $if linux { C.MSG_NOSIGNAL } $else { 0 }
+
+// backends is what these tests run on: the platform's default and, on Linux,
+// io_uring too.
+fn backends() ![]server.IOBackend {
+	mut all := [unsafe { server.IOBackend(0) }]
+	$if linux {
+		if vtest.iouring_ready()! {
+			all << .io_uring
+		}
+	}
+	return all
+}
 
 // WsClient is a raw WebSocket client: it masks what it sends and parses the
 // server's (unmasked) frames out of what it reads.
@@ -106,7 +119,7 @@ fn (mut c WsClient) fill(ms int) bool {
 }
 
 // next returns the next whole server frame, waiting up to ms.
-fn (mut c WsClient) next(ms int) ?WsFrame {
+fn (mut c WsClient) next(ms int) !WsFrame {
 	deadline := time.sys_mono_now() + u64(ms) * 1_000_000
 	for {
 		if c.acc.len >= 2 {
@@ -130,25 +143,25 @@ fn (mut c WsClient) next(ms int) ?WsFrame {
 		}
 		left := i64(deadline) - i64(time.sys_mono_now())
 		if left <= 0 || !c.fill(int(left / 1_000_000) + 1) {
-			return none
+			return error('no frame came')
 		}
 	}
-	return none
+	return error('no frame came')
 }
 
 // text_until returns the next text frame, answering pings meanwhile.
-fn (mut c WsClient) text_until(ms int) ?string {
+fn (mut c WsClient) text_until(ms int) !string {
 	for {
-		f := c.next(ms)?
+		f := c.next(ms)!
 		if f.opcode == 0x9 {
-			c.send(0xa, f.payload) or { return none }
+			c.send(0xa, f.payload) or { return error('no frame came') }
 			continue
 		}
 		if f.opcode == 0x1 {
 			return f.payload
 		}
 	}
-	return none
+	return error('no frame came')
 }
 
 fn (mut c WsClient) close() {
@@ -166,11 +179,20 @@ fn ws_join(port int, name string) !(WsClient, string) {
 }
 
 fn test_chat_between_workers() ! {
+	for backend in backends()! {
+		check_chat_between_workers(backend)!
+	}
+}
+
+fn check_chat_between_workers(backend server.IOBackend) ! {
 	$if tinyc {
 		eprintln('[test] takeover is inert under tcc; skipping')
 		return
 	}
-	cfg := new_config(0, 2, 60_000, &Room{})
+	cfg := server.ServerConfig{
+		...new_config(0, 2, 60_000, &Room{})
+		io_multiplexing: backend
+	}
 	mut h := vtest.start(cfg)!
 	defer {
 		h.stop()
@@ -194,22 +216,31 @@ fn test_chat_between_workers() ! {
 	}
 	assert bo_worker != ana_worker, 'both members on worker ${ana_worker}'
 	ana.send(0x1, 'hi bo')!
-	assert bo.text_until(3000)? == 'ana: hi bo'
-	assert ana.text_until(3000)? == 'ana: hi bo' // the sender sees the room's copy
+	assert bo.text_until(3000)! == 'ana: hi bo'
+	assert ana.text_until(3000)! == 'ana: hi bo' // the sender sees the room's copy
 	bo.send(0x1, 'hello ana')!
-	assert ana.text_until(3000)? == 'bo: hello ana'
+	assert ana.text_until(3000)! == 'bo: hello ana'
 	// Pings are answered by the server; the connections keep reading.
 	ana.send(0x9, 'ka')!
-	f := ana.next(3000)?
+	f := ana.next(3000)!
 	assert f.opcode == 0xa && f.payload == 'ka'
 }
 
 fn test_chat_member_that_leaves_is_dropped() ! {
+	for backend in backends()! {
+		check_chat_member_that_leaves_is_dropped(backend)!
+	}
+}
+
+fn check_chat_member_that_leaves_is_dropped(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	mut room := &Room{}
-	cfg := new_config(0, 1, 60_000, room)
+	cfg := server.ServerConfig{
+		...new_config(0, 1, 60_000, room)
+		io_multiplexing: backend
+	}
 	mut h := vtest.start(cfg)!
 	defer {
 		h.stop()
@@ -221,7 +252,7 @@ fn test_chat_member_that_leaves_is_dropped() ! {
 	mut bo, _ := ws_join(h.port(), 'bo')!
 	assert room.size() == 2
 	bo.send(0x8, '\x03\xe8')! // close 1000
-	f := bo.next(3000)?
+	f := bo.next(3000)!
 	assert f.opcode == 0x8
 	bo.close()
 	// bo's .closed takes it out of the room.
@@ -233,22 +264,31 @@ fn test_chat_member_that_leaves_is_dropped() ! {
 	}
 	assert room.size() == 1, 'the member that left is still in the room'
 	ana.send(0x1, 'anyone?')!
-	assert ana.text_until(3000)? == 'ana: anyone?'
+	assert ana.text_until(3000)! == 'ana: anyone?'
 	// A member who joins later gets what is sent after.
 	mut cl, _ := ws_join(h.port(), 'cl')!
 	defer {
 		cl.close()
 	}
 	ana.send(0x1, 'cl, hi')!
-	assert cl.text_until(3000)? == 'ana: cl, hi'
+	assert cl.text_until(3000)! == 'ana: cl, hi'
 }
 
 fn test_chat_keepalive_closes_a_silent_peer() ! {
+	for backend in backends()! {
+		check_chat_keepalive_closes_a_silent_peer(backend)!
+	}
+}
+
+fn check_chat_keepalive_closes_a_silent_peer(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
 	mut room := &Room{}
-	cfg := new_config(0, 1, 200, room)
+	cfg := server.ServerConfig{
+		...new_config(0, 1, 200, room)
+		io_multiplexing: backend
+	}
 	mut h := vtest.start(cfg)!
 	defer {
 		h.stop()
@@ -258,10 +298,10 @@ fn test_chat_keepalive_closes_a_silent_peer() ! {
 		quiet.close()
 	}
 	sw := time.new_stopwatch()
-	ping := quiet.next(3000)?
+	ping := quiet.next(3000)!
 	assert ping.opcode == 0x9, 'no keepalive ping'
 	// Not answered: at the next interval the server says goodbye (1001).
-	bye := quiet.next(3000)?
+	bye := quiet.next(3000)!
 	assert bye.opcode == 0x8 && bye.payload.bytes() == [u8(0x03), 0xe9]
 	assert !quiet.fill(2000), 'not closed after the goodbye'
 	took := sw.elapsed().milliseconds()
@@ -279,10 +319,10 @@ fn test_chat_keepalive_closes_a_silent_peer() ! {
 		live.close()
 	}
 	for _ in 0 .. 3 {
-		p := live.next(3000)?
+		p := live.next(3000)!
 		assert p.opcode == 0x9
 		live.send(0xa, p.payload)!
 	}
 	live.send(0x1, 'still here')!
-	assert live.text_until(3000)? == 'live: still here'
+	assert live.text_until(3000)! == 'live: still here'
 }

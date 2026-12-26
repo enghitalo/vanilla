@@ -91,7 +91,7 @@ fn (s Server) never_ran() {
 	backend_epoll.discard_mailboxes(s.mailboxes)
 }
 
-// new_push_mailboxes builds one push mailbox per epoll worker, with a ring of
+// new_push_mailboxes builds one push mailbox per epoll or io_uring worker, with a ring of
 // ServerConfig.push_mailbox_slots (none for 0: only the shutdown signal),
 // vanilla#230.
 fn new_push_mailboxes(workers int, slots int) []voidptr {
@@ -102,7 +102,7 @@ fn new_push_mailboxes(workers int, slots int) []voidptr {
 	return out
 }
 
-// signal_push_shutdown tells every epoll worker to deliver .shutdown to its
+// signal_push_shutdown tells every epoll or io_uring worker to deliver .shutdown to its
 // subscribed connections; each armed one (posts on, or something subscribed
 // there) holds one count of its in-flight counter until it has.
 fn signal_push_shutdown(mailboxes []voidptr, inflight []&core.Counter) {

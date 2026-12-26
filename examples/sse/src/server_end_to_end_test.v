@@ -1,6 +1,6 @@
 module main
 
-// The SSE example end to end on the epoll worker (Linux), the kqueue worker
+// The SSE example end to end on the epoll and io_uring workers (Linux), the kqueue worker
 // (macOS) and the IOCP worker (Windows): subscribers on real streams across
 // workers, the fan-out, a request pipelined behind GET /events, the
 // heartbeat, a departed subscriber whose fd numbers new connections take
@@ -8,6 +8,7 @@ module main
 // under tcc (#173): there GET /events answers 501, and that is what the first
 // test checks. Run with gcc or clang to exercise the rest.
 import core
+import server
 import socket
 import testkit
 import time
@@ -109,10 +110,25 @@ fn (c Client) close() {
 	transport.close_fd(c.fd)
 }
 
+// backends is what these tests run on: the platform's default and, on Linux,
+// io_uring too.
+fn backends() ![]server.IOBackend {
+	mut all := [unsafe { server.IOBackend(0) }]
+	$if linux {
+		if vtest.iouring_ready()! {
+			all << .io_uring
+		}
+	}
+	return all
+}
+
 // sse_server starts the example's server on an ephemeral port.
-fn sse_server(workers int, heartbeat_ms int) !(&vtest.Harness, &Hub) {
+fn sse_server(backend server.IOBackend, workers int, heartbeat_ms int) !(&vtest.Harness, &Hub) {
 	hub := new_hub(heartbeat_ms)
-	h := vtest.start(new_config(0, workers, hub))!
+	h := vtest.start(server.ServerConfig{
+		...new_config(0, workers, hub)
+		io_multiplexing: backend
+	})!
 	return h, hub
 }
 
@@ -139,7 +155,13 @@ fn wait_hub(mut hub Hub, n int, ms int) int {
 // received it. The subscriber is in the hub before its head goes out, so once
 // headers_seen holds the broadcast cannot miss it.
 fn test_sse_fanout_end_to_end() ! {
-	mut h, mut hub := sse_server(2, 15_000)!
+	for backend in backends()! {
+		check_sse_fanout_end_to_end(backend)!
+	}
+}
+
+fn check_sse_fanout_end_to_end(backend server.IOBackend) ! {
+	mut h, mut hub := sse_server(backend, 2, 15_000)!
 	defer {
 		h.stop()
 	}
@@ -179,10 +201,16 @@ fn test_sse_fanout_end_to_end() ! {
 // A client that pipelines more requests behind GET /events subscribes once:
 // the bytes behind it are the stream's, and drain_conn drops them.
 fn test_pipelined_subscribe_registers_once() ! {
+	for backend in backends()! {
+		check_pipelined_subscribe_registers_once(backend)!
+	}
+}
+
+fn check_pipelined_subscribe_registers_once(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
-	mut h, mut hub := sse_server(1, 15_000)!
+	mut h, mut hub := sse_server(backend, 1, 15_000)!
 	defer {
 		h.stop()
 	}
@@ -205,10 +233,16 @@ fn test_pipelined_subscribe_registers_once() ! {
 // `: keepalive` comment every interval, and the stream stays open (and keeps
 // receiving events) in between.
 fn test_heartbeat_ticks() ! {
+	for backend in backends()! {
+		check_heartbeat_ticks(backend)!
+	}
+}
+
+fn check_heartbeat_ticks(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
-	mut h, _ := sse_server(1, 100)!
+	mut h, _ := sse_server(backend, 1, 100)!
 	defer {
 		h.stop()
 	}
@@ -264,6 +298,12 @@ fn takes_number(fd int, c Client, ms int) bool {
 // neither a post to A's old handle nor a broadcast reaches them: the post is
 // dropped on the worker as stale, and the hub no longer lists A.
 fn test_departed_subscriber_reaches_nobody() ! {
+	for backend in backends()! {
+		check_departed_subscriber_reaches_nobody(backend)!
+	}
+}
+
+fn check_departed_subscriber_reaches_nobody(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
@@ -271,7 +311,7 @@ fn test_departed_subscriber_reaches_nobody() ! {
 	defer {
 		testkit.all_cpus()
 	}
-	mut h, mut hub := sse_server(1, 15_000)!
+	mut h, mut hub := sse_server(backend, 1, 15_000)!
 	defer {
 		h.stop()
 	}
@@ -322,10 +362,16 @@ fn test_departed_subscriber_reaches_nobody() ! {
 // Server.drain(grace) does not wait for the streams: every subscriber gets
 // .shutdown and its stream ends at once, and the hub empties as they go.
 fn test_shutdown_ends_the_streams() ! {
+	for backend in backends()! {
+		check_shutdown_ends_the_streams(backend)!
+	}
+}
+
+fn check_shutdown_ends_the_streams(backend server.IOBackend) ! {
 	$if tinyc {
 		return
 	}
-	mut h, mut hub := sse_server(2, 15_000)!
+	mut h, mut hub := sse_server(backend, 2, 15_000)!
 	defer {
 		h.stop()
 	}

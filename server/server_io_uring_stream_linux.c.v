@@ -31,7 +31,9 @@ import time
 // with nothing written does not get here.
 @[noinline]
 fn iou_send_parked(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_conns &core.Counter) {
+	iou_mark_response(mut conn)
 	if conn.out_buf.len > 0 {
+		iou_count_output(env.worker, mut conn)
 		if conn.out_waiting > core.max_pending_write_bytes
 			&& conn.response_buffer.len > conn.out_waiting {
 			iou_cut(mut env, mut conn, limits, active_conns)
@@ -40,13 +42,41 @@ fn iou_send_parked(mut env IouEnv, mut conn io_uring.Connection, limits Limits, 
 		conn.out_waiting = conn.response_buffer.len
 		return
 	}
-	// Not posted, for want of an SQE, it waits for the next piece or for the
-	// end of the park.
+	iou_post_output(mut env, mut conn, limits)
+}
+
+// iou_post_output posts the send of all that conn has written, with none in
+// flight. Not posted, for want of an SQE, it waits for the next piece or for the
+// end of the park.
+fn iou_post_output(mut env IouEnv, mut conn io_uring.Connection, limits Limits) {
 	if io_uring.prepare_parked_send(&env.worker.ring, mut conn) {
-		iou_inflight_add(env.worker, 1)
 		if limits.write_timeout_ms > 0 {
 			conn.write_deadline = time.sys_mono_now() + u64(limits.write_timeout_ms) * 1_000_000
 		}
+	}
+	iou_count_output(env.worker, mut conn)
+}
+
+// iou_mark_response counts what was appended to response_buffer since its last run
+// as a response's. What a wake fn appended is passed over (iou_deliver_wake).
+@[inline]
+fn iou_mark_response(mut conn io_uring.Connection) {
+	if conn.response_buffer.len > conn.resp_seen {
+		conn.resp_seen = conn.response_buffer.len
+		conn.resp_len = conn.response_buffer.len
+	}
+}
+
+// iou_count_output holds one in-flight count while bytes of a response are on
+// their way out, so that Server.shutdown() waits for them, and gives it back once
+// the last of them is sent. What a wake fn wrote behind them does not count: a
+// stream has no end, and a subscriber that stopped reading would hold the
+// shutdown for the whole grace (epoll's count_response).
+fn iou_count_output(worker &io_uring.Worker, mut conn io_uring.Connection) {
+	waits := conn.out_sent < conn.out_resp || conn.resp_len > 0
+	if waits != conn.out_counted {
+		conn.out_counted = waits
+		iou_inflight_add(worker, if waits { 1 } else { -1 })
 	}
 }
 
@@ -66,6 +96,8 @@ fn iou_cut(mut env IouEnv, mut conn io_uring.Connection, limits Limits, active_c
 	// completes both, and the connection is released by the last of them.
 	conn.read_deadline = 0
 	conn.response_buffer.clear()
+	conn.resp_len = 0
+	conn.resp_seen = 0
 	conn.close_after_send = true
 	C.shutdown(conn.fd, C.SHUT_RDWR)
 }
@@ -81,14 +113,18 @@ fn handle_io_uring_parked_write(cqe &io_uring.Cqe, mut env IouEnv, limits Limits
 	}
 	mut conn := unsafe { &io_uring.Connection(c_ptr) }
 	// The send's count goes on return: what follows it may be counted by then.
+	counted := conn.out_counted
+	conn.out_counted = false
 	defer {
-		iou_inflight_add(env.worker, -1)
+		if counted {
+			iou_inflight_add(env.worker, -1)
+		}
 	}
 	if cqe.res > 0 {
 		conn.out_sent += cqe.res
 		if conn.out_sent < conn.out_buf.len {
 			if io_uring.prepare_parked_send_rest(&env.worker.ring, mut *conn) {
-				iou_inflight_add(env.worker, 1)
+				iou_count_output(env.worker, mut *conn)
 				return
 			}
 		}
@@ -104,6 +140,19 @@ fn handle_io_uring_parked_write(cqe &io_uring.Cqe, mut env IouEnv, limits Limits
 	if conn.awaiting_fd < 0 && (conn.takeover == unsafe { nil } || conn.close_after_send) {
 		iou_finish_resume(mut env, mut *conn, limits, active_conns)
 	} else if conn.response_buffer.len > 0 {
-		iou_send_parked(mut env, mut *conn, limits, active_conns)
+		iou_post_output(mut env, mut *conn, limits)
+	} else if conn.flush_asked {
+		env.iou_queue_flushed(mut *conn)
 	}
+}
+
+// iou_uncount_output gives back the count of a response that will not go out
+// that way: it goes with the HTTP/1.1 responses behind it, or the connection
+// ends. Out of line: only a full SQ, or the end of the worker, gets here.
+@[noinline]
+fn iou_uncount_output(worker &io_uring.Worker, mut conn io_uring.Connection) {
+	conn.resp_len = 0
+	conn.resp_seen = 0
+	conn.out_resp = 0
+	iou_count_output(worker, mut conn)
 }

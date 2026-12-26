@@ -1,7 +1,7 @@
 module backend_epoll
 
 // The per-worker mailbox (vanilla#230): how any thread posts to a connection an
-// epoll worker owns (core.ConnHandle.post_wake / post_bytes) without touching
+// epoll worker (or an io_uring one: mailbox_shared_linux.c.v) owns (core.ConnHandle.post_wake / post_bytes) without touching
 // the connection, and how Server.shutdown() tells the worker to deliver
 // .shutdown. Every epoll worker has one; its ring is opt-in,
 // ServerConfig.push_mailbox_slots (0 = off: no ring, posts report
@@ -10,7 +10,7 @@ module backend_epoll
 //
 // A bounded multi-producer, single-consumer ring, preallocated when the
 // server is built (new_mailbox) and never freed (handles may outlive the
-// server), plus an eventfd in the worker's epoll. Producers claim a ticket
+// server), plus an eventfd that the worker waits on. Producers claim a ticket
 // with a CAS on `tail` and publish their slot with its sequence number
 // (Dmitry Vyukov's bounded queue): a slot is free for ticket `pos` while its
 // seq is `pos`, and holds a message for the worker once seq is `pos + 1`; the
@@ -60,28 +60,30 @@ pub const mailbox_inline = 240
 
 // mailbox_drain_max bounds how many messages one loop iteration delivers, so
 // a flood of posts cannot starve the worker's I/O.
-const mailbox_drain_max = 1024
+pub const mailbox_drain_max = 1024
 
 // Mailbox.state, the shutdown handshake (see the top of this file).
 const sig_idle = u64(0) // not armed: Server.shutdown() has nothing to wait for
-const sig_armed = u64(1) // the eventfd is in the worker's epoll: shutdown signals it
+const sig_armed = u64(1) // the worker waits on the eventfd: shutdown signals it
 const sig_early = u64(2) // shutdown came while idle: no count is owed
 const sig_signalled = u64(3) // shutdown signalled an armed worker: it owes one in-flight count
 
-struct MailSlot {
+// MailSlot is one message of the ring: a post, for the worker to deliver.
+pub struct MailSlot {
 mut:
-	seq   u64 // the Vyukov sequence (see above)
-	epoch u64
-	tag   u64
-	fd    int
-	len   int
-	data  [mailbox_inline]u8
+	seq u64 // the Vyukov sequence (see above)
+pub mut:
+	epoch u64                // epoch is the ConnHandle's: which connection the post is for.
+	tag   u64                // tag is post_wake's, or post_bytes's.
+	fd    int                // fd is the connection's number when it subscribed.
+	len   int                // len is how much of data is the payload.
+	data  [mailbox_inline]u8 // data is the payload of post_bytes.
 }
 
 // Mailbox is one worker's ring. The fields producers and the worker
 // both write each sit on their own cache line.
 @[heap]
-struct Mailbox {
+pub struct Mailbox {
 mut:
 	head     u64 // the next ticket the worker reads (the worker only)
 	pad0     [56]u8
@@ -98,7 +100,7 @@ mut:
 	full      u64
 	delivered u64
 	stale     u64
-	wake_fd   int = -1 // an eventfd in the worker's epoll (-1 until arm makes it: posts off)
+	wake_fd   int = -1 // the eventfd that the worker waits on (-1 until arm makes it: posts off)
 	mask      u64
 	slots     []MailSlot // empty: posts are off
 }
@@ -153,9 +155,9 @@ fn (mut m Mailbox) arm(epoll_fd int) bool {
 	return true
 }
 
-// mailbox_post is core.PostFn for the epoll worker: enqueue, never
+// mailbox_post is core.PostFn for the epoll and io_uring workers: enqueue, never
 // block, from any thread.
-fn mailbox_post(mbox voidptr, fd int, epoch u64, tag u64, data []u8) core.PostResult {
+pub fn mailbox_post(mbox voidptr, fd int, epoch u64, tag u64, data []u8) core.PostResult {
 	mut m := unsafe { &Mailbox(mbox) }
 	if data.len > mailbox_inline {
 		return .too_big
@@ -209,7 +211,7 @@ fn (m &Mailbox) ready() bool {
 // announces the wait, then re-checks the ring. True: a message is ready (the
 // announcement is withdrawn), so do not block.
 @[inline]
-fn (mut m Mailbox) announce() bool {
+pub fn (mut m Mailbox) announce() bool {
 	stdatomic.store_u64(&m.sleeping, 1)
 	if m.ready() {
 		stdatomic.store_u64(&m.sleeping, 0)
