@@ -208,6 +208,11 @@ jobs:
         shell: bash
         run: |
           v test tests/close_flush_test.v
+      # #315: a process that a handler starts has none of the server's sockets.
+      - name: What a child inherits on kqueue
+        shell: bash
+        run: |
+          v test tests/child_fds_test.v
       - name: Shutdown drain on kqueue
         shell: bash
         run: |
