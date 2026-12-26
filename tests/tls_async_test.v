@@ -1209,6 +1209,7 @@ fn check_tls_takeover_and_push(backend server.IOBackend) ! {
 		c.write_string('close\n')!
 		rest := ta_read_until_close(mut c)
 		assert rest == 'bye\n', 'ktls=${ktls}: got ${rest}'
+		c.shutdown() or {} // the server may wait for that (core.staged_close_ms)
 		// .closed runs at the end of the worker's loop iteration.
 		for _ in 0 .. 100 {
 			if stdatomic.load_i64(&s.closed) > 0 {

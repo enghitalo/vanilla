@@ -162,8 +162,9 @@ mut:
 	stranded bool
 	held     bool // what the client sent waits for what it is owed to be out (out_first)
 	// TLS only (tls_darwin.c.v). tls: how the connection's bytes move
-	// (kq_tls_plain for plain HTTP). tls_pend: the length a write that stopped
-	// midway must be retried with (kq_tls_send). sess: the Mbed TLS session.
+	// (kq_tls_plain for plain HTTP, and once the session has ended). tls_pend: the
+	// length a write that stopped midway must be retried with (kq_tls_send). sess:
+	// the Mbed TLS session.
 	tls      u8
 	tls_pend int
 	sess     tls.Session
@@ -658,16 +659,24 @@ fn (w &KqWorker) is_dead(cs &KqConn) bool {
 // only the write side ends here, and what still comes is read and dropped until
 // the client's end (discard_while_closing), for core.staged_close_ms at most
 // (fire_timers). Nothing is in progress any more, and nothing extends that time.
-// Closed at once: after the client's end, when nothing can follow, and over TLS,
-// whose close_notify has to go out first.
+// After the client's end nothing can follow: closed at once.
+// Over TLS the session ends here: its close_notify goes out before the FIN, unless
+// the socket has no room left for it (kq_tls_close), and what comes after is
+// ciphertext that nobody reads. So the connection waits as a plain one, without the
+// session's memory.
 @[noinline]
 fn (mut w KqWorker) close_drained(fd int, mut cs KqConn) {
 	if cs.fin_sent {
 		return // a late EVFILT_WRITE
 	}
-	most := if cs.tls == kq_tls_plain { kq_discard_most } else { kq_discard_last }
-	if cs.eof || kq_discard(fd, mut cs, most) <= 0 || cs.tls != kq_tls_plain
-		|| C.shutdown(fd, C.SHUT_WR) != 0 {
+	if cs.eof || kq_discard(fd, mut cs, kq_discard_most) <= 0 {
+		w.close_conn(fd, mut cs)
+		return
+	}
+	if cs.tls != kq_tls_plain {
+		kq_tls_close(mut cs)
+	}
+	if C.shutdown(fd, C.SHUT_WR) != 0 {
 		w.close_conn(fd, mut cs)
 		return
 	}

@@ -417,6 +417,10 @@ jobs:
         shell: bash
         run: |
           v -cc clang -d vanilla_tls test tests/tls_async_test.v
+      - name: TLS staged close on kqueue
+        shell: bash
+        run: |
+          v -cc clang -d vanilla_tls test tests/tls_staged_close_test.v
       - name: Static files over HTTPS on kqueue
         shell: bash
         run: |
