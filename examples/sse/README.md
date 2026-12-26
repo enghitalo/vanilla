@@ -8,7 +8,7 @@ It listens on port 3000: `GET /events` subscribes, `POST /broadcast` sends its
 body to every subscriber as one `data:` event, and every subscriber gets a
 `: keepalive` comment every 15 s.
 
-Streams run on the epoll (Linux), kqueue (macOS) and IOCP (Windows) workers,
+Streams run on the epoll and io_uring (Linux), kqueue (macOS) and IOCP (Windows) workers,
 built with gcc or clang (`-prod`): connection takeover is inert in a tcc
 build, the default without `-prod`. There
 `GET /events` answers `501 Not Implemented`; `POST /broadcast` still answers

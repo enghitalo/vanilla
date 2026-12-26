@@ -1,5 +1,5 @@
 // suite: one-at-a-time io_uring
-// Server push (vanilla#230) on the epoll worker (Linux) and the kqueue worker
+// Server push (vanilla#230) on the epoll and io_uring workers (Linux) and the kqueue worker
 // (macOS), the same checks on both: a taken-over
 // connection subscribes (event_loop.subscribe) and is woken by posts from any
 // thread (ConnHandle.post_wake / post_bytes through the worker's mailbox), by
@@ -51,6 +51,7 @@ $if linux {
 
 fn C.vanilla_send(fd int, buf voidptr, n u64, flags int) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
+fn C.vanilla_read(fd int, buf voidptr, count u64) int
 
 fn C.vanilla_recv(fd int, buf voidptr, len u64, flags int) int
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
@@ -92,6 +93,9 @@ const cp_tag_swap_bye = u64(0x5a1) // the same after a re-arm of the park, and t
 const cp_tag_swap_own = u64(0x5a2) // the same, and it then watches its connection's own number
 
 const cp_tag_two = u64(0x2)
+
+// cp_tag_big + n: the wake fn writes n bytes.
+const cp_tag_big = u64(1) << 32
 
 // The file a wake fn tries to hand off (check_push_wake_fn_cannot_queue_a_file).
 const cp_file_data = 'a file region no wake fn may hand off|'
@@ -136,6 +140,7 @@ struct CpCounts {
 mut:
 	closed      i64
 	timeouts    i64
+	shutdowns   i64
 	next_worker i64
 	flushes     i64 // .flushed deliveries
 	nested      i64 // of them, inside another call for the connection
@@ -203,6 +208,7 @@ fn cp_reset() {
 	mut c := unsafe { cp }
 	stdatomic.store_i64(&c.closed, 0)
 	stdatomic.store_i64(&c.timeouts, 0)
+	stdatomic.store_i64(&c.shutdowns, 0)
 	stdatomic.store_i64(&c.next_worker, 0)
 	stdatomic.store_i64(&c.echoes, 0)
 	stdatomic.store_i64(&c.flushes, 0)
@@ -282,6 +288,30 @@ fn cp_handler(req []u8, mut out []u8, client_fd int, worker_state voidptr, mut e
 			cp_file(mut out) // the upgrade response has a body: a region of the check's file
 		}
 		return .done
+	}
+	if cp_prefix(req, 'GET /quiet-sub ') {
+		// An upgrade that answers nothing.
+		mut sub := &CpSub{}
+		core.queue_takeover(cp_line_conn, voidptr(sub))
+		sub.handle = event_loop.subscribe(cp_wake, voidptr(sub))
+		sub.idx = cp_reg_add(sub.handle)
+		return .done
+	}
+	if cp_prefix(req, 'GET /parts ') {
+		// Three pieces with a park behind each but the last: the first fills the
+		// sockets, so the second is written while it is still going out.
+		small := 4096
+		C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &small, 4)
+		mut fds := [2]i32{}
+		C.pipe(&fds[0])
+		mut c := unsafe { cp }
+		stdatomic.store_i64(&c.park_w, i64(fds[1]))
+		core.append_str(mut out, cp_ok_head)
+		cp_dec(mut out, 2 * cp_part + 1)
+		core.append_str(mut out, '\r\n\r\n')
+		cp_append(mut out, `1`, cp_part)
+		event_loop.watch_fd(int(fds[0]), .readable, cp_part_cont, unsafe { nil })
+		return .suspend
 	}
 	if cp_prefix(req, 'GET /file ') {
 		c := unsafe { cp }
@@ -376,6 +406,12 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 				sub.pieces = sub.pieces * 10 + int(c - `0`)
 			}
 			cp_next_piece(mut sub, mut out, mut event_loop)
+		} else if cp_prefix(line, 'fill ') {
+			mut n := 0
+			for c in line[5..] {
+				n = n * 10 + int(c - `0`)
+			}
+			cp_append(mut out, `f`, n)
 		} else if cp_prefix(line, 'wait ') {
 			mut ms := 0
 			for c in line[5..] {
@@ -401,6 +437,33 @@ fn cp_line_conn(buf []u8, mut out []u8, client_fd int, takeover_state voidptr, w
 		}
 	}
 	return consumed, core.Step.done
+}
+
+// cp_part is more than the client's socket holds.
+const cp_part = 3 * 1024 * 1024
+
+// cp_part_cont writes the next piece of /parts each time its pipe has a byte.
+fn cp_part_cont(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidptr, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	mut b := u8(0)
+	C.vanilla_read(ready_fd, &b, 1)
+	mut c := unsafe { cp }
+	stdatomic.add_i64(&c.park_runs, 1)
+	if b == `2` {
+		cp_append(mut out, `2`, cp_part)
+		event_loop.watch_fd(ready_fd, .readable, cp_part_cont, unsafe { nil })
+		return .suspend
+	}
+	out << b
+	C.close(ready_fd)
+	return .done
+}
+
+fn cp_append(mut out []u8, b u8, n int) {
+	start := out.len
+	unsafe {
+		out.grow_len(n)
+		C.memset(&u8(out.data) + start, b, n)
+	}
 }
 
 // cp_next_piece sends the next piece of `big`, and asks for the wake that sends
@@ -457,6 +520,11 @@ fn cp_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 					core.Step.done
 				}
 			}
+			if event_loop.post_tag() >= cp_tag_big {
+				size := int(event_loop.post_tag() - cp_tag_big)
+				cp_append(mut out, `b`, size)
+				return .done
+			}
 			if event_loop.post_tag() == cp_tag_two {
 				// The park's fd, then another one: the second watch ends the
 				// first, and a wake fn does not park on the second.
@@ -502,6 +570,7 @@ fn cp_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 			}
 		}
 		.shutdown {
+			stdatomic.add_i64(&c.shutdowns, 1)
 			core.append_str(mut out, 'shutdown\n')
 			return .close
 		}
@@ -575,6 +644,9 @@ fn cp_config(backend server.IOBackend, workers int, slots int, watermark int) se
 		workers:              workers
 		push_mailbox_slots:   slots
 		push_watermark_bytes: watermark
+		limits:               server.Limits{
+			max_connections: 4096 // io_uring counts them only for a limit (cp_conns_until)
+		}
 	}
 }
 
@@ -818,10 +890,11 @@ fn check_push_cross_worker(backend server.IOBackend) ! {
 	defer {
 		a.close()
 	}
-	// Accept round-robins: one of the next connections lands on the other worker.
+	// Accept round-robins, or on io_uring the kernel picks: one of the next
+	// connections lands on the other worker.
 	// A's client frames are served in between the posts.
 	mut other := -1
-	for i in 0 .. 4 {
+	for i in 0 .. 40 {
 		a.send('frame' + i.str() + '\n')!
 		assert a.until('echo:frame' + i.str() + '\n', 2000), a.acc.bytestr()
 		a.acc.clear()
@@ -1266,6 +1339,249 @@ fn check_push_shutdown_leaves_a_stalled_subscriber(backend server.IOBackend, cli
 	assert left == 0, '${client}: the stalled subscriber left ${left} in-flight count(s)'
 	c := unsafe { cp }
 	assert cp_until(&c.closed, 1, 5000) == 1
+}
+
+// The same with `pushes` that are larger than the sockets, one going out and the
+// others behind it, once the connection has run code that answers nothing:
+//   'speaks' (part of a line) and 'half-closes', as above;
+//   'closes': its ConnHandler ends the connection;
+//   'parked and half-closes': the ConnHandler waits, and then its client leaves.
+fn check_push_unread_pushes_are_no_response(backend server.IOBackend, client string) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 64, 8 * 1024 * 1024))!
+	defer {
+		h.stop()
+	}
+	mut a, idx, _ := cp_sub(h.port(), '/sub?small')!
+	defer {
+		a.close()
+	}
+	srv := h.server_ref()
+	c := unsafe { cp }
+	if client == 'parked and half-closes' {
+		a.send('park\n')!
+		for _ in 0 .. 2000 {
+			if stdatomic.load_i64(&c.park_w) >= 0 {
+				break
+			}
+			time.sleep(time.millisecond)
+		}
+	}
+	handle := cp_reg_get(idx)
+	for n in 1 .. 4 {
+		assert handle.post_wake(cp_tag_big + 300_000) == .ok
+		time.sleep(20 * time.millisecond)
+		assert srv.push_stats().delivered == n
+	}
+	match client {
+		'speaks' { a.send('abc')! }
+		'closes' { a.send('close\n')! }
+		else { C.shutdown(a.fd, C.SHUT_WR) }
+	}
+	time.sleep(50 * time.millisecond)
+	waited := cp_shutdown_ms(srv, 3000)
+	assert waited < 1500, '${client}: pushes nobody reads held drain(3000) for ${waited} ms'
+	assert a.eof(10_000)
+	want := if client == 'speaks' { 900_000 + 'shutdown\n'.len } else { 900_000 }
+	assert a.acc.len == want, '${client}: ${a.acc.len} of ${want} bytes came before the close'
+	assert cp_until(&c.closed, 1, 2000) == 1
+	cp_close_park()
+}
+
+// A connection that answered piece by piece over HTTP/1.1 upgrades: what it owed
+// by then is over, and the pushes behind it are still no response.
+fn check_push_after_a_response_in_parts(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 64, 8 * 1024 * 1024))!
+	defer {
+		h.stop()
+	}
+	mut a := cp_dial(h.port(), 'GET /parts HTTP/1.1\r\nHost: x\r\n\r\n')!
+	defer {
+		a.close()
+	}
+	mut c := unsafe { cp }
+	for _ in 0 .. 2000 {
+		if stdatomic.load_i64(&c.park_w) >= 0 {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	w := int(stdatomic.load_i64(&c.park_w))
+	C.vanilla_write(w, c'2', 1)
+	assert cp_until(&c.park_runs, 1, 2000) == 1
+	C.vanilla_write(w, c'3', 1)
+	assert cp_until(&c.park_runs, 2, 2000) == 2
+	head := 'HTTP/1.1 200 OK\r\nContent-Length: 6291457\r\n\r\n'
+	assert a.take(head.len + 2 * cp_part + 1, 10_000)
+	assert a.acc[head.len + cp_part - 1..head.len + cp_part + 1].bytestr() == '12'
+	assert a.acc[a.acc.len - 2..].bytestr() == '23'
+	small := 16 * 1024 // it had grown with what the client read
+	C.setsockopt(a.fd, C.SOL_SOCKET, C.SO_RCVBUF, &small, 4)
+	idx := cp_reg_next()
+	a.send('GET /quiet-sub HTTP/1.1\r\nHost: x\r\n\r\n')!
+	for _ in 0 .. 2000 {
+		if cp_reg_next() > idx {
+			break
+		}
+		time.sleep(time.millisecond)
+	}
+	assert cp_reg_get(idx).post_wake(cp_tag_big + 7_000_000) == .ok
+	srv := h.server_ref()
+	for srv.push_stats().delivered == 0 {
+		time.sleep(time.millisecond)
+	}
+	time.sleep(20 * time.millisecond) // it is written, and what it holds counted
+	held := cp_until_is(&srv.inflight[0].n, 0, 2000)
+	assert held == 0, 'a push that nobody reads holds ${held} in-flight count(s)'
+	cp_close_park()
+}
+
+// Pushes that go over the watermark at once, or in one burst, and then none: the
+// connection is cut all the same, and what waited for it is not kept.
+fn check_push_watermark_without_another_push(backend server.IOBackend, posts int, size int) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 2048, 0))!
+	defer {
+		h.stop()
+	}
+	mut a, idx, _ := cp_sub(h.port(), '/sub?small')!
+	defer {
+		a.close()
+	}
+	handle := cp_reg_get(idx)
+	for _ in 0 .. posts {
+		assert handle.post_wake(cp_tag_big + u64(size)) == .ok
+	}
+	c := unsafe { cp }
+	assert cp_until(&c.closed, 1, 3000) == 1, '${posts} pushes of ${size} bytes nobody reads, and the connection is open'
+}
+
+// The watermark is about what waits when a push is made. An answer that the client
+// asked for after its pushes, and gets with them once the worker has the time, is
+// no reason to cut a client that reads, however many the pushes are, and though
+// another connection's go over the watermark before them.
+fn check_push_watermark_spares_a_later_answer(backend server.IOBackend, size int, posts int, last int, other_first bool) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 16, if size < 500_000 { 64 * 1024 } else { 0 }))!
+	defer {
+		h.stop()
+	}
+	mut a, idx, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	mut other, other_idx, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		other.close()
+	}
+	handle := cp_reg_get(idx)
+	first := if other_first { cp_reg_get(other_idx) } else { handle }
+	other.send('stall 250\n')! // the pushes and the request reach the worker together
+	time.sleep(100 * time.millisecond)
+	for _ in 0 .. posts {
+		assert first.post_wake(cp_tag_big + u64(size)) == .ok
+	}
+	if last > 0 {
+		assert handle.post_wake(cp_tag_big + u64(last)) == .ok
+	}
+	a.send('fill 7000000\n')!
+	time.sleep(500 * time.millisecond)
+	want := 7_000_000 + last + if other_first { 0 } else { posts * size }
+	assert a.take(want, 10_000), 'cut after ${a.acc.len} of ${want} bytes (${posts} * ${size} + ${last}, ${other_first})'
+}
+
+// A client that has just made room in its socket is not cut by the next push, with
+// many other connections busy: what the socket took is known all the same.
+fn check_push_watermark_among_many(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 16, 0))!
+	defer {
+		h.stop()
+	}
+	mut a, idx, _ := cp_sub(h.port(), '/sub')!
+	handle := cp_reg_get(idx) // the others take its place there
+	mut stall, _, _ := cp_sub(h.port(), '/sub')!
+	mut stall2, _, _ := cp_sub(h.port(), '/sub')!
+	mut others := []CpClient{}
+	defer {
+		a.close()
+		stall.close()
+		stall2.close()
+		for mut o in others {
+			o.close()
+		}
+	}
+	for _ in 0 .. 200 {
+		o, _, _ := cp_sub(h.port(), '/sub')!
+		others << o
+	}
+	fill := 4_700_000
+	a.send('fill ${fill}\n')! // more than the sockets hold
+	time.sleep(100 * time.millisecond)
+	sw := time.new_stopwatch()
+	stall.send('stall 250\n')!
+	time.sleep(50 * time.millisecond)
+	stall2.send('stall 250\n')! // what comes from here on is behind it
+	for mut o in others {
+		o.send('ping\n')!
+	}
+	held := 4_000_000 // about all that the sockets hold
+	assert a.take(held, 5000)
+	cp_at(sw, 350) // the second one runs
+	assert handle.post_wake(cp_tag_big + 600_000) == .ok
+	want := fill + 600_000
+	assert a.take(want - held, 10_000), 'cut after ${a.acc.len} of ${want} bytes'
+	for mut o in others {
+		assert o.until('pong\n', 5000)
+	}
+}
+
+// drain() and shutdown() tell every subscriber, also when the worker is held
+// until after the grace.
+fn check_push_shutdown_tells_all(backend server.IOBackend, grace_ms int, held bool) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	mut h := vtest.start(cp_config(backend, 1, 64, 0))!
+	defer {
+		h.stop()
+	}
+	mut subs := []CpClient{}
+	defer {
+		for mut a in subs {
+			a.close()
+		}
+	}
+	for _ in 0 .. 30 {
+		a, _, _ := cp_sub(h.port(), '/sub')!
+		subs << a
+	}
+	if held {
+		subs[0].send('stall 400\n')!
+		time.sleep(50 * time.millisecond)
+	}
+	h.server_ref().shutdown(grace_ms)
+	c := unsafe { cp }
+	assert cp_until(&c.closed, 30, 3000) == 30
+	told := stdatomic.load_i64(&c.shutdowns)
+	assert told == 30, '${told} of 30 subscribers got .shutdown (grace ${grace_ms} ms, worker held: ${held})'
 }
 
 // What a subscriber's ConnHandler answered it is a response like any other (an
@@ -1739,6 +2055,9 @@ fn check_push_wake_fn_closes_its_own_connection(backend server.IOBackend) ! {
 		testkit.all_cpus()
 	}
 	for tag in [cp_tag_swap, cp_tag_swap_bye, cp_tag_swap_own] {
+		if '${backend}' == 'io_uring' && tag == cp_tag_swap_own {
+			continue // it closes the connection once the wake fn has returned: the number is not free
+		}
 		cp_reset()
 		mut h := vtest.start(cp_config(backend, 1, 64, 0))!
 		defer {
@@ -2170,34 +2489,6 @@ fn check_push_unsupported_paths(backend server.IOBackend) ! {
 	}
 }
 
-// io_uring has takeover but no subscriptions yet: the upgrade gets a nil handle,
-// and nothing breaks.
-fn test_iouring_push_unsupported() ! {
-	$if linux {
-		if !vtest.iouring_ready()! {
-			return
-		}
-		cp_reset()
-		mut h := vtest.start(cp_config(.io_uring, 1, 64, 0))!
-		defer {
-			h.stop()
-		}
-		mut x := cp_dial(h.port(), 'GET /sub HTTP/1.1\r\nHost: x\r\n\r\n')!
-		defer {
-			x.close()
-		}
-		$if tinyc {
-			assert x.until('501', 2000), x.acc.bytestr()
-		} $else {
-			line := x.line_after('\r\n\r\nsub ', 2000) or { '' }
-			assert line.ends_with(' n'), x.acc.bytestr()
-			x.send('ping\n')!
-			assert x.until('pong\n', 2000), x.acc.bytestr()
-		}
-		assert h.server_ref().push_stats().posted == 0
-	}
-}
-
 // The poll reactor (-d vanilla_poll) has no takeover either: the upgrade is
 // refused, the server keeps serving, and shutdown has nothing to signal.
 fn test_poll_push_unsupported() ! {
@@ -2414,6 +2705,34 @@ fn test_epoll_push_shutdown_leaves_a_stalled_subscriber() ! {
 	}
 }
 
+fn test_epoll_push_unread_pushes_are_no_response() ! {
+	$if linux {
+		for client in ['speaks', 'closes', 'half-closes', 'parked and half-closes'] {
+			check_push_unread_pushes_are_no_response(.epoll, client)!
+		}
+	}
+}
+
+fn test_epoll_push_after_a_response_in_parts() ! {
+	$if linux {
+		check_push_after_a_response_in_parts(.epoll)!
+	}
+}
+
+fn test_epoll_push_watermark_without_another_push() ! {
+	$if linux {
+		check_push_watermark_without_another_push(.epoll, 2, 900_000)!
+		check_push_watermark_without_another_push(.epoll, 1000, 20_000)!
+	}
+}
+
+fn test_epoll_push_shutdown_tells_all() ! {
+	$if linux {
+		check_push_shutdown_tells_all(.epoll, 0, false)!
+		check_push_shutdown_tells_all(.epoll, 50, true)!
+	}
+}
+
 fn test_epoll_push_subscribe_after_shutdown_gets_shutdown() ! {
 	$if linux {
 		check_push_subscribe_after_shutdown_gets_shutdown(.epoll)!
@@ -2473,6 +2792,25 @@ fn test_epoll_push_flushed_goes_on_after_half_a_frame() ! {
 fn test_epoll_push_flushed_dies_with_its_connection() ! {
 	$if linux {
 		check_push_flushed_dies_with_its_connection(.epoll)!
+	}
+}
+
+fn test_epoll_push_watermark_spares_a_later_answer() ! {
+	$if linux {
+		check_push_watermark_spares_a_later_answer(.epoll, 600_000, 2, 0, false)!
+		check_push_watermark_spares_a_later_answer(.epoll, 50_000, 2, 0, false)!
+		check_push_watermark_spares_a_later_answer(.epoll, 600_000, 3, 0, false)!
+		check_push_watermark_spares_a_later_answer(.epoll, 600_000, 2, 10, false)!
+		check_push_watermark_spares_a_later_answer(.epoll, 600_000, 2, 10, true)!
+		check_push_watermark_spares_a_later_answer(.epoll, 600_000, 4, 0, false)!
+		check_push_watermark_spares_a_later_answer(.epoll, 600_000, 2, 600_000, true)!
+		check_push_watermark_spares_a_later_answer(.epoll, 600_000, 4, 600_000, false)!
+	}
+}
+
+fn test_epoll_push_watermark_among_many() ! {
+	$if linux {
+		check_push_watermark_among_many(.epoll)!
 	}
 }
 
@@ -2546,6 +2884,385 @@ fn test_epoll_parked_takeover_fin_with_frames_unread() ! {
 fn test_epoll_push_close_while_parked() ! {
 	$if linux {
 		check_push_close_while_parked(.epoll)!
+	}
+}
+
+// --- io_uring (Linux) --------------------------------------------------------
+
+fn test_iouring_push_reads_while_subscribed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_reads_while_subscribed(.io_uring)!
+	}
+}
+
+fn test_iouring_push_cross_worker() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_cross_worker(.io_uring)!
+	}
+}
+
+fn test_iouring_push_closed_once_then_stale() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_closed_once_then_stale(.io_uring)!
+	}
+}
+
+fn test_iouring_push_fd_reuse_is_safe() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_fd_reuse_is_safe(.io_uring)!
+	}
+}
+
+fn test_iouring_push_two_producers_keep_order() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_two_producers_keep_order(.io_uring)!
+	}
+}
+
+fn test_iouring_push_full_mailbox_reports_full() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_full_mailbox_reports_full(.io_uring)!
+	}
+}
+
+fn test_iouring_push_watermark_closes_a_slow_subscriber() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_watermark_closes_a_slow_subscriber(.io_uring)!
+	}
+}
+
+fn test_iouring_push_close_with_a_parked_flush() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_close_with_a_parked_flush(.io_uring)!
+	}
+}
+
+fn test_iouring_push_wake_after_liveness() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_wake_after_liveness(.io_uring)!
+	}
+}
+
+fn test_iouring_push_shutdown_says_goodbye() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_shutdown_says_goodbye(.io_uring)!
+	}
+}
+
+fn test_iouring_push_shutdown_says_goodbye_without_mailbox() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_shutdown_says_goodbye_without_mailbox(.io_uring)!
+	}
+}
+
+fn test_iouring_push_shutdown_waits_for_a_subscribers_answers() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_shutdown_waits_for_a_subscribers_answers(.io_uring, 0, 2000)!
+		check_push_shutdown_waits_for_a_subscribers_answers(.io_uring, 2000, 1)!
+	}
+}
+
+fn test_iouring_push_shutdown_leaves_a_stalled_subscriber() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		for client in ['', 'speaks', 'half-closes', 'was answered'] {
+			check_push_shutdown_leaves_a_stalled_subscriber(.io_uring, client)!
+		}
+	}
+}
+
+fn test_iouring_push_unread_pushes_are_no_response() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		for client in ['speaks', 'closes', 'half-closes', 'parked and half-closes'] {
+			check_push_unread_pushes_are_no_response(.io_uring, client)!
+		}
+	}
+}
+
+fn test_iouring_push_after_a_response_in_parts() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_after_a_response_in_parts(.io_uring)!
+	}
+}
+
+fn test_iouring_push_watermark_without_another_push() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_watermark_without_another_push(.io_uring, 2, 900_000)!
+		check_push_watermark_without_another_push(.io_uring, 1000, 20_000)!
+	}
+}
+
+fn test_iouring_push_shutdown_tells_all() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_shutdown_tells_all(.io_uring, 0, false)!
+		check_push_shutdown_tells_all(.io_uring, 50, true)!
+	}
+}
+
+fn test_iouring_push_flushed_once_per_ask() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_flushed_once_per_ask(.io_uring)!
+	}
+}
+
+fn test_iouring_push_flushed_waits_for_the_client() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_flushed_waits_for_the_client(.io_uring)!
+	}
+}
+
+fn test_iouring_push_flushed_goes_on_after_a_fin() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		for late in [false, true] {
+			check_push_flushed_goes_on_after_a_fin(.io_uring, late)!
+		}
+	}
+}
+
+fn test_iouring_push_flushed_dies_with_its_connection() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_flushed_dies_with_its_connection(.io_uring)!
+	}
+}
+
+fn test_iouring_push_flushed_goes_on_after_half_a_frame() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_flushed_goes_on_after_half_a_frame(.io_uring)!
+	}
+}
+
+fn test_iouring_push_watermark_spares_a_later_answer() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 2, 0, false)!
+		check_push_watermark_spares_a_later_answer(.io_uring, 50_000, 2, 0, false)!
+		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 3, 0, false)!
+		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 2, 10, false)!
+		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 2, 10, true)!
+		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 4, 0, false)!
+		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 2, 600_000, true)!
+		check_push_watermark_spares_a_later_answer(.io_uring, 600_000, 4, 600_000, false)!
+	}
+}
+
+fn test_iouring_push_watermark_among_many() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_watermark_among_many(.io_uring)!
+	}
+}
+
+fn test_iouring_push_subscribe_after_shutdown_gets_shutdown() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_subscribe_after_shutdown_gets_shutdown(.io_uring)!
+	}
+}
+
+fn test_iouring_push_subscribe_after_delivery_gets_shutdown() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_subscribe_after_delivery_gets_shutdown(.io_uring)!
+	}
+}
+
+fn test_iouring_shutdown_of_a_server_that_never_ran() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_shutdown_of_a_server_that_never_ran(.io_uring)!
+	}
+}
+
+fn test_iouring_parked_takeover_sees_fin_behind_a_frame() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_parked_takeover_sees_fin_behind_a_frame(.io_uring)!
+	}
+}
+
+fn test_iouring_parked_takeover_buffers_frames_for_the_resume() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_parked_takeover_buffers_frames_for_the_resume(.io_uring)!
+	}
+}
+
+fn test_iouring_push_unsupported_paths() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_unsupported_paths(.io_uring)!
+	}
+}
+
+fn test_iouring_push_posts_allocate_nothing() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_posts_allocate_nothing(.io_uring)!
+	}
+}
+
+fn test_iouring_push_wake_after_rearm_and_cancel() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_wake_after_rearm_and_cancel(.io_uring)!
+	}
+}
+
+fn test_iouring_push_rearm_beats_an_expiry_in_the_same_batch() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_rearm_beats_an_expiry_in_the_same_batch(.io_uring)!
+	}
+}
+
+fn test_iouring_push_timer_dies_with_its_connection() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_timer_dies_with_its_connection(.io_uring)!
+	}
+}
+
+fn test_iouring_push_wake_fn_cannot_queue_a_file() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_wake_fn_cannot_queue_a_file(.io_uring)!
+	}
+}
+
+fn test_iouring_push_wake_fn_closes_its_own_connection() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_wake_fn_closes_its_own_connection(.io_uring)!
+	}
+}
+
+fn test_iouring_push_wake_fn_leaves_no_park() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_wake_fn_leaves_no_park(.io_uring)!
+	}
+}
+
+fn test_iouring_parked_takeover_fin_sends_what_is_owed() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_parked_takeover_fin_sends_what_is_owed(.io_uring, false)!
+		check_parked_takeover_fin_sends_what_is_owed(.io_uring, true)!
+	}
+}
+
+fn test_iouring_parked_takeover_fin_with_frames_unread() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_parked_takeover_fin_with_frames_unread(.io_uring)!
+	}
+}
+
+fn test_iouring_push_close_while_parked() ! {
+	$if linux {
+		if !vtest.iouring_ready()! {
+			return
+		}
+		check_push_close_while_parked(.io_uring)!
 	}
 }
 

@@ -15,8 +15,8 @@ module server
 // A worker ends on its own thread. The kernel may write to the buffer of a
 // posted recv, and an armed poll holds its file open, until their completions
 // have come: iou_end_worker cancels everything, takes those completions, and
-// only then closes and frees. No code of the application runs meanwhile, but
-// on_worker_stop, last.
+// only then closes and frees. Of the application, the wake fns that are due a
+// .shutdown run before, their .closed after, and on_worker_stop last.
 import core
 import io_uring
 import server.backend_epoll
@@ -190,6 +190,11 @@ fn (e &IouEnding) over(w &io_uring.Worker) bool {
 @[direct_array_access; manualfree]
 fn iou_end_worker(mut env IouEnv, limits Limits, active_conns &core.Counter, on_worker_stop core.WorkerStopFn) {
 	mut w := env.worker
+	if env.mbox_fd >= 0 {
+		// Whoever has not had .shutdown yet: its wake may be behind the stop.
+		iou_deliver_shutdown(mut env, limits, active_conns)
+		io_uring.submit(&w.ring) // the goodbyes
+	}
 	clean := env.iou_empty_ring()
 	w.accept_armed = false
 	env.iou_stop_accepting()
@@ -215,8 +220,12 @@ fn iou_end_worker(mut env IouEnv, limits Limits, active_conns &core.Counter, on_
 			iou_release(w, mut w.conns[i], active_conns, limits.max_connections > 0)
 		}
 	}
+	iou_notify_closed(mut env)
 	if on_worker_stop != unsafe { nil } {
 		on_worker_stop(env.state)
+	}
+	if env.mbox_fd >= 0 {
+		env.mbox.retire()
 	}
 	// The requests that were cut are not in flight any more.
 	stdatomic.store_i64(&w.inflight.n, 0)
@@ -232,6 +241,9 @@ fn iou_end_worker(mut env IouEnv, limits Limits, active_conns &core.Counter, on_
 		env.pending_polls.free()
 		env.stranded.free()
 		env.scratch.free()
+		env.late_shutdown.free()
+		env.piled.free()
+		env.flush_q.free()
 		if clean {
 			io_uring.pool_free(mut w)
 			free(w)
