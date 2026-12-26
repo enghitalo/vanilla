@@ -216,7 +216,11 @@ from a handler that takes the preface over, as this one does.
   (`ServerConn.limit_body_wait` and `end_stalled`, on the connection's
   `event_loop.wake_after` timer: one for all its uploads, armed only while there
   is one). The time of an upload that waits for its window does not run. The one
-  the others wait for has to send 16 KiB each time, not a byte.
+  the others wait for has to send 16 KiB each time, not a byte. What counts is
+  whole frames, so 16 KiB in that time is the least that is always enough. The
+  time does run while the window that lets an upload go on is on its way: a
+  client that takes longer than that to read the responses ahead of it loses the
+  upload.
 - **Graceful shutdown.** On `Server.shutdown()` the same wake fn sends GOAWAY
   naming the last stream the server will answer (RFC 9113 §6.8). The open
   streams finish, those that wait included, and the connection closes after

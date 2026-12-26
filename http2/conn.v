@@ -346,7 +346,7 @@ pub fn (c &ServerConn) body_wait_ms() int {
 // time limit_body_wait gives (CANCEL), and lets the next upload go on. Returns
 // in how many milliseconds to call it again: 0 when no request is left to wait
 // for. What the client still sends of one, before it reads the reset, is
-// dropped for as long again. Walks the stream table.
+// dropped as it comes. Walks the stream table.
 pub fn (mut c ServerConn) end_stalled(mut out []u8) int {
 	if c.body_wait == 0 {
 		return 0
@@ -357,23 +357,20 @@ pub fn (mut c ServerConn) end_stalled(mut out []u8) int {
 	c.streams.ids_into(mut c.iter_ids)
 	for id in c.iter_ids {
 		mut s := c.streams.get(id) or { continue }
-		if s.remote_done {
+		if s.remote_done || s.rejected {
 			continue
 		}
 		mut left := c.body_wait
-		if s.rejected || !c.above_bound || c.goes_on == id {
-			passed := now - s.body_at
-			if passed < c.body_wait {
-				left -= passed
-			} else if s.rejected {
-				c.release_stream(mut out, id) // reset long ago
-				continue
-			} else {
+		if !c.above_bound || c.goes_on == id {
+			// Later than now: its turn came in this very walk.
+			passed := if s.body_at < now { now - s.body_at } else { u64(0) }
+			if passed >= c.body_wait {
 				write_rst_stream(mut out, id, .cancel)
 				s.rejected = true
-				s.body_at = now
 				c.answered(mut out, mut s) // the next upload's turn
+				continue
 			}
+			left -= passed
 		}
 		if next == 0 || left < next {
 			next = left
@@ -783,7 +780,7 @@ fn (mut c ServerConn) on_headers(fh FrameHeader, payload []u8, mut out []u8, mut
 			return .protocol_error // new stream ids must ascend (§5.1.1)
 		}
 		c.last_stream = fh.stream_id
-		if c.streams.len >= max_concurrent_streams {
+		if c.streams.len >= max_concurrent_streams && !c.forget_rejected(mut out) {
 			// The block still decodes below — HPACK state is connection-wide
 			// (§4.3) — but the stream itself is refused.
 			c.hdr_refused = true
@@ -831,6 +828,26 @@ fn (mut c ServerConn) new_stream(stream_id u32) &StreamState {
 	s.hdr_bytes.clear()
 	c.streams.put(stream_id, s)
 	return s
+}
+
+// forget_rejected gives the place of the oldest stream that was reset, and
+// whose client has not ended it since, to a new one. Its frames were dropped
+// until now, however late they came; from here on they are an error. False when
+// there is none.
+@[noinline]
+fn (mut c ServerConn) forget_rejected(mut out []u8) bool {
+	mut oldest := u32(0)
+	for i in 0 .. stream_slots {
+		id := c.streams.ids[i]
+		if id != 0 && (oldest == 0 || id < oldest) && c.streams.vals[i].rejected {
+			oldest = id
+		}
+	}
+	if oldest == 0 {
+		return false
+	}
+	c.release_stream(mut out, oldest)
+	return true
 }
 
 // release_stream retires a stream: its StreamState is reset and pushed to the
@@ -896,6 +913,7 @@ fn (mut c ServerConn) answered(mut out []u8, mut s StreamState) {
 // comes back, the others' stay kept. Back within the bound, all of them do.
 @[noinline]
 fn (mut c ServerConn) return_windows(mut out []u8) {
+	c.clock = 0 // also called for a response, long after the last consume
 	if c.body_held > max_held_bytes {
 		c.above_bound = true
 		if s := c.streams.get(c.goes_on) {

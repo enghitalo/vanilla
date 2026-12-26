@@ -214,12 +214,15 @@ fn https_config() !&tls.Config {
 	return cfg
 }
 
-// limits are the deadlines of the HTTP/1.1 connections. Those of an HTTP/2 one
-// are the bridge's: an upload may pause for read_timeout_ms (Worker).
+// limits are the server's deadlines. read_timeout_ms is what a whole HTTP/1.1
+// request may take. On an HTTP/2 connection it is what a frame may take, or the
+// worker closes the connection, and what an upload may pause for between two of
+// them (Worker.upload_wait_ms). There is no write_timeout_ms: it does not start
+// again as the client reads, so it would cut the connection of a client that is
+// slow to read a large response, with all its streams.
 const limits = server.Limits{
-	read_timeout_ms:  10_000
-	write_timeout_ms: 10_000
-	idle_timeout_ms:  60_000
+	read_timeout_ms: 10_000
+	idle_timeout_ms: 60_000
 }
 
 // listener_config is what the example's two listeners share.
