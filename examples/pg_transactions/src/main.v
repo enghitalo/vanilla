@@ -182,9 +182,10 @@ fn on_reply(mut out []u8, ready_fd int, _ bool, watch_payload voidptr, worker_st
 	}
 	poll := conn.async_on_readable() or {
 		// Released on every path, and before the step to the timer: when the
-		// client is gone the request is never resumed after it.
+		// client is gone the request is never resumed after it (and there is no
+		// retry: this run only drains the reply).
 		st.pool.release(idx)
-		if st.policy.retry(attempt, err) {
+		if !event_loop.orphaned() && st.policy.retry(attempt, err) {
 			// A conflict: the batch did nothing. Wait, then run it again, whole
 			// (on_backoff: the next attempt's number is its payload).
 			next := voidptr(u64(attempt + 1))

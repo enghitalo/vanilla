@@ -7,12 +7,16 @@
 //     answer all the same;
 //   - on another fd, stepping away from the one it shared (/step);
 //   - in a connection that was taken over, whose ConnHandler parks (/up).
+// So is one whose ConnHandler writes while it waits for the rest of a frame
+// (/zero). A client that sends uploads, which are answered before their body is
+// read, is not cut: past the cap its next one waits (vanilla#506).
 // A client that reads is not cut, whatever the length of the response: a request
 // that waits for room on its client's own socket is woken once all it wrote
 // before is out (/room). And what such a client has read does not stay in the
 // worker's memory while more is written (vanilla#479).
 // Takeover is inert under tcc (#173): run with gcc or clang.
 import core
+import os
 import server
 import sync.stdatomic
 import testkit
@@ -20,6 +24,7 @@ import time
 import transport
 import vtest
 
+#include <time.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
@@ -34,6 +39,8 @@ const pw_mib = 1024 * 1024
 const pw_big = 16 * pw_mib // more than the cap and what the two sockets hold
 const pw_piece = 4 * pw_mib // of /room
 const pw_pieces = 40
+const pw_upload = 1_200_000 // a body that is streamed, not buffered
+const pw_answer_len = 'HTTP/1.1 200 OK\r\nContent-Length: ${pw_piece}\r\n\r\n'.len + pw_piece
 const pw_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
 
 struct PwState {
@@ -44,6 +51,7 @@ mut:
 	steps  i64
 	orphan i64
 	most   i64 // bytes that pw_more found in the write buffer
+	file   i64 // the fd of a file of pw_big bytes
 }
 
 const pw = &PwState{}
@@ -86,6 +94,11 @@ fn pw_room(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr,
 	return .suspend
 }
 
+fn pw_late(mut out []u8, _fd int, _failed bool, _payload voidptr, _state voidptr, mut _el core.EventLoop) core.Step {
+	core.append_str(mut out, pw_ok)
+	return .done
+}
+
 fn pw_step(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut el core.EventLoop) core.Step {
 	mut s := unsafe { pw }
 	pw_byte(fd)
@@ -108,8 +121,42 @@ fn pw_lines(buf []u8, mut out []u8, _fd int, _takeover voidptr, _state voidptr, 
 	return buf.len, core.Step.suspend
 }
 
+// pw_zero writes 1 MiB per call and never consumes anything.
+fn pw_zero(_buf []u8, mut out []u8, _fd int, _takeover voidptr, _state voidptr, mut _el core.EventLoop) (int, core.Step) {
+	pw_append(mut out, pw_mib)
+	stdatomic.add_i64(&pw.steps, 1)
+	return 0, core.Step.done
+}
+
+// pw_words takes words of four bytes, and answers each with pw_big, later.
+fn pw_words(buf []u8, mut _out []u8, _fd int, _takeover voidptr, _state voidptr, mut el core.EventLoop) (int, core.Step) {
+	if buf.len < 4 {
+		return 0, core.Step.done
+	}
+	el.watch_fd_persistent(int(stdatomic.load_i64(&pw.pool)), .readable, pw_word_done, unsafe { nil })
+	stdatomic.add_i64(&pw.parked, 1)
+	return 4, core.Step.suspend
+}
+
+fn pw_word_done(mut out []u8, fd int, _failed bool, _payload voidptr, _state voidptr, mut _el core.EventLoop) core.Step {
+	pw_byte(fd)
+	pw_append(mut out, pw_big)
+	return .done
+}
+
 fn pw_handler(req []u8, mut out []u8, fd int, _state voidptr, mut el core.EventLoop) core.Step {
 	mut s := unsafe { pw }
+	if req[0] == `P` && req[6] == `w` {
+		// The body is in: the answer waits for room on the client's own socket.
+		el.watch_fd(fd, .writable, pw_late, unsafe { nil })
+		return .suspend
+	}
+	if req[0] == `P` {
+		core.append_str(mut out, 'HTTP/1.1 200 OK\r\nContent-Length: ${pw_piece}\r\n\r\n')
+		pw_append(mut out, pw_piece)
+		stdatomic.add_i64(&s.steps, 1)
+		return .done
+	}
 	mut cont := core.WakeFn(pw_more)
 	match req[5] {
 		`u` {
@@ -117,6 +164,22 @@ fn pw_handler(req []u8, mut out []u8, fd int, _state voidptr, mut el core.EventL
 				return .close
 			}
 			core.append_str(mut out, pw_ok)
+			return .done
+		}
+		`z`, `w` {
+			next := if req[5] == `z` { pw_zero } else { pw_words }
+			if !core.queue_takeover(next, unsafe { nil }) {
+				return .close
+			}
+			core.append_str(mut out, pw_ok)
+			return .done
+		}
+		`f` {
+			core.append_str(mut out, 'HTTP/1.1 200 OK\r\nContent-Length: ${pw_big}\r\n\r\n')
+			if !core.queue_file(int(stdatomic.load_i64(&s.file)), 0, pw_big) {
+				return .close
+			}
+			stdatomic.add_i64(&s.parked, 1)
 			return .done
 		}
 		`s` { cont = pw_step }
@@ -147,6 +210,9 @@ fn pw_dial(h &vtest.Harness, path string) !int {
 	bytes := i32(128 * 1024) // set, so it does not grow
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &bytes, 4)
 	assert testkit.fd_wait_writable(fd, 5000)
+	if path == '' {
+		return fd
+	}
 	assert testkit.fd_write_all(fd, 'GET ${path} HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
 	return fd
 }
@@ -172,11 +238,12 @@ fn pw_start(path string, behind bool) !PwRig {
 		})!
 	}
 	rig.slow = pw_dial(rig.h, path)!
-	if path == '/up' {
+	if path in ['/up', '/zero', '/words'] {
 		assert testkit.fd_read_until(rig.slow, 'ok', 5000).ends_with('ok')
-		assert testkit.fd_write_all(rig.slow, 'x'.bytes(), 5000)
+		first := if path == '/words' { 'one hal' } else { 'x' }
+		assert testkit.fd_write_all(rig.slow, first.bytes(), 5000)
 	}
-	assert pw_until(&s.parked, 1)
+	assert path in ['', '/zero'] || pw_until(&s.parked, 1)
 	if behind {
 		rig.next = pw_dial(rig.h, '/behind')!
 		assert pw_until(&s.parked, 2)
@@ -327,5 +394,147 @@ fn test_in_a_taken_over_connection() ! {
 	}
 	mut rig := pw_start('/up', false)!
 	assert rig.cut(3000)
+	rig.stop()!
+}
+
+// pw_file is what /file answers with.
+fn pw_file() !os.File {
+	path := os.join_path(os.temp_dir(), 'vanilla_pw_${os.getpid()}')
+	os.write_file_array(path, []u8{len: pw_big})!
+	file := os.open(path)!
+	os.rm(path)!
+	stdatomic.store_i64(&pw.file, i64(file.fd))
+	return file
+}
+
+// pw_uploads sends n uploads, one behind the other, until it cannot.
+fn pw_uploads(fd int, n int) int {
+	mut req := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: ${pw_upload}\r\n\r\n'.bytes()
+	unsafe { req.grow_len(pw_upload) }
+	for i in 0 .. n {
+		if !testkit.fd_write_all(fd, req, 10_000) {
+			return i
+		}
+	}
+	return n
+}
+
+// pw_read reads n bytes, and returns how many came before the end.
+fn pw_read(fd int, n int) int {
+	mut buf := []u8{len: 256 * 1024}
+	mut got := 0
+	mut idle := 0
+	for got < n && idle < 5000 {
+		r := C.vanilla_read(fd, buf.data, u64(buf.len))
+		if r < 0 && C.errno == C.EAGAIN {
+			idle++
+			time.sleep(time.millisecond)
+			continue
+		}
+		if r <= 0 {
+			break
+		}
+		idle = 0
+		got += r
+	}
+	return got
+}
+
+// Nothing is read at first: the uploads stop, and go on once it is.
+fn test_uploads_wait_for_a_client_that_does_not_read() ! {
+	mut rig := pw_start('', false)!
+	sender := spawn pw_uploads(rig.slow, 12)
+	assert pw_until(&pw.steps, 2)
+	time.sleep(200 * time.millisecond)
+	cpu := C.clock()
+	time.sleep(500 * time.millisecond)
+	busy := (C.clock() - cpu) * 1000 / C.CLOCKS_PER_SEC
+	n := stdatomic.load_i64(&pw.steps)
+	got := pw_read(rig.slow, 12 * pw_answer_len)
+	sent := sender.wait()
+	assert n < 7, '${n} answers of 4 MiB wait'
+	assert busy < 250, 'the worker ran for ${busy} ms of 500 while it waited'
+	assert got == 12 * pw_answer_len, 'cut after ${got} bytes'
+	assert sent == 12
+	rig.stop()!
+}
+
+// The client reads as fast as it can while it sends.
+fn test_uploads_of_a_client_that_reads() ! {
+	mut rig := pw_start('', false)!
+	sender := spawn pw_uploads(rig.slow, 30)
+	got := pw_read(rig.slow, 30 * pw_answer_len)
+	sent := sender.wait()
+	assert got == 30 * pw_answer_len, 'cut after ${got} bytes'
+	assert sent == 30
+	rig.stop()!
+}
+
+// The first upload has the worker read the rest of the file into the buffer,
+// which is more than the cap for the second one.
+fn test_uploads_behind_a_file() ! {
+	mut file := pw_file()!
+	mut rig := pw_start('/file', false)!
+	sender := spawn pw_uploads(rig.slow, 3)
+	assert pw_until(&pw.steps, 1)
+	want := 'HTTP/1.1 200 OK\r\nContent-Length: ${pw_big}\r\n\r\n'.len + pw_big + 3 * pw_answer_len
+	got := pw_read(rig.slow, want)
+	sent := sender.wait()
+	assert got == want, 'cut after ${got} of ${want} bytes'
+	assert sent == 3
+	rig.stop()!
+	file.close()
+}
+
+// A 100 Continue holds the connection behind a file, and the client sends the
+// body all the same. Its request parks on the client's own socket. The uploads
+// behind it are served: nothing of the hold is left by then.
+fn test_uploads_after_a_held_100_continue() ! {
+	mut file := pw_file()!
+	mut rig := pw_start('/file', false)!
+	time.sleep(100 * time.millisecond) // the socket is full
+	expect := 'POST /w HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n'
+	assert testkit.fd_write_all(rig.slow, expect.bytes(), 5000)
+	time.sleep(100 * time.millisecond)
+	assert testkit.fd_write_all(rig.slow, 'hi'.bytes(), 5000)
+	time.sleep(100 * time.millisecond)
+	sender := spawn pw_uploads(rig.slow, 2)
+	// No 100: the body is in by the time the hold ends.
+	want := 'HTTP/1.1 200 OK\r\nContent-Length: ${pw_big}\r\n\r\n'.len + pw_big +
+		pw_ok.len + 2 * pw_answer_len
+	got := pw_read(rig.slow, want)
+	sent := sender.wait()
+	assert got == want, 'stopped after ${got} of ${want} bytes'
+	assert sent == 2
+	rig.stop()!
+	file.close()
+}
+
+fn test_a_conn_handler_that_writes_and_consumes_nothing() ! {
+	$if tinyc {
+		return
+	}
+	mut rig := pw_start('/zero', false)!
+	for _ in 0 .. 60 {
+		if rig.cut(2) || !testkit.fd_write_all(rig.slow, 'x'.bytes(), 5000) {
+			break
+		}
+	}
+	assert rig.cut(3000), 'still open'
+	n := stdatomic.load_i64(&pw.steps) // of 1 MiB each
+	assert n > 8 && n < 40, '${n} MiB'
+	rig.stop()!
+}
+
+// Half a frame behind one whose answer is large: the ConnHandler adds nothing.
+fn test_half_a_frame_does_not_cut_a_client_that_reads() ! {
+	$if tinyc {
+		return
+	}
+	mut rig := pw_start('/words', false)!
+	pw_feed(rig.pool)
+	time.sleep(100 * time.millisecond)
+	got := pw_read(rig.slow, pw_big)
+	assert got == pw_big, 'cut after ${got} bytes'
 	rig.stop()!
 }

@@ -136,7 +136,7 @@ fn test_a_waiting_response_holds_one_count_until_its_last_byte() {
 			}
 			unsent := cs.write_buf.len - cs.write_off
 			if op !in [2, 3, 4] { // a push behind bytes that wait sends nothing
-				assert cs.write_buf.len <= core.max_pending_write_bytes || cs.write_off < unsent, 'round ${round}, step ${i}: ${cs.write_off} sent bytes are kept, of ${cs.write_buf.len}'
+				assert cs.write_buf.len <= core.max_pending_write_bytes || cs.write_off < unsent || unsent > core.max_pending_write_bytes, 'round ${round}, step ${i}: ${cs.write_off} sent bytes are kept, of ${cs.write_buf.len}'
 			}
 			pending := unsent + int(cs.file_remaining)
 			want := if total - pending < resp_end { i64(1) } else { i64(0) }
@@ -174,4 +174,18 @@ fn test_a_move_takes_every_place_with_it() {
 	assert [cs.write_off, cs.drain_off, cs.http_end, cs.resp_end, cs.resp_seen] == [0, 0, 200,
 		300, 1000]
 	assert cs.write_buf == ww_bytes(0, 1000)
+}
+
+// More than the cap waits: a move would hold the worker, and nothing more comes.
+fn test_no_move_of_more_than_the_cap() {
+	n := core.max_pending_write_bytes + 1
+	mut cs := ConnState{
+		write_buf: []u8{len: 2 * n}
+		write_off: n
+	}
+	drop_sent(mut cs)
+	assert cs.write_off == n
+	cs.write_off++
+	drop_sent(mut cs)
+	assert cs.write_off == 0 && cs.write_buf.len == n - 1
 }
