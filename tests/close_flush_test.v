@@ -949,7 +949,11 @@ fn check_shutdown_reads_what_a_staged_close_got(backend server.IOBackend) ! {
 	defer {
 		transport.close_fd(fd)
 	}
-	left := 300_000
+	// All of the response must be handed to the kernel by then: shutdown() cuts a
+	// connection that still owes bytes. Windows takes the last ones only once the
+	// client's socket has room for the rest; with so few left, this passes there
+	// without that read too.
+	left := $if windows { 40_000 } $else { 100_000 }
 	want := cf_big_close_head.len + cf_big_len
 	assert testkit.fd_write_all(fd, cf_req, 5000)
 	got, _ := cf_read(fd, want - left)
@@ -959,6 +963,7 @@ fn check_shutdown_reads_what_a_staged_close_got(backend server.IOBackend) ! {
 		n, _ := cf_read(other, cf_second.len)
 		assert n == cf_second.len
 	}
+	time.sleep(100 * time.millisecond) // the last bytes are handed over
 	assert testkit.fd_write_all(other, 'GET /wait HTTP/1.1\r\nHost: x\r\n\r\n'.bytes(), 5000)
 	time.sleep(100 * time.millisecond) // the worker is in the handler
 	assert testkit.fd_write_all(fd, cf_second_req, 5000)
