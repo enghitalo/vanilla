@@ -1926,7 +1926,7 @@ fn check_push_unsupported_paths(backend server.IOBackend) ! {
 	}
 }
 
-// io_uring has no takeover, hence no subscriptions: the upgrade is refused
+// io_uring has takeover but no subscriptions yet: the upgrade gets a nil handle,
 // and nothing breaks.
 fn test_iouring_push_unsupported() ! {
 	$if linux {
@@ -1942,7 +1942,14 @@ fn test_iouring_push_unsupported() ! {
 		defer {
 			x.close()
 		}
-		assert x.until('501', 2000), x.acc.bytestr()
+		$if tinyc {
+			assert x.until('501', 2000), x.acc.bytestr()
+		} $else {
+			line := x.line_after('\r\n\r\nsub ', 2000) or { '' }
+			assert line.ends_with(' n'), x.acc.bytestr()
+			x.send('ping\n')!
+			assert x.until('pong\n', 2000), x.acc.bytestr()
+		}
 		assert h.server_ref().push_stats().posted == 0
 	}
 }
