@@ -991,6 +991,9 @@ fn two_watches_case(backend server.IOBackend, path string) {
 	r := int(stdatomic.load_i64(&ss.shared_fd))
 	ended := !testkit.loop_has_fd(loop_fd(), r)
 	C.shutdown(c, C.SHUT_RDWR)
+	$if macos {
+		C.shutdown(c, C.SHUT_WR) // the one above fails there once the server ended its side
+	}
 	mut srv := h.server_ref()
 	for _ in 0 .. 3000 {
 		if stdatomic.load_i64(&srv.active_conns.n) == 0 {

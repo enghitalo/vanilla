@@ -1475,6 +1475,42 @@ fn test_kqueue_pipelined_resume_close_backpressure() ! {
 	}
 }
 
+fn test_kqueue_staged_close_late_bytes() ! {
+	$if macos {
+		check_staged_close_late_bytes(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_staged_close_ends_at_the_limit() ! {
+	$if macos {
+		check_staged_close_ends_at_the_limit(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_staged_close_is_no_work_in_progress() ! {
+	$if macos {
+		check_staged_close_is_no_work_in_progress(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_shutdown_reads_what_a_staged_close_got() ! {
+	$if macos {
+		check_shutdown_reads_what_a_staged_close_got(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_staged_close_of_a_client_that_goes_on() ! {
+	$if macos {
+		check_staged_close_of_a_client_that_goes_on(unsafe { server.IOBackend(0) })!
+	}
+}
+
+fn test_kqueue_a_deadline_closes_at_once() ! {
+	$if macos {
+		check_a_deadline_closes_at_once(unsafe { server.IOBackend(0) })!
+	}
+}
+
 // --- iocp (Windows) ----------------------------------------------------------
 
 fn test_iocp_takeover_close_backpressure() ! {

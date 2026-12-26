@@ -77,6 +77,9 @@ fn (mut w KqWorker) stop() {
 	for fd in 0 .. w.conns.len {
 		if w.is_conn(fd) {
 			mut cs := w.conns[fd]
+			if cs.fin_sent {
+				kq_discard(fd, mut cs, kq_discard_last)
+			}
 			w.close_conn(fd, mut cs)
 		}
 	}

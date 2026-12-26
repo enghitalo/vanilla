@@ -390,5 +390,8 @@ fn check_shutdown_ends_the_streams(backend server.IOBackend) ! {
 	assert waited < 2000, 'the streams held drain(5000) for ${waited} ms'
 	assert a.eof(2000) && b.eof(2000), 'a stream outlived the shutdown'
 	assert a.acc.bytestr() == sse_head && b.acc.bytestr() == sse_head
+	// The clients leave: the server may wait for that (core.staged_close_ms).
+	socket.shutdown_write(a.fd)
+	socket.shutdown_write(b.fd)
 	assert wait_hub(mut hub, 0, 2000) == 0
 }

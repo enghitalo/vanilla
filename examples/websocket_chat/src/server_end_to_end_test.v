@@ -307,6 +307,7 @@ fn check_chat_keepalive_closes_a_silent_peer(backend server.IOBackend) ! {
 	assert !quiet.fill(2000), 'not closed after the goodbye'
 	took := sw.elapsed().milliseconds()
 	assert took >= 300 && took < 3000, 'closed after ${took} ms'
+	socket.shutdown_write(quiet.fd) // the server may wait for that (core.staged_close_ms)
 	for _ in 0 .. 3000 {
 		if room.size() == 0 {
 			break

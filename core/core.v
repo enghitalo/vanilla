@@ -613,8 +613,9 @@ pub const max_pending_write_bytes = 8 * 1024 * 1024
 // no work in progress: Server.drain() does not wait for it, and
 // Server.shutdown() closes it. One that a read, write or idle timeout ends is
 // closed at once.
-// Fixed, not a Limits field, and in force without any. The poll and IOCP workers
-// do so, over plain HTTP; the others, and HTTPS, close at once (vanilla#272).
+// Fixed, not a Limits field, and in force without any. The poll, IOCP and kqueue
+// workers do so, over plain HTTP; the others, and HTTPS, close at once
+// (vanilla#272).
 pub const staged_close_ms = 5000
 
 // idle_ms resolves the keep-alive idle budget: idle_timeout_ms when > 0,

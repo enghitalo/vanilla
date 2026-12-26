@@ -177,7 +177,8 @@ pub fn (s &Server) push_stats() PushStats {
 // WebSocket) is not parked: its wake fn gets .shutdown, and the drain waits
 // for that delivery, not for the connection, nor for a client that is slow to
 // read what the wake fn wrote. On epoll and kqueue the wake fn may ask for
-// more: when it returns .suspend, the connection is in flight until it closes.
+// more: when it returns .suspend, the connection is in flight until it closes
+// (kqueue: until its last bytes are out, core.staged_close_ms).
 // So is a wait that did not park it (core.EventLoop.watch_fd_stream), while it
 // is open.
 //

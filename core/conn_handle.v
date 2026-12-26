@@ -19,9 +19,9 @@ module core
 //               1001, and return .close; or .suspend, when something is
 //               still to be done before the connection may close (HTTP/2
 //               streams still open, the peer's close frame still to come):
-//               it then counts as in flight until it closes, so the drain
-//               waits for it, up to its grace (epoll, io_uring,
-//               kqueue);
+//               it then counts as in flight until it closes (kqueue: until
+//               its last bytes are out, staged_close_ms), so the drain waits
+//               for it, up to its grace (epoll, io_uring, kqueue);
 //   .closed   — the LAST call: the connection is gone, for whatever reason
 //               (peer, error, timeout, pending-write cap, shutdown). `response`
 //               is scratch; event_loop.conn_id() still names the connection.

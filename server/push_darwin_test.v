@@ -317,17 +317,20 @@ fn test_a_wake_fn_that_left_its_parked_connection_no_watch() {
 	assert w.inflight.n == 1
 	assert w.deliver_wake(fd, mut cs, .posted, 0, unsafe { nil }, 0)
 	assert w.inflight.n == 0, 'a connection nothing can resume is still in flight (${w.inflight.n})'
-	assert w.active.n == 4, 'active is ${w.active.n}, 4 expected'
-	assert w.closed == [fd], 'closed is ${w.closed}'
-	assert w.free_conns.len == 1 && cs.awaiting_fd < 0
+	assert cs.fin_sent && cs.awaiting_fd < 0, 'the connection was not closed'
 	// Both fds were the request's: closed with their watches.
 	assert !pw_open(p_r) && !pw_open(q_r)
 	assert w.watches[p_r].client_fd == kq_watch_free && w.watches[q_r].client_fd == kq_watch_free
 	mut got := [8]u8{}
 	assert C.vanilla_read(peer, &got[0], 8) == 3 && got[0] == `b` && got[2] == `e`, 'what the wake fn appended did not go out'
 	assert C.vanilla_read(peer, &got[0], 8) == 0, 'the connection was not closed'
+	C.close(peer)
+	w.discard_while_closing(fd, mut cs)
+	assert w.active.n == 4, 'active is ${w.active.n}, 4 expected'
+	assert w.closed == [fd], 'closed is ${w.closed}'
+	assert w.free_conns.len == 1
 	assert s.runs == 0
-	for f in [peer, p_w, q_w, w.kq] {
+	for f in [p_w, q_w, w.kq] {
 		C.close(f)
 	}
 }

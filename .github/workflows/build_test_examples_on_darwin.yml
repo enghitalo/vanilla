@@ -478,6 +478,11 @@ jobs:
         shell: bash
         run: |
           v -cc clang test tests/close_flush_test.v
+      # #272: what the common checks in close_flush leave out.
+      - name: Staged close on kqueue
+        shell: bash
+        run: |
+          v -cc clang test tests/staged_close_kqueue_test.v server/kqueue_staged_close_test.v
       - name: Shutdown drain on kqueue, with the hand-off live
         shell: bash
         run: |
