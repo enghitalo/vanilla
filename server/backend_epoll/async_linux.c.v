@@ -962,9 +962,13 @@ fn client_left(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, ac
 // appended goes out first). A subscription gets .closed.
 // The peer is gone: a WebSocket peer that closes cleanly sends a close frame
 // first, and a bare FIN is an abnormal closure (1006) whose last frames nobody
-// could answer. Buffering stops at the request-size ceiling: the rest waits in
-// the socket until the park ends, or until the FIN that EPOLLRDHUP announces
-// (ConnState.fin), which has it all read and dropped. The bytes consumed before
+// could answer. Not while the connection sends in parts (wake_on_flush): then the
+// FIN changes nothing for the wait, whose continuation runs, and the frames are
+// answered (vanilla#536). It closes after the wake that asks for no other part
+// (notify_flushed), also if that comes before the end of the wait.
+// Buffering stops at the request-size ceiling: the rest waits in the socket until
+// the park ends, or until the FIN that EPOLLRDHUP announces (ConnState.fin), which
+// has it all read and dropped (once no part is due). The bytes consumed before
 // the park (ConnState.read_off) give their room back once they are half of a
 // full buffer: what moves then is no more than was consumed.
 fn read_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
@@ -980,7 +984,7 @@ fn read_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limi
 		}
 		if cs.read_buf.len == cs.read_buf.cap {
 			if cs.read_buf.cap >= req_cap {
-				if !cs.fin {
+				if !cs.fin || cs.flush_fd >= 0 {
 					return
 				}
 				// What is here will not be served: make room to read up to the FIN.
@@ -1000,7 +1004,11 @@ fn read_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limi
 		spare := cs.read_buf.cap - cs.read_buf.len
 		n := conn_recv(mut cs, fd, unsafe { &u8(cs.read_buf.data) + cs.read_buf.len }, spare)
 		if n == 0 {
-			client_left(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			if cs.flush_fd >= 0 {
+				takeover_eof(epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			} else {
+				client_left(mut reactor, epoll_fd, fd, limits, active_conns, mut st, mut cs)
+			}
 			return
 		}
 		if n > 0 {
@@ -1522,7 +1530,8 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 				// fires — the same park/resume machinery h1 requests use. Until
 				// then nothing reaches the ConnHandler: what the client sends is
 				// buffered behind the unprocessed bytes in read_buf, and a FIN
-				// closes the connection (read_while_parked). The
+				// closes the connection, unless it sends in parts
+				// (read_while_parked). The
 				// contract allows at most ONE armed watch per parked connection —
 				// the close-path teardown (close_client) tracks exactly one fd.
 				if event_loop.last_watched < 0 {
@@ -1547,7 +1556,7 @@ fn drain_takeover(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits,
 				if cut_slow_reader(epoll_fd, fd, active_conns, mut st, cs) {
 					return false
 				}
-				if cs.fin && cs.awaiting_fd != fd {
+				if (cs.fin || cs.eof) && cs.awaiting_fd != fd {
 					// The FIN came on this very event, or on one before: the same
 					// end as one that comes during the park. The frames ahead of
 					// it are read first: closed with bytes unread, the socket

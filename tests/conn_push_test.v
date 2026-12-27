@@ -2989,6 +2989,20 @@ fn test_epoll_push_flushed_goes_on_after_a_fin() ! {
 	}
 }
 
+fn test_epoll_push_flushed_goes_on_after_a_park() ! {
+	$if linux {
+		for late in [false, true] {
+			check_push_flushed_goes_on_after_a_park(.epoll, late, true, 2)!
+			check_push_flushed_goes_on_after_a_park(.epoll, late, true, 40_000)!
+			check_push_flushed_goes_on_after_a_park(.epoll, late, false, 0)!
+			// Not 40,000: the worker reads no more than 64 KiB of them, the sockets
+			// do not take the rest, and the FIN behind it never reaches the worker.
+			check_push_flushed_goes_on_after_a_park(.epoll, late, false, 20_000)!
+		}
+		check_push_flushed_ends_a_park_before_the_fin_is_read(.epoll)!
+	}
+}
+
 fn test_epoll_push_flushed_goes_on_after_half_a_frame() ! {
 	$if linux {
 		check_push_flushed_goes_on_after_half_a_frame(.epoll)!

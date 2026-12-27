@@ -215,8 +215,19 @@ fn notify_flushed(mut reactor Reactor, epoll_fd int, limits core.Limits, counter
 		cs.flush_fd = -1
 		deliver_wake(mut reactor, epoll_fd, note.fd, .flushed, 0, unsafe { nil }, 0, limits,
 			counter, active_conns, mut st, mut cs, state)
-		if cs.eof && cs.conn_id == note.conn_id && !cs.close_after_flush {
-			takeover_eof(epoll_fd, note.fd, limits, active_conns, mut st, mut cs)
+		if cs.conn_id != note.conn_id || cs.close_after_flush || cs.takeover == unsafe { nil } {
+			continue // gone, closing, or an HTTP request's: no .flushed ends its wait
+		}
+		if cs.awaiting_fd < 0 {
+			if cs.eof {
+				takeover_eof(epoll_fd, note.fd, limits, active_conns, mut st, mut cs)
+			}
+		} else if cs.flush_fd < 0 && (cs.fin || cs.eof) && cs.awaiting_fd != note.fd {
+			// That was the last part, and its client has ended its side: the
+			// connection closes, and the wait ends without its continuation. The
+			// FIN may be unread, behind frames that found the buffer full.
+			read_while_parked(mut reactor, epoll_fd, note.fd, limits, active_conns, mut st, mut
+				cs)
 		}
 	}
 	// The ones queued meanwhile move up: the queue keeps its buffer.
