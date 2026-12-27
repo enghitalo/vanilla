@@ -1790,6 +1790,13 @@ fn test_kqueue_tls_cut_upload_keeps_the_answer_before_it() ! {
 	}
 }
 
+fn test_iocp_tls_parts_go_on_after_a_park() ! {
+	$if windows {
+		check_tls_parts_go_on_after_a_park(.iocp, true)!
+		check_tls_parts_go_on_after_a_park(.iocp, false)!
+	}
+}
+
 fn test_iocp_tls_cut_upload_keeps_the_answer_before_it() ! {
 	$if windows {
 		check_tls_cut_upload_keeps_the_answer_before_it(.iocp)!

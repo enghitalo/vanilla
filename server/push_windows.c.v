@@ -17,6 +17,7 @@
 module server
 
 import core
+import iocp
 import sync.stdatomic
 
 // win_push_default_watermark bounds what a pushed connection may have pending
@@ -192,9 +193,24 @@ fn (mut w WinWorker) notify_flushed() {
 		}
 		cs.flush_asked = false
 		w.deliver_wake(note.fd, mut cs, .flushed, 0, unsafe { nil }, 0)
-		if cs.eof && w.is_conn(note.fd) && cs.conn_id == note.conn_id && !cs.close_after_flush
-			&& cs.awaiting_fd < 0 {
+		if !w.is_conn(note.fd) || cs.conn_id != note.conn_id || cs.close_after_flush {
+			continue
+		}
+		if cs.awaiting_fd >= 0 && cs.takeover == unsafe { nil } {
+			continue // an HTTP request waits: it has no parts, and is still to be answered
+		}
+		if cs.eof {
 			w.takeover_eof(note.fd, mut cs) // its client ended its side, and waits for the parts
+		} else if cs.awaiting_fd >= 0 && cs.awaiting_fd != note.fd && !cs.flush_asked
+			&& iocp.peer_ended(note.fd) {
+			// So did this one, and no receive has told of it: it comes behind what
+			// nobody has read, and with a full read buffer nobody will before the
+			// wait ends (arm_recv). As for .close, what is left in the socket is
+			// read and dropped: unread, it would reset the connection.
+			w.drop_watch(cs.awaiting_fd, note.fd)
+			w.park(mut cs, -1)
+			w.begin_close(mut cs)
+			w.end_burst(note.fd, mut cs)
 		}
 	}
 	// The ones queued meanwhile move up: the queue keeps its buffer.
