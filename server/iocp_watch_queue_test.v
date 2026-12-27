@@ -14,6 +14,8 @@ import time
 fn C.pipe(fds &i32) int
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
 fn C.fcntl(fd int, cmd int, arg int) int
+fn C.dup(fd int) int
+fn C.ioctlsocket(s int, cmd int, argptr &u32) int
 fn C.close(fd int) int
 fn C.vanilla_write(fd int, buf voidptr, count u64) int
 
@@ -1086,15 +1088,10 @@ fn test_tombstone_run_watches() {
 	assert qt_open(other)
 }
 
-// One event drops no more than win_discard_most of what a closing connection's
-// client sent (vanilla#272): the rest waits for the next notice, behind the other
-// connections.
-fn test_one_event_drops_so_much_and_no_more() {
-	mut w := qt_worker()
-	mut sv := [2]i32{}
-	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
-	fd, client := int(sv[0]), int(sv[1])
-	socket.set_blocking(fd, false)
+// qt_send_much sends more than one event drops (win_discard_most), waits until it
+// has arrived, but for what a receive in the kernel takes, and returns how much it
+// is.
+fn qt_send_much(client int, fd int, taken int) int {
 	data := []u8{len: win_discard_most + 10 * 1024}
 	room := i32(4 * win_discard_most)
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &room, u32(sizeof(i32)))
@@ -1104,9 +1101,30 @@ fn test_one_event_drops_so_much_and_no_more() {
 		assert n > 0
 		sent += n
 	}
-	C.Sleep(50) // all of it has arrived
+	mut waiting := u32(0)
+	for _ in 0 .. 5000 {
+		assert C.ioctlsocket(fd, int(C.FIONREAD), &waiting) == 0
+		if int(waiting) >= sent - taken {
+			return sent
+		}
+		C.Sleep(1)
+	}
+	assert false, '${waiting} of ${sent} bytes have arrived'
+	return sent
+}
+
+// One event drops no more than win_discard_most of what a closing connection's
+// client sent (vanilla#272): the rest waits for the next notice, behind the other
+// connections.
+fn test_one_event_drops_so_much_and_no_more() {
+	mut w := qt_worker()
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	fd, client := int(sv[0]), int(sv[1])
+	socket.set_blocking(fd, false)
+	sent := qt_send_much(client, fd, 0)
 	mut cs := w.conn_for(fd)
-	assert win_discard_input(fd, mut cs) == 1
+	assert win_discard_input(fd, mut cs, win_discard_most) == 1
 	mut left := 0
 	for {
 		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
@@ -1116,17 +1134,17 @@ fn test_one_event_drops_so_much_and_no_more() {
 		left += n
 	}
 	assert left == sent - win_discard_most, '${left} of ${sent} bytes left'
-	assert win_discard_input(fd, mut cs) == 1 // nothing there: the connection goes on
+	assert win_discard_input(fd, mut cs, win_discard_most) == 1 // nothing there: the connection goes on
 	C.close(client)
 	C.Sleep(50)
-	assert win_discard_input(fd, mut cs) == 0 // the client's end
+	assert win_discard_input(fd, mut cs, win_discard_most) == 0 // the client's end
 	C.close(fd)
 }
 
 // The staged close (vanilla#272) gives the buffers that grew back at once, also
 // behind a receive that only tells of input (the kernel writes nothing then), and
-// at its limit reads what has arrived before it closes: unread, that would reset
-// the connection.
+// at its limit reads all that has arrived before it closes: unread, that would
+// reset the connection.
 fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 	mut w := qt_worker()
 	w.life = &core.Counter{}
@@ -1145,14 +1163,42 @@ fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 	assert cs.read_buf.cap == first, 'the read buffer has ${cs.read_buf.cap} bytes'
 	mut b := u8(0)
 	assert C.vanilla_recv(client, &b, 1, 0) == 0 // the server's side ended
-	assert C.vanilla_send(client, &b, 1, 0) == 1
-	C.Sleep(50)
+	copy := C.dup(fd) // to look at what is left
+	assert copy >= 0
+	qt_send_much(client, fd, 0)
 	w.now = w.timers[0].at - 1
 	w.fire_timers()
 	assert w.is_conn(fd), 'closed before its time'
 	w.now++
 	w.fire_timers()
 	assert !w.is_conn(fd) && w.timers.len == 0
-	assert C.vanilla_recv(client, &b, 1, 0) == 0, 'reset'
+	assert C.vanilla_recv(copy, &b, 1, 0) < 0, 'closed with bytes unread'
+	C.close(copy)
+	C.close(client)
+}
+
+// Behind a receive that was in the kernel as the close began too: done, but not
+// served yet, it has taken only what its buffer holds.
+fn test_a_staged_close_reads_behind_a_real_receive() {
+	mut w := qt_worker()
+	w.life = &core.Counter{}
+	mut sv := [2]i32{}
+	assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+	fd, client := int(sv[0]), int(sv[1])
+	socket.set_blocking(fd, false)
+	assert iocp.associate(w.port, fd, u64(fd))
+	mut cs := w.conn_for(fd)
+	assert w.arm_recv(fd, mut cs) && cs.receiving == win_recv_data
+	cs.close_after_flush = true
+	w.staged_close(fd, mut cs)
+	copy := C.dup(fd) // to look at what is left
+	assert copy >= 0
+	qt_send_much(client, fd, cs.read_buf.cap)
+	w.now = w.timers[0].at
+	w.fire_timers()
+	assert !w.is_conn(fd)
+	mut b := u8(0)
+	assert C.vanilla_recv(copy, &b, 1, 0) < 0, 'closed with bytes unread'
+	C.close(copy)
 	C.close(client)
 }

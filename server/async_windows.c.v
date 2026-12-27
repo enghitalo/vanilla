@@ -82,6 +82,10 @@ const win_last_send_chunk = 64 * 1024
 // The most one event reads of what a closing connection's client sends, to drop
 // it: one that sends without a pause must not keep the worker from the others.
 const win_discard_most = 64 * 1024
+// The same right before the socket is closed, when what is left unread resets the
+// connection: more than a socket holds by default (16 MiB). Only a client that
+// sends without a pause has more.
+const win_discard_last = 32 * 1024 * 1024
 // A request whose Content-Length takes it above this is streamed: answered
 // from its head while its body is read and dropped (start_body_drain).
 const win_stream_body_above = 1024 * 1024
@@ -823,8 +827,10 @@ fn (mut w WinWorker) staged_close(fd int, mut cs WinConn) {
 		w.close_drained(fd, mut cs)
 		return
 	}
-	// A real receive waits for the next byte: there is nothing to read.
-	if cs.eof || (cs.receiving != win_recv_data && win_discard_input(fd, mut cs) <= 0) {
+	// What has arrived is read now; behind a real receive, once that is served
+	// (discard_while_closing).
+	if cs.eof || (cs.receiving != win_recv_data
+		&& win_discard_input(fd, mut cs, win_discard_most) <= 0) {
 		w.close_conn(fd, mut cs)
 		return
 	}
@@ -839,19 +845,19 @@ fn (mut w WinWorker) staged_close(fd int, mut cs WinConn) {
 
 // end_staged_close closes a connection whose client did not end its side: its time
 // is up, or the worker ends. What has arrived is read first: unread, it would
-// reset the connection.
+// reset the connection. Behind a real receive too: done, but not served yet, it
+// has taken only what its buffer holds. Both write to read_buf, whose bytes are
+// dropped.
 fn (mut w WinWorker) end_staged_close(fd int, mut cs WinConn) {
-	if cs.receiving != win_recv_data {
-		win_discard_input(fd, mut cs)
-	}
+	win_discard_input(fd, mut cs, win_discard_last)
 	w.close_conn(fd, mut cs)
 }
 
 // win_discard_input reads and drops what a closing connection's client sent, up
-// to win_discard_most. Returns 1 if the connection goes on (the next notice comes
-// at once if something is left), 0 at the client's EOF, -1 on an error.
-fn win_discard_input(fd int, mut cs WinConn) int {
-	mut left := win_discard_most
+// to `most` bytes. Returns 1 if the connection goes on (the next notice comes at
+// once if something is left), 0 at the client's EOF, -1 on an error.
+fn win_discard_input(fd int, mut cs WinConn, most int) int {
+	mut left := most
 	for left > 0 {
 		n := C.vanilla_recv(fd, cs.read_buf.data, u64(int_min(cs.read_buf.cap, left)), 0)
 		if n == 0 {
@@ -1687,7 +1693,7 @@ fn (mut w WinWorker) on_readable_parked(fd int, mut cs WinConn) {
 // still reads (RFC 9112 §9.6): on_writable sends them, then closes, and meanwhile
 // nothing is received.
 fn (mut w WinWorker) discard_while_closing(fd int, mut cs WinConn) {
-	got := win_discard_input(fd, mut cs)
+	got := win_discard_input(fd, mut cs, win_discard_most)
 	if got > 0 {
 		w.arm_recv(fd, mut cs)
 	} else if got == 0 && (cs.write_off < cs.write_buf.len || cs.file_remaining > 0) {
