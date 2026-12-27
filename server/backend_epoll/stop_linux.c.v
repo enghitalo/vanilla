@@ -59,8 +59,15 @@ fn end_worker(mut reactor Reactor, epoll_fd int, limits core.Limits, counter &co
 	if reactor.armed {
 		cancel_all_waits(mut reactor, epoll_fd, mut st)
 	}
+	mut budget := discard_last
 	for fd in 0 .. st.conns.len {
-		if unsafe { st.conns[fd] != nil } {
+		mut cs := st.conns[fd]
+		if unsafe { cs == nil } {
+			continue
+		}
+		if cs.fin_sent {
+			budget = end_staged_close(epoll_fd, fd, active_conns, mut st, mut cs, budget)
+		} else {
 			close_client(mut reactor, epoll_fd, fd, active_conns, mut st)
 		}
 	}

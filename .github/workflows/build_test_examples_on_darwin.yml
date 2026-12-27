@@ -486,7 +486,7 @@ jobs:
       - name: Staged close on kqueue
         shell: bash
         run: |
-          v -cc clang test tests/staged_close_kqueue_test.v server/kqueue_staged_close_test.v
+          v -cc clang test tests/staged_close_paths_test.v server/kqueue_staged_close_test.v
       - name: Shutdown drain on kqueue, with the hand-off live
         shell: bash
         run: |

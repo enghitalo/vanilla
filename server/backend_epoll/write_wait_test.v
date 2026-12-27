@@ -131,8 +131,8 @@ fn test_a_waiting_response_holds_one_count_until_its_last_byte() {
 					open = handle_writable_plain(ep, fd, cs, st.active_conns, mut st)
 				}
 			}
-			if !open {
-				break
+			if !open || cs.fin_sent {
+				break // closed, or it only waits for its client's end (close_drained)
 			}
 			unsent := cs.write_buf.len - cs.write_off
 			if op !in [2, 3, 4] { // a push behind bytes that wait sends nothing
@@ -151,6 +151,10 @@ fn test_a_waiting_response_holds_one_count_until_its_last_byte() {
 		}
 		assert st.inflight.n == 0, 'round ${round}: the closed connection left a count'
 		C.close(peer)
+		if open {
+			discard_while_closing(ep, fd, st.active_conns, mut st, mut cs)
+			assert unsafe { st.conns[fd] == nil }, 'round ${round}: open after its client closed'
+		}
 	}
 	assert waited[0] > 1000 && waited[1] > 1000, 'too few waits to mean anything: ${waited}'
 	assert moved[0] > 5 && moved[1] > 1, 'too few moves to mean anything: ${moved}'

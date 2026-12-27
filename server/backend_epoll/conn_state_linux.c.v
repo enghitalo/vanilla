@@ -41,6 +41,7 @@ fn C.vanilla_write(fd int, buf voidptr, count u64) int
 // recv/send were inherited from server.c.v while this lived in that module;
 // now in backend_epoll they must be declared here.
 fn C.vanilla_recv(__fd int, __buf voidptr, __n u64, __flags int) int
+fn C.shutdown(sockfd int, how int) int
 fn C.vanilla_send(__fd int, __buf voidptr, __n u64, __flags int) int
 fn C.vanilla_memmove(__dest voidptr, __src voidptr, __n u64) voidptr
 
@@ -119,6 +120,16 @@ fn conn_send(mut cs ConnState, fd int, ptr &u8, len int) int {
 // answer by Content-Length (request_parser.HttpRequest.content_length).
 const sm_stream_body_above = 1024 * 1024
 
+// What one event of a closing connection reads and drops at most
+// (discard_while_closing), so that a client which sends without a pause does not
+// keep the worker from every other connection.
+const discard_most = 64 * 1024
+// What the last read before a close may drop beyond that (end_staged_close), for
+// all the connections that the worker closes in one pass together: a single
+// socket's receive buffer can hold as much, but hundreds of them may not hold the
+// worker in turn.
+const discard_last = 32 * 1024 * 1024
+
 // ConnState is allocated once per connection (on its first event) and reused
 // until the connection closes. The buffers keep their capacity across
 // requests: read_buf accumulates request bytes across edges, write_buf
@@ -151,6 +162,10 @@ mut:
 	// or handle_writable_plain, whichever sends the last byte — and nothing more
 	// is served meanwhile (handle_readable discards what the client sends).
 	close_after_flush bool
+	// The last byte is out and the server's side has ended: the connection waits
+	// for its client's end, or its time (close_drained). park_timer is then that
+	// time's.
+	fin_sent bool
 	// Set once a 100 Continue interim response has been sent for the request
 	// currently mid-read, so a peer that sends `Expect: 100-continue` and dribbles
 	// its body across edges is prompted exactly once (RFC 9110 §10.1.1). It refers
@@ -549,6 +564,29 @@ fn state_for(mut st PlainState, fd int) &ConnState {
 	return state_create(mut st, fd)
 }
 
+// buf_caps is what a connection's read and write buffers start with.
+@[inline]
+fn (st &PlainState) buf_caps() (int, int) {
+	if st.tls_cfg == unsafe { nil } {
+		return read_buf_cap, write_buf_cap
+	}
+	return tls_read_buf_cap, tls_write_buf_cap
+}
+
+// new_state allocates a connection's state and its two buffers. Both stay in
+// no-scan GC blocks across growth, with no flag to set: they are pointer-free
+// `[]u8`, so under the default GC V allocates them with the no-scan constructor,
+// which sets `.noscan_data`, and grow_cap keeps it. Thousands of big scanned
+// per-conn buffers at high keep-alive conn counts would make GC scanning the
+// bottleneck (the "static cliff"); see the same note in io_uring_linux.c.v.
+fn new_state(st &PlainState) &ConnState {
+	read_cap, write_cap := st.buf_caps()
+	return &ConnState{
+		read_buf:  []u8{len: 0, cap: read_cap}
+		write_buf: []u8{len: 0, cap: write_cap}
+	}
+}
+
 // state_create is state_for's slow path: it grows the table and takes a
 // pooled ConnState or allocates one. Kept out of line so the event loop's hot
 // code stays compact.
@@ -572,25 +610,7 @@ fn state_create(mut st PlainState, fd int) &ConnState {
 		if st.free_conns.len > 0 {
 			cs = st.free_conns.pop()
 		} else {
-			cs = &ConnState{
-				read_buf:  []u8{len: 0, cap: if st.tls_cfg == unsafe { nil } {
-					read_buf_cap
-				} else {
-					tls_read_buf_cap
-				}}
-				write_buf: []u8{len: 0, cap: if st.tls_cfg == unsafe { nil } {
-					write_buf_cap
-				} else {
-					tls_write_buf_cap
-				}}
-			}
-			// Both buffers stay in no-scan GC blocks across growth, with no flag
-			// to set: they are pointer-free `[]u8`, so under the default GC V
-			// allocates them with the no-scan constructor, which sets
-			// `.noscan_data`, and grow_cap keeps it. Thousands of big scanned
-			// per-conn buffers at high keep-alive conn counts would make GC
-			// scanning the bottleneck (the "static cliff"); see the same note in
-			// io_uring_linux.c.v.
+			cs = new_state(st)
 		}
 		if st.tls_cfg != unsafe { nil } {
 			cs.tls = tls_handshake // HTTPS: the handshake comes first
@@ -958,15 +978,121 @@ fn flush_then_close(epoll_fd int, fd int, limits core.Limits, active_conns &core
 	flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 }
 
-// close_drained closes a closing connection once its last response has been
-// handed to the kernel. It first reads and drops what the client sent that
-// nothing will serve: closing with unread input makes the kernel answer with a
-// reset, which can discard the response's untransmitted tail (RFC 9112 §9.6).
+// close_drained ends a closing connection once its last response has been handed
+// to the kernel. A close() with unread input, or input that comes after it, makes
+// the kernel answer with a reset, which takes the part of the response that the
+// client has not read. So the close is staged (RFC 9112 §9.6, vanilla#272): only
+// the write side ends here, and what still comes is read and dropped until the
+// client's end (discard_while_closing), for core.staged_close_ms at most
+// (end_staged_close), whatever comes. Nothing is in progress any more. After the
+// client's end nothing can follow: closed at once.
+// Over TLS it is not staged yet: a close_notify has to go out before the FIN.
 @[noinline]
 fn close_drained(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
-	for C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), C.MSG_DONTWAIT) > 0 {
+	if cs.tls != tls_plain {
+		for C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), C.MSG_DONTWAIT) > 0 {
+		}
+		close_conn(epoll_fd, fd, active_conns, mut st)
+		return
+	}
+	got := discard(fd, mut cs, discard_most)
+	if got <= 0 || C.shutdown(fd, C.SHUT_WR) != 0 {
+		close_conn(epoll_fd, fd, active_conns, mut st)
+		return
+	}
+	cs.fin_sent = true
+	if cs.awaiting_fd >= 0 {
+		// A wake fn or a wait closed it while it was parked. What it waited for is
+		// not needed any more, and this gives the socket its registration back if
+		// it was that.
+		detach_rejected_watch(mut st.reactor, epoll_fd, cs.awaiting_fd, fd)
+		unpark_conn(mut st, mut cs)
+	}
+	if cs.idle_deadline != 0 {
+		cs.idle_deadline = 0
+		st.parked--
+	}
+	end_drain_wait(mut st, mut cs)
+	st.push_timer(ParkTimer{
+		at:   time.sys_mono_now() + u64(core.staged_close_ms) * 1_000_000
+		fd:   fd
+		kind: timer_close
+	})
+	hand_buffers_on(mut st, mut cs)
+	if got == 2 {
+		epoll.mod_fd_in_epoll(epoll_fd, fd, client_in()) // no edge reports the rest
+	}
+}
+
+// end_staged_close closes a connection whose client did not end its side: its time
+// is up, or the worker ends. What has arrived is read first: unread, it would
+// reset the connection. That is as much as one event reads, and more while there is
+// something left of `budget` (discard_last), which it returns for the next one.
+@[noinline]
+fn end_staged_close(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainState, mut cs ConnState, budget int) int {
+	mut left := budget
+	for discard(fd, mut cs, discard_most) == 2 && left > 0 {
+		left -= discard_most
 	}
 	close_conn(epoll_fd, fd, active_conns, mut st)
+	return left
+}
+
+// discard reads and drops what a closing connection has received, up to `most`
+// bytes. Returns 2 when it read that much, 1 when nothing is there now, 0 at the
+// client's end, -1 on an error.
+fn discard(fd int, mut cs ConnState, most int) int {
+	mut left := most
+	for left > 0 {
+		n := conn_recv(mut cs, fd, &u8(cs.read_buf.data), int_min(cs.read_buf.cap, left))
+		if n <= 0 {
+			return if n == 0 {
+				0
+			} else if C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK {
+				1
+			} else {
+				-1
+			}
+		}
+		left -= n
+	}
+	return 2
+}
+
+// hand_buffers_on gives buffers that grew back to the pool (PlainState.free_conns)
+// and takes small ones for them: a connection that only waits for its client's end
+// (close_drained) needs no more, and the next one that grows its own has these.
+@[direct_array_access; noinline]
+fn hand_buffers_on(mut st PlainState, mut cs ConnState) {
+	read_cap, write_cap := st.buf_caps()
+	if cs.read_buf.cap <= read_cap && cs.write_buf.cap <= write_cap {
+		return
+	}
+	last := st.free_conns.len - 1
+	if last < 0 || st.free_conns[last].read_buf.cap > read_cap
+		|| st.free_conns[last].write_buf.cap > write_cap {
+		st.free_conns << new_state(st)
+	}
+	mut o := st.free_conns[st.free_conns.len - 1]
+	unsafe {
+		r, w := cs.read_buf, cs.write_buf
+		cs.read_buf = o.read_buf
+		cs.write_buf = o.write_buf
+		o.read_buf = r
+		o.write_buf = w
+		o.read_buf.len = 0
+		o.write_buf.len = 0
+	}
+}
+
+// end_drain_wait gives back the in-flight count of a connection whose wake fn has
+// Server.drain() wait for it (ConnState.drain_waits).
+@[inline]
+fn end_drain_wait(mut st PlainState, mut cs ConnState) {
+	if cs.drain_waits {
+		cs.drain_waits = false
+		stdatomic.add_i64(&st.inflight.n, -1)
+	}
 }
 
 // conn_birth creates the state of a connection that has none yet and arms
@@ -1230,13 +1356,13 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 				detach_rejected_watch(mut st.reactor, epoll_fd, cs.awaiting_fd, fd)
 			}
 			unpark_conn(mut st, mut cs) // releases a parked request's in-flight count
+			if cs.park_timer >= 0 {
+				st.cancel_park_timer(mut cs) // of its staged close (close_drained)
+			}
 			if cs.streams.len > 0 {
 				end_waits(mut st.reactor, epoll_fd, fd, mut cs) // their last calls come before .closed
 			}
-			if cs.drain_waits {
-				cs.drain_waits = false
-				stdatomic.add_i64(&st.inflight.n, -1)
-			}
+			end_drain_wait(mut st, mut cs)
 			if cs.wake_fn != unsafe { nil } {
 				// A subscription ends with the connection: its wake fn gets
 				// .closed once, at the end of this loop iteration
@@ -1274,10 +1400,11 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			cs.drain_off = 0
 			cs.http_end = 0
 			cs.read_off = 0
-			// awaiting_fd and park_timer are already -1 (unpark_conn above),
+			// awaiting_fd and park_timer are already -1 (above),
 			// wake_fn, sub_state and wake_timer reset (queue_closed); the next
 			// connection gets a conn_id of its own (state_create)
 			cs.close_after_flush = false
+			cs.fin_sent = false
 			cs.sent_100 = false
 			cs.takeover = unsafe { nil }
 			cs.takeover_state = unsafe { nil }
