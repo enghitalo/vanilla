@@ -20,6 +20,9 @@
 // pause neither delays another connection nor passes the limit; and a connection
 // that a Limits timeout ends is closed at once.
 //
+// And on the workers that have the check, what the handlers of a burst took before
+// its answers were sent does not count in Limits.write_timeout_ms (vanilla#540).
+//
 // The responses that must survive backpressure are 512 KiB (the first flush
 // gets at most ~80 KiB out on main), sent through a client socket whose
 // SO_SNDBUF is pinned to 4 KiB, so the first send() returns EAGAIN long before
@@ -1058,6 +1061,53 @@ fn check_a_deadline_closes_at_once(backend server.IOBackend) ! {
 	assert cf_conns_until(h, 0, 1000) >= 0, '${backend}: open after the 408'
 }
 
+// --- the write deadline (vanilla#540) -----------------------------------------
+
+// cf_slow_handler takes 70 ms for each answer.
+fn cf_slow_handler(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	time.sleep(70 * time.millisecond)
+	cf_append_big(mut res, cf_big_keep_head)
+	return .done
+}
+
+// Limits.write_timeout_ms is what a client has to read what waits for it. The time
+// that the handlers of a burst took before anything was sent is not its time: one
+// that reads all along gets every answer, also when they took longer than that.
+fn check_write_deadline_starts_at_the_send(backend server.IOBackend) ! {
+	mut h := vtest.start(server.ServerConfig{
+		io_multiplexing: backend
+		handler:         cf_slow_handler
+		workers:         1
+		limits:          server.Limits{
+			write_timeout_ms: 800 // the handlers take 1050 ms
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	fd := cf_dial(h.port(), 64 * 1024)!
+	defer {
+		transport.close_fd(fd)
+	}
+	requests := 15 // below core.max_pending_write_bytes: all are answered before a send
+	mut burst := []u8{}
+	for _ in 0 .. requests {
+		burst << cf_req
+	}
+	assert testkit.fd_write_all(fd, burst, 5000)
+	want := requests * (cf_big_keep_head.len + cf_big_len)
+	mut got := 0
+	for got < want {
+		n, _ := cf_read(fd, int_min(want - got, 1024 * 1024))
+		if n == 0 {
+			break
+		}
+		got += n
+		time.sleep(10 * time.millisecond) // so that it takes the worker several turns
+	}
+	assert got == want, '${backend}: cut after ${got} of ${want} bytes'
+}
+
 // --- epoll -------------------------------------------------------------------------
 
 fn test_epoll_resume_close() ! {
@@ -1356,6 +1406,14 @@ fn test_poll_staged_close_of_a_client_that_goes_on() ! {
 	}
 }
 
+fn test_poll_write_deadline_starts_at_the_send() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			check_write_deadline_starts_at_the_send(.poll)!
+		}
+	}
+}
+
 fn test_poll_a_deadline_closes_at_once() ! {
 	$if linux {
 		$if vanilla_poll ? {
@@ -1646,6 +1704,12 @@ fn test_iocp_shutdown_reads_what_a_staged_close_got() ! {
 fn test_iocp_staged_close_of_a_client_that_goes_on() ! {
 	$if windows {
 		check_staged_close_of_a_client_that_goes_on(.iocp)!
+	}
+}
+
+fn test_iocp_write_deadline_starts_at_the_send() ! {
+	$if windows {
+		check_write_deadline_starts_at_the_send(.iocp)!
 	}
 }
 

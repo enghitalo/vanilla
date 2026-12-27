@@ -93,7 +93,7 @@ mut:
 	pfds       []C.vanilla_pollfd // rebuilt each iteration: the stop pipe + [listener?] + conns
 	parked     int                // armed deadlines, read + write (gates the sweep)
 	idle_ns    u64                // Limits.idle_ms() in ns; 0 = no idle deadlines
-	now        u64                // monotonic ns, read once per wake (only when a timeout is set) and reused by every arm and the sweep
+	now        u64                // monotonic ns, read once per wake (only when a timeout is set) and reused by the sweep and by the read and idle deadlines
 	next_sweep u64                // monotonic ns; the sweep is rate-limited to one scan per sweep interval
 	accepting  bool = true
 	// monotonic ns; >0 while accepting is paused because accept() ran out of
@@ -347,7 +347,9 @@ fn flush_pending(mut w WorkerState, mut cs PollConn, limits core.Limits) int {
 		}
 		if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
 			if limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
-				cs.write_deadline = w.now + u64(limits.write_timeout_ms) * 1_000_000
+				// From now, not from w.now, which is older by what the handlers
+				// of this batch took: the client had nothing to read yet.
+				cs.write_deadline = time.sys_mono_now() + u64(limits.write_timeout_ms) * 1_000_000
 				w.parked++
 			}
 			drop_sent(mut cs)
