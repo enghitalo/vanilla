@@ -192,15 +192,14 @@ concatenates, interpolates or allocates per request. The
   `tls_timeouts_test.v`, `tls_workers_test.v` (`.github/workflows/tls_backend.yml`).
   The same files run their `test_kqueue_*` cases on macOS (the `tls` job of
   `.github/workflows/build_test_examples_on_darwin.yml`), and `test_iocp_*` on
-  Windows, not in CI yet.
+  Windows (`.github/workflows/tls_on_windows.yml`).
 - **Also done:** `new_server` refuses `tls_config` on every backend but
   epoll, kqueue and IOCP, before it binds anything; io_uring and kqueue used to
   accept it and serve plaintext ([#156](https://github.com/enghitalo/vanilla/issues/156)).
   Tested by `test_new_server_refuses_tls_where_it_is_not_served` in
   `server/server_test.v`, on Linux, Windows and in a macOS job.
 - **Remains:**
-  - TLS on io_uring (refused for now), a CI job for it on Windows,
-    kTLS + `sendfile` for every static path ([#76](https://github.com/enghitalo/vanilla/issues/76)).
+  - TLS on io_uring (refused for now), kTLS + `sendfile` for every static path ([#76](https://github.com/enghitalo/vanilla/issues/76)).
 
 ### 17. Self-Signed Certificate Generation — ✅ RESOLVED
 - **Resolution:** `tls.new_self_signed(SelfSignedOpts)` generates an X.509 v3
