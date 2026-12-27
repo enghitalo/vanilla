@@ -1,6 +1,6 @@
-// The staged close (core.staged_close_ms, vanilla#272) on kqueue, beside the common
-// checks in close_flush_test.v: every way a connection comes to its close there, and
-// a wake fn that has the drain wait for it.
+// The staged close (core.staged_close_ms, vanilla#272) on epoll and kqueue, beside the
+// common checks in close_flush_test.v: every way a connection comes to its close there,
+// and a wake fn that has the drain wait for it.
 import core
 import server
 import socket
@@ -21,8 +21,12 @@ fn C.shutdown(sockfd int, how int) int
 fn C.pipe(fds &i32) int
 fn C.close(fd int) int
 
-const sc_body_len = 512 * 1024
-const sc_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: 524288\r\nConnection: close\r\n\r\n'
+// The server's socket takes all of it (sc_big), and most of it waits there for the
+// client. Linux allows a program no more than net.core.wmem_max for that, and a
+// client with macOS's window would take seconds to read it.
+const sc_body_len = $if linux { 128 * 1024 } $else { 512 * 1024 }
+const sc_window = $if linux { 16 * 1024 } $else { 4096 }
+const sc_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: ${sc_body_len}\r\nConnection: close\r\n\r\n'
 const sc_ok = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok'
 const sc_101 = 'HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\nConnection: Upgrade\r\n\r\n'
 const sc_get = 'GET /s HTTP/1.1\r\nHost: x\r\n\r\n'
@@ -107,11 +111,11 @@ fn sc_wake(mut out []u8, ready_fd int, ready_fd_error bool, watch_payload voidpt
 	return if event_loop.reason() == .shutdown { core.Step.suspend } else { core.Step.done }
 }
 
-fn sc_start() !&vtest.Harness {
+fn sc_start(backend server.IOBackend) !&vtest.Harness {
 	stdatomic.store_i64(&unsafe { sc }.closed, 0)
 	stdatomic.store_i64(&unsafe { sc }.park_w, 0)
 	return vtest.start(server.ServerConfig{
-		io_multiplexing: unsafe { server.IOBackend(0) }
+		io_multiplexing: backend
 		handler:         sc_handler
 		workers:         1
 		limits:          server.Limits{
@@ -132,7 +136,7 @@ mut:
 fn sc_dial(port int, req string) !ScClient {
 	fd := transport.dial_tcp('127.0.0.1', port)!
 	socket.set_nosigpipe(fd)
-	small := i32(4096)
+	small := i32(sc_window)
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &small, u32(sizeof(i32)))
 	mut c := ScClient{
 		fd: fd
@@ -213,98 +217,117 @@ fn sc_wait_active(mut h vtest.Harness, want int, ms int) int {
 
 // The client sends more after the server's last byte: it still gets every byte and
 // an orderly end, whatever closed the connection.
-fn test_kqueue_staged_close_late_bytes() ! {
-	$if macos {
-		mut h := sc_start()!
-		defer {
-			h.stop()
-		}
-		for what in ['handler', 'parked', 'parked, full buffer', 'takeover',
-			'takeover parked, full buffer'] {
-			$if tinyc {
-				if what.starts_with('takeover') {
-					continue
-				}
-			}
-			mut want := sc_big_head.len + sc_body_len
-			mut c := match what {
-				'handler' { sc_dial(h.port(), 'GET /big HTTP/1.1\r\nHost: x\r\n\r\n')! }
-				'parked', 'parked, full buffer' {
-					sc_dial(h.port(), 'GET /park HTTP/1.1\r\nHost: x\r\n\r\n')!
-				}
-				else { sc_dial(h.port(), 'GET /up HTTP/1.1\r\nHost: x\r\nUpgrade: x\r\n\r\n')! }
-			}
-			if what.starts_with('takeover') {
-				want += sc_101.len
-				c.read_to(sc_101.len, 3000)
-				assert c.send(if what == 'takeover' { 'x' } else { 'p' })
-			}
-			sc_ping(h.port())!
-			if what.contains('full buffer') {
-				assert c.send(sc_get.repeat(3000)) // 80 KB behind the park
-				sc_ping(h.port())!
-			}
-			if what.contains('parked') {
-				sc_release()
-			}
-			c.read_to(sc_101.len + 1, 3000)
-			sc_ping(h.port())!
-			assert c.send(sc_get), what
-			sc_ping(h.port())!
-			assert c.send(sc_get.repeat(100)), what
-			assert c.read_to(max_int, 3000), '${what}: ${c.got} of ${want} bytes and no end'
-			assert !c.reset && c.got == want, '${what}: ${c.got} of ${want} bytes, reset ${c.reset}'
-			assert sc_wait_active(mut h, 1, 1000) == 1, what
-			c.close()
-			left := sc_wait_active(mut h, 0, 1000)
-			assert left == 0, '${what}: ${left} open after the client closed'
-		}
-		// Nothing appended, and an answer of the worker's own ahead of an upload.
-		mut c := sc_dial(h.port(), 'GET /none HTTP/1.1\r\nHost: x\r\n\r\n')!
-		assert c.read_to(max_int, 3000) && !c.reset && c.got == 0
-		assert c.send(sc_get)
-		c.close()
-		for _ in 0 .. 20 {
-			c = sc_dial(h.port(), 'POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 4000000\r\n\r\n')!
-			assert c.send('u'.repeat(4_000_000)), 'the upload was cut'
-			assert c.read_to(max_int, 3000) && !c.reset, 'upload: reset ${c.reset}'
-			assert c.head.bytestr().starts_with('HTTP/1.1 413'), c.head.bytestr()
-			c.close()
-		}
-		left := sc_wait_active(mut h, 0, 1000)
-		assert left == 0
+fn check_late_bytes(backend server.IOBackend) ! {
+	mut h := sc_start(backend)!
+	defer {
+		h.stop()
 	}
+	for what in ['handler', 'parked', 'parked, full buffer', 'takeover', 'takeover parked, full buffer'] {
+		$if tinyc {
+			if what.starts_with('takeover') {
+				continue
+			}
+		}
+		mut want := sc_big_head.len + sc_body_len
+		mut c := match what {
+			'handler' { sc_dial(h.port(), 'GET /big HTTP/1.1\r\nHost: x\r\n\r\n')! }
+			'parked', 'parked, full buffer' {
+				sc_dial(h.port(), 'GET /park HTTP/1.1\r\nHost: x\r\n\r\n')!
+			}
+			else { sc_dial(h.port(), 'GET /up HTTP/1.1\r\nHost: x\r\nUpgrade: x\r\n\r\n')! }
+		}
+		if what.starts_with('takeover') {
+			want += sc_101.len
+			c.read_to(sc_101.len, 3000)
+			assert c.send(if what == 'takeover' { 'x' } else { 'p' })
+		}
+		sc_ping(h.port())!
+		if what.contains('full buffer') {
+			assert c.send(sc_get.repeat(3000)) // 80 KB behind the park
+			sc_ping(h.port())!
+		}
+		if what.contains('parked') {
+			sc_release()
+		}
+		c.read_to(sc_101.len + 1, 3000)
+		sc_ping(h.port())!
+		assert c.send(sc_get), what
+		sc_ping(h.port())!
+		assert c.send(sc_get.repeat(100)), what
+		assert c.read_to(max_int, 3000), '${what}: ${c.got} of ${want} bytes and no end'
+		assert !c.reset && c.got == want, '${what}: ${c.got} of ${want} bytes, reset ${c.reset}'
+		assert sc_wait_active(mut h, 1, 1000) == 1, what
+		c.close()
+		left := sc_wait_active(mut h, 0, 1000)
+		assert left == 0, '${what}: ${left} open after the client closed'
+	}
+	// Nothing appended, and an answer of the worker's own ahead of an upload.
+	mut c := sc_dial(h.port(), 'GET /none HTTP/1.1\r\nHost: x\r\n\r\n')!
+	assert c.read_to(max_int, 3000) && !c.reset && c.got == 0
+	assert c.send(sc_get)
+	c.close()
+	for _ in 0 .. 20 {
+		c = sc_dial(h.port(), 'POST /u HTTP/1.1\r\nHost: x\r\nContent-Length: 4000000\r\n\r\n')!
+		assert c.send('u'.repeat(4_000_000)), 'the upload was cut'
+		assert c.read_to(max_int, 3000) && !c.reset, 'upload: reset ${c.reset}'
+		assert c.head.bytestr().starts_with('HTTP/1.1 413'), c.head.bytestr()
+		c.close()
+	}
+	left := sc_wait_active(mut h, 0, 1000)
+	assert left == 0
 }
 
 // A connection whose wake fn has the drain wait for it, and that then closes, holds
 // it no longer: its client has all there is. .closed comes when the fd is closed.
+fn check_ends_the_drain_wait(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	mut h := sc_start(backend)!
+	mut c := sc_dial(h.port(), 'GET /up HTTP/1.1\r\nHost: x\r\nUpgrade: x\r\n\r\n')!
+	defer {
+		c.close()
+		h.stop()
+	}
+	c.read_to(sc_101.len, 3000)
+	fd := c.fd
+	t := spawn fn [fd] () {
+		time.sleep(200 * time.millisecond)
+		C.vanilla_send(fd, c'x', 1, 0)
+	}()
+	sw := time.new_stopwatch()
+	h.server_ref().drain(4000)
+	drained := sw.elapsed().milliseconds()
+	t.wait()
+	assert drained >= 150, 'the drain did not wait for the wake fn: ${drained} ms'
+	assert drained < 1500, 'the drain waited for the client: ${drained} ms'
+	assert c.read_to(max_int, 3000) && !c.reset && c.got == sc_101.len + sc_big_head.len + sc_body_len
+	assert sc_wait_active(mut h, 1, 1000) == 1
+	assert stdatomic.load_i64(&unsafe { sc }.closed) == 0
+	h.stop()
+	assert stdatomic.load_i64(&unsafe { sc }.closed) == 1
+}
+
+fn test_epoll_staged_close_late_bytes() ! {
+	$if linux {
+		check_late_bytes(.epoll)!
+	}
+}
+
+fn test_epoll_staged_close_ends_the_drain_wait() ! {
+	$if linux {
+		check_ends_the_drain_wait(.epoll)!
+	}
+}
+
+fn test_kqueue_staged_close_late_bytes() ! {
+	$if macos {
+		check_late_bytes(unsafe { server.IOBackend(0) })!
+	}
+}
+
 fn test_kqueue_staged_close_ends_the_drain_wait() ! {
 	$if macos {
-		$if tinyc {
-			return
-		}
-		mut h := sc_start()!
-		mut c := sc_dial(h.port(), 'GET /up HTTP/1.1\r\nHost: x\r\nUpgrade: x\r\n\r\n')!
-		defer {
-			c.close()
-			h.stop()
-		}
-		c.read_to(sc_101.len, 3000)
-		fd := c.fd
-		t := spawn fn [fd] () {
-			time.sleep(200 * time.millisecond)
-			C.vanilla_send(fd, c'x', 1, 0)
-		}()
-		sw := time.new_stopwatch()
-		h.server_ref().drain(4000)
-		drained := sw.elapsed().milliseconds()
-		t.wait()
-		assert drained >= 150, 'the drain did not wait for the wake fn: ${drained} ms'
-		assert drained < 1500, 'the drain waited for the client: ${drained} ms'
-		assert c.read_to(max_int, 3000) && !c.reset && c.got == sc_101.len + sc_big_head.len + sc_body_len
-		assert sc_wait_active(mut h, 1, 1000) == 1
-		assert stdatomic.load_i64(&unsafe { sc }.closed) == 0
-		h.stop()
-		assert stdatomic.load_i64(&unsafe { sc }.closed) == 1
+		check_ends_the_drain_wait(unsafe { server.IOBackend(0) })!
 	}
 }

@@ -1216,6 +1216,42 @@ fn test_epoll_takeover_close_backpressure() ! {
 	}
 }
 
+fn test_epoll_staged_close_late_bytes() ! {
+	$if linux {
+		check_staged_close_late_bytes(.epoll)!
+	}
+}
+
+fn test_epoll_staged_close_ends_at_the_limit() ! {
+	$if linux {
+		check_staged_close_ends_at_the_limit(.epoll)!
+	}
+}
+
+fn test_epoll_staged_close_is_no_work_in_progress() ! {
+	$if linux {
+		check_staged_close_is_no_work_in_progress(.epoll)!
+	}
+}
+
+fn test_epoll_shutdown_reads_what_a_staged_close_got() ! {
+	$if linux {
+		check_shutdown_reads_what_a_staged_close_got(.epoll)!
+	}
+}
+
+fn test_epoll_staged_close_of_a_client_that_goes_on() ! {
+	$if linux {
+		check_staged_close_of_a_client_that_goes_on(.epoll)!
+	}
+}
+
+fn test_epoll_a_deadline_closes_at_once() ! {
+	$if linux {
+		check_a_deadline_closes_at_once(.epoll)!
+	}
+}
+
 // --- io_uring ----------------------------------------------------------------------
 
 fn test_iouring_takeover_close_backpressure() ! {

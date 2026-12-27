@@ -24,20 +24,23 @@ import epoll
 import sync.stdatomic
 import time
 
-// The heap holds three kinds of timers, each a connection's own: the deadline
+// The heap holds four kinds of timers, each a connection's own: the deadline
 // of its park (timer_park), the wake_after timer of its subscription
-// (timer_wake, vanilla#230: its wake fn runs with .timeout), and the deadlines
-// of its watch_fd_stream waits (timer_wait, vanilla#141). A connection keeps
-// the index of each (ConnState.park_timer, wake_timer, StreamWait.timer).
+// (timer_wake, vanilla#230: its wake fn runs with .timeout), the deadlines
+// of its watch_fd_stream waits (timer_wait, vanilla#141), and the time that its
+// client has to close behind the server (timer_close, vanilla#272), which never
+// is with a park. A connection keeps the index of each (ConnState.park_timer, for
+// the first and the last, wake_timer, StreamWait.timer).
 const timer_park = u8(0)
 const timer_wake = u8(1)
 const timer_wait = u8(2)
+const timer_close = u8(3)
 
 // ParkTimer is one armed timer: when it is due, whose it is, and of which kind.
 struct ParkTimer {
 	at   u64 // monotonic ns
 	fd   int // the client connection; its ConnState index of this kind is this entry's slot
-	kind u8  // timer_park, timer_wake or timer_wait
+	kind u8  // timer_park, timer_wake, timer_wait or timer_close
 mut:
 	wait u16 // timer_wait: which one of ConnState.streams
 }
@@ -76,7 +79,8 @@ fn (mut st PlainState) push_timer(t ParkTimer) {
 	st.timer_up(st.timers.len - 1, t)
 }
 
-// cancel_park_timer drops cs's armed park deadline (unpark_conn).
+// cancel_park_timer drops cs's armed park deadline (unpark_conn), or the time of
+// its staged close (close_conn).
 @[inline]
 fn (mut st PlainState) cancel_park_timer(mut cs ConnState) {
 	i := cs.park_timer
@@ -145,7 +149,7 @@ fn (mut st PlainState) timer_down(start int, t ParkTimer) {
 @[direct_array_access; inline]
 fn (mut st PlainState) timer_set(i int, t ParkTimer) {
 	st.timers[i] = t
-	if t.kind == timer_park {
+	if t.kind == timer_park || t.kind == timer_close {
 		st.conns[t.fd].park_timer = i
 	} else if t.kind == timer_wake {
 		st.conns[t.fd].wake_timer = i
@@ -190,13 +194,15 @@ fn (st &PlainState) park_wait_ms() int {
 
 // fire_timers runs every timer due by the batch clock, earliest first: a park
 // times out (on_park_timeout), so does a stream's wait (on_wait_timeout), a
-// wake_after timer wakes its subscription with .timeout (deliver_wake).
+// wake_after timer wakes its subscription with .timeout (deliver_wake), and a
+// connection whose client did not close in time is closed (end_staged_close).
 // Whatever they re-arm is due later than st.now, so the loop ends. It ends
 // early once Server.shutdown() stopped the workers, as the batch of events
 // does: with many due at once, each slow, it would run long past the grace
 // (#452). What is left ends with the worker (end_worker).
 @[direct_array_access]
 fn fire_timers(h core.Handler, mut reactor Reactor, epoll_fd int, limits core.Limits, counter &core.Counter, active_conns &core.Counter, mut st PlainState, state voidptr, stop &core.Counter) {
+	mut budget := discard_last
 	for st.timers.len > 0 && st.timers[0].at <= st.now && stdatomic.load_i64(&stop.n) >= 0 {
 		fd := st.timers[0].fd
 		kind := st.timers[0].kind
@@ -212,6 +218,8 @@ fn fire_timers(h core.Handler, mut reactor Reactor, epoll_fd int, limits core.Li
 			st.timer_remove(0)
 			on_wait_timeout(mut reactor, epoll_fd, fd, i, limits, counter, active_conns, mut st,
 				state)
+		} else if kind == timer_close {
+			budget = end_staged_close(epoll_fd, fd, active_conns, mut st, mut cs, budget)
 		} else {
 			cs.wake_timer = -1
 			st.timer_remove(0)

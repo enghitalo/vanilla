@@ -529,28 +529,27 @@ fn notify_closed(mut reactor Reactor, epoll_fd int, mut st PlainState, state voi
 }
 
 // discard_while_closing reads and drops what a closing connection
-// (close_after_flush: its last bytes still going out) receives: nothing more
-// reaches its handler or ConnHandler, and unread bytes would turn the close
-// into a reset that can cut those last bytes off. Closes on error, and on EOF
-// once nothing is left to send: a peer that half-closed still reads (RFC 9112
-// §9.6), so with bytes owed handle_writable_plain sends them, then closes.
+// (close_after_flush: its last bytes still going out, or out, and its client's
+// end awaited, close_drained) receives: nothing more reaches its handler or
+// ConnHandler, and unread bytes would turn the close into a reset that can cut
+// those last bytes off. Closes on error, and on EOF once nothing is left to send:
+// a peer that half-closed still reads (RFC 9112 §9.6), so with bytes owed
+// handle_writable_plain sends them, then closes. One event drops discard_most
+// bytes: what is left is reported again, after the other connections' events.
 @[noinline]
 fn discard_while_closing(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
 	unsafe {
 		cs.read_buf.len = 0
 	}
-	for {
-		n := conn_recv(mut cs, fd, &u8(cs.read_buf.data), cs.read_buf.cap)
-		if n > 0 {
-			continue
-		}
-		if n < 0 && (C.errno == C.EAGAIN || C.errno == C.EWOULDBLOCK) {
-			return
-		}
-		if n == 0 && (cs.write_off < cs.write_buf.len || cs.file_remaining > 0) {
-			return
-		}
+	owes := cs.write_off < cs.write_buf.len || cs.file_remaining > 0
+	got := discard(fd, mut cs, discard_most)
+	if got == 2 {
+		epoll.mod_fd_in_epoll(epoll_fd, fd, if owes {
+			client_in() | u32(C.EPOLLOUT)
+		} else {
+			client_in()
+		})
+	} else if got < 0 || (got == 0 && !owes) {
 		close_conn(epoll_fd, fd, active_conns, mut st)
-		return
 	}
 }

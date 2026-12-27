@@ -539,7 +539,7 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 				}
 			}
 			if ev & (u32(C.EPOLLHUP) | u32(C.EPOLLERR)) != 0 {
-				close_client(mut reactor, epoll_fd, fd, active_conns, mut st) // tears any watch down first
+				on_hangup(mut reactor, epoll_fd, fd, ev, cs, active_conns, mut st)
 				continue
 			}
 			if ev & u32(C.EPOLLOUT) != 0 {
@@ -578,6 +578,20 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 		}
 	}
 	end_worker(mut reactor, epoll_fd, limits, counter, active_conns, mut st, state, on_worker_stop)
+}
+
+// on_hangup handles a client event that carries EPOLLHUP or EPOLLERR: the
+// connection failed, or both its sides have ended. In a staged close
+// (close_drained) the second is what it waits for, and what the client sent before
+// its end is read first: closed with that unread, the connection is reset.
+@[noinline]
+fn on_hangup(mut reactor Reactor, epoll_fd int, fd int, ev u32, known &ConnState, active_conns &core.Counter, mut st PlainState) {
+	mut cs := unsafe { known }
+	if unsafe { cs != nil } && cs.fin_sent && ev & u32(C.EPOLLERR) == 0 {
+		discard_while_closing(epoll_fd, fd, active_conns, mut st, mut cs)
+		return
+	}
+	close_client(mut reactor, epoll_fd, fd, active_conns, mut st) // tears any watch down first
 }
 
 // on_writable handles a client event that carries EPOLLOUT: the writable half
