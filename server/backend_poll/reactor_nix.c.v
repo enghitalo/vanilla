@@ -41,8 +41,9 @@ const pl_write_buf_cap = 16 * 1024
 // it: one that sends without a pause must not keep the worker from the others.
 const pl_discard_most = 64 * 1024
 // The same right before the socket is closed, when what is left unread resets the
-// connection. Only a client that sends without a pause gets there.
-const pl_discard_last = 8 * 1024 * 1024
+// connection: as much as a socket holds by default (Linux: tcp_rmem). Only a
+// client that sends without a pause has more.
+const pl_discard_last = 32 * 1024 * 1024
 
 // MSG_NOSIGNAL doesn't exist on the BSDs/macOS (SIGPIPE is suppressed per
 // socket via SO_NOSIGPIPE in socket.accept_client instead).
@@ -255,8 +256,7 @@ fn (mut w WorkerState) end_staged_closes(active_conns &core.Counter) {
 	for i < w.conns.len {
 		at := w.conns[i].close_at
 		if at != 0 && at <= now {
-			discard_input(mut w.conns[i], pl_discard_last)
-			w.close_conn_at(i, active_conns)
+			w.end_staged_close(i, active_conns)
 			continue // swap-remove: re-check index i
 		}
 		if at != 0 && (next == 0 || at < next) {
@@ -265,6 +265,14 @@ fn (mut w WorkerState) end_staged_closes(active_conns &core.Counter) {
 		i++
 	}
 	w.next_close = next
+}
+
+// end_staged_close closes a connection whose client did not end its side: its time
+// is up, or the worker ends. What has arrived is read first: unread, it would
+// reset the connection.
+fn (mut w WorkerState) end_staged_close(i int, active_conns &core.Counter) {
+	discard_input(mut w.conns[i], pl_discard_last)
+	w.close_conn_at(i, active_conns)
 }
 
 // discard_input reads and drops what a closing connection's client sent, up to
@@ -1043,9 +1051,10 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 	w.stop_accepting(mut listener)
 	for w.conns.len > 0 {
 		if w.conns.last().close_at != 0 {
-			discard_input(mut w.conns[w.conns.len - 1], pl_discard_last)
+			w.end_staged_close(w.conns.len - 1, active_conns)
+		} else {
+			w.close_conn_at(w.conns.len - 1, active_conns)
 		}
-		w.close_conn_at(w.conns.len - 1, active_conns)
 	}
 	if on_worker_stop != unsafe { nil } {
 		on_worker_stop(state)

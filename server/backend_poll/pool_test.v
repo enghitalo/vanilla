@@ -6,6 +6,7 @@ import socket
 
 fn C.socket(domain int, typ int, protocol int) int
 fn C.socketpair(domain int, typ int, protocol int, sv &i32) int
+fn C.dup(fd int) int
 fn C.setsockopt(fd int, level int, optname int, optval voidptr, optlen u32) int
 
 // A closed connection leaves the pool buffers of their first size, whatever it
@@ -83,6 +84,7 @@ fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 	assert cs.read_buf.cap == pl_read_buf_cap && cs.write_buf.cap == pl_write_buf_cap
 	mut b := u8(0)
 	assert C.vanilla_recv(client, &b, 1, 0) == 0 // the server's side ended
+	copy := C.dup(fd) // to look at what is left
 	pl_send_much(client, fd)
 	w.end_staged_closes(active)
 	assert w.conns.len == 1, 'closed before its time'
@@ -90,7 +92,8 @@ fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 	w.next_close = 1
 	w.end_staged_closes(active)
 	assert w.conns.len == 0 && w.closing == 0
-	assert C.vanilla_recv(client, &b, 1, 0) == 0, 'reset'
+	assert C.vanilla_recv(copy, &b, 1, 0) < 0, 'closed with bytes unread'
+	socket.close_socket(copy)
 	socket.close_socket(client)
 }
 
