@@ -1088,6 +1088,9 @@ fn (mut w WinWorker) serve(fd int, mut cs WinConn, got int) {
 			if n < 0 && win_would_block() {
 				break
 			}
+			if n == 0 && w.cut_upload(mut cs) {
+				break
+			}
 			if n <= 0 {
 				w.close_conn(fd, mut cs)
 				return
@@ -1687,6 +1690,28 @@ fn (mut w WinWorker) on_readable_parked(fd int, mut cs WinConn) {
 		return
 	}
 	w.arm_recv(fd, mut cs)
+}
+
+// cut_upload ends a connection whose client ended its side in the middle of a
+// streamed body. That request cannot complete: its held answer is dropped, with
+// the file region it may have handed off (an earlier one was out, or in write_buf,
+// before the upload was answered: start_body_drain). The answers before it are
+// still owed (RFC 9112 §9.6, vanilla#538). Returns false when they are out: nothing
+// is left to wait for.
+@[noinline]
+fn (mut w WinWorker) cut_upload(mut cs WinConn) bool {
+	if cs.write_off >= cs.drain_off {
+		return false
+	}
+	unsafe {
+		cs.write_buf.len = cs.drain_off
+	}
+	cs.file_fd = -1
+	cs.file_remaining = 0
+	cs.body_drain = 0
+	w.begin_close(mut cs)
+	cs.eof = true
+	return true
 }
 
 // discard_while_closing reads and drops what a closing connection receives,
