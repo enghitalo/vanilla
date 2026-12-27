@@ -1102,10 +1102,14 @@ fn qt_send_much(client int, fd int, taken int) int {
 		sent += n
 	}
 	mut waiting := u32(0)
-	for int(waiting) < sent - taken {
+	for _ in 0 .. 5000 {
 		assert C.ioctlsocket(fd, int(C.FIONREAD), &waiting) == 0
+		if int(waiting) >= sent - taken {
+			return sent
+		}
 		C.Sleep(1)
 	}
+	assert false, '${waiting} of ${sent} bytes have arrived'
 	return sent
 }
 
@@ -1160,6 +1164,7 @@ fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 	mut b := u8(0)
 	assert C.vanilla_recv(client, &b, 1, 0) == 0 // the server's side ended
 	copy := C.dup(fd) // to look at what is left
+	assert copy >= 0
 	qt_send_much(client, fd, 0)
 	w.now = w.timers[0].at - 1
 	w.fire_timers()
@@ -1187,6 +1192,7 @@ fn test_a_staged_close_reads_behind_a_real_receive() {
 	cs.close_after_flush = true
 	w.staged_close(fd, mut cs)
 	copy := C.dup(fd) // to look at what is left
+	assert copy >= 0
 	qt_send_much(client, fd, cs.read_buf.cap)
 	w.now = w.timers[0].at
 	w.fire_timers()
