@@ -401,3 +401,28 @@ fn test_a_wake_fn_that_keeps_its_connections_park() {
 	}
 	iocp.close_handle(w.port)
 }
+
+// An HTTP request that waits, on a connection that asked for .flushed and was not
+// taken over (its handler queued a takeover and then parked): it has no parts to send.
+// Its client has ended its side, and the flush does not end the wait: the request is
+// still answered.
+fn test_a_flush_does_not_end_the_wait_of_an_http_request() {
+	mut w := pw_worker()
+	w.life = &core.Counter{}
+	pw_reset(.done)
+	fd, peer, mut cs := pw_conn(mut w, pw_watches_two)
+	cs.takeover = unsafe { nil }
+	p_r, p_w := pw_pipe()
+	pw_park(mut w, fd, mut cs, p_r, false)
+	cs.eof = true
+	cs.flush_asked = true
+	w.queue_flushed(fd, mut cs)
+	w.notify_flushed()
+	assert w.flush_q.len == 0 && !cs.flush_asked
+	assert w.is_conn(fd) && cs.awaiting_fd == p_r && pw_slot(w, p_r).client_fd == fd, 'the wait was ended'
+	assert w.inflight.n == 1 && w.active.n == 5
+	for f in [fd, peer, p_r, p_w] {
+		C.close(f)
+	}
+	iocp.close_handle(w.port)
+}

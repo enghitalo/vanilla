@@ -1816,7 +1816,7 @@ fn check_parked_takeover_fin_sends_what_is_owed(backend server.IOBackend, one_ev
 		time.sleep(50 * time.millisecond) // parked
 		C.shutdown(a.fd, C.SHUT_WR)
 	}
-	time.sleep(50 * time.millisecond)
+	time.sleep(300 * time.millisecond) // the FIN has ended the park
 	c := unsafe { cp }
 	one := u8(1)
 	wrote := C.vanilla_write(int(stdatomic.load_i64(&c.park_w)), &one, 1)
@@ -2586,6 +2586,46 @@ fn check_push_flushed_goes_on_after_a_park(backend server.IOBackend, late bool, 
 	assert cp_until(&c.closed, 1, 5000) == 1
 	assert stdatomic.load_i64(&c.flushes) == pieces - 1
 	assert stdatomic.load_i64(&c.park_runs) == if released { 1 } else { 0 }
+}
+
+// The same with two parts, which are out before the worker has read the frames behind
+// that request, and the FIN behind those: the wait still ends with the last part.
+fn check_push_flushed_ends_a_park_before_the_fin_is_read(backend server.IOBackend) ! {
+	$if tinyc {
+		return
+	}
+	cp_reset()
+	defer {
+		cp_close_park()
+	}
+	mut h := vtest.start(server.ServerConfig{
+		...cp_config(backend, 1, 0, 0)
+		limits: server.Limits{
+			max_connections:   4096
+			max_request_bytes: 64 * 1024
+		}
+	})!
+	defer {
+		h.stop()
+	}
+	mut a, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		a.close()
+	}
+	mut other, _, _ := cp_sub(h.port(), '/sub')!
+	defer {
+		other.close()
+	}
+	other.send('stall 100\n')! // it all reaches the worker as one
+	time.sleep(20 * time.millisecond)
+	a.send('big 2\npark\n' + 'ping\n'.repeat(20_000))!
+	C.shutdown(a.fd, C.SHUT_WR)
+	assert a.take(2 * cp_piece_len, 20_000), 'cut after ${a.acc.len} bytes'
+	assert a.eof(5000), 'the connection did not close'
+	assert a.acc.len == 2 * cp_piece_len
+	c := unsafe { cp }
+	assert cp_until(&c.closed, 1, 5000) == 1
+	assert stdatomic.load_i64(&c.park_runs) == 0, 'the continuation of a closed park ran'
 }
 
 // A client that leaves while its .flushed is due: .closed comes, and no .flushed
@@ -3794,6 +3834,31 @@ fn test_iocp_push_flushed_goes_on_after_a_fin() ! {
 		for late in [false, true] {
 			check_push_flushed_goes_on_after_a_fin(.iocp, late)!
 		}
+	}
+}
+
+fn test_iocp_push_flushed_goes_on_after_a_park() ! {
+	$if windows {
+		for late in [false, true] {
+			check_push_flushed_goes_on_after_a_park(.iocp, late, true, 2)!
+			check_push_flushed_goes_on_after_a_park(.iocp, late, true, 20_000)!
+			check_push_flushed_goes_on_after_a_park(.iocp, late, false, 0)!
+			check_push_flushed_goes_on_after_a_park(.iocp, late, false, 20_000)!
+		}
+		check_push_flushed_ends_a_park_before_the_fin_is_read(.iocp)!
+	}
+}
+
+fn test_iocp_parked_takeover_fin_sends_what_is_owed() ! {
+	$if windows {
+		check_parked_takeover_fin_sends_what_is_owed(.iocp, false)!
+		check_parked_takeover_fin_sends_what_is_owed(.iocp, true)!
+	}
+}
+
+fn test_iocp_parked_takeover_fin_with_frames_unread() ! {
+	$if windows {
+		check_parked_takeover_fin_with_frames_unread(.iocp)!
 	}
 }
 

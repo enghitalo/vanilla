@@ -42,6 +42,7 @@ fn C.vanilla_iocp_thread_init()
 fn C.GetCurrentThread() voidptr
 fn C.SetThreadAffinityMask(thread voidptr, mask u64) u64
 fn C.WSARecv(s u64, lp_buffers &C.WSABUF, dw_buffer_count u32, lp_number_of_bytes_recvd &u32, lp_flags &u32, lp_overlapped &C.OVERLAPPED, lp_completion_routine voidptr) int
+fn C.WSAIoctl(s u64, dw_io_control_code u32, lpv_in_buffer voidptr, cb_in_buffer u32, lpv_out_buffer voidptr, cb_out_buffer u32, lpcb_bytes_returned &u32, lp_overlapped &C.OVERLAPPED, lp_completion_routine voidptr) int
 
 // Completion is one entry taken off a port: the layout of Win32's
 // OVERLAPPED_ENTRY.
@@ -58,6 +59,8 @@ const wait_timeout = 258 // WAIT_TIMEOUT: nothing completed in time
 // queued successfully and will complete through the port — the NON-error
 // "error" most of them get.
 const wsa_io_pending = 997
+const sio_tcp_info = u32(0xd8000027) // SIO_TCP_INFO: the state of a TCP connection
+const tcp_close_wait = u32(7) // TCPSTATE_CLOSE_WAIT: the peer has ended its side, this one has not
 
 // INVALID_HANDLE_VALUE spelled as a typed V constant — current V types the
 // bare `C.INVALID_HANDLE_VALUE` ident as `int`, which no longer coerces to
@@ -131,6 +134,19 @@ pub fn post_recv(socket_fd int, buf voidptr, length int, overlapped &C.OVERLAPPE
 		return 1
 	}
 	return if C.WSAGetLastError() == wsa_io_pending { 0 } else { -1 }
+}
+
+// peer_ended reports whether the peer of a TCP connection has ended its side, also
+// behind bytes that nobody has read yet, where a receive does not tell of it. False
+// where the system does not say (a unix socket, an old Windows, Wine). Not with
+// WSAPoll(): one from the worker's thread disturbed the AFD poll that waited for room
+// on the same socket, which then reported an end it had not been asked for.
+pub fn peer_ended(socket_fd int) bool {
+	version := u32(0) // TCP_INFO_v0: 88 bytes, the state first
+	mut info := [11]u64{}
+	mut size := u32(0)
+	return C.WSAIoctl(u64(socket_fd), sio_tcp_info, &version, sizeof(u32), &info[0], sizeof(info),
+		&size, unsafe { nil }, unsafe { nil }) == 0 && u32(info[0]) == tcp_close_wait
 }
 
 // cancel asks the kernel to give up one operation on `handle` (nil: every

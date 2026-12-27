@@ -1636,13 +1636,19 @@ fn (mut w WinWorker) on_writable(fd int, mut cs WinConn, failed bool) {
 //     with the request, it is a client that has asked all it wants, and still
 //     reads its answer;
 //   • the end of the stream behind buffered bytes: keep them, they are served
-//     once the park ends, then the connection closes. A taken-over connection
-//     closes at once instead, and the frames before the FIN are dropped
-//     unprocessed: a bare FIN is a peer that is gone, whose last frames nobody
-//     could answer (the epoll worker's rule, read_while_parked);
-//   • either close is close_conn, at once: output the connection still owed
-//     (a response or an answer not yet sent, the rest of a file region) is
-//     cut, not flushed first. The same on the epoll worker.
+//     once the park ends, then the connection closes. The first close is
+//     close_conn, at once: output the connection still owed (a response not yet
+//     sent, the rest of a file region) is cut, not flushed first. The same on
+//     the epoll worker;
+//   • the end of the stream on a taken-over connection: the frames before it
+//     are dropped unprocessed, since a bare FIN is a peer that is gone, whose
+//     last frames nobody could answer. What it still owes goes out, then it
+//     closes. One with more to send in parts (wake_on_flush) stays for that,
+//     with its park and those frames (takeover_eof, vanilla#536);
+//   • a buffer as large as a request may be: the rest waits in the socket
+//     until the park ends, and no receive tells of the client meanwhile
+//     (arm_recv). One that sends in parts is asked about after the last of
+//     them (notify_flushed).
 @[direct_array_access]
 fn (mut w WinWorker) on_readable_parked(fd int, mut cs WinConn) {
 	if cs.awaiting_fd == fd && !w.watches[win_slot(fd)].writable {
@@ -1682,7 +1688,13 @@ fn (mut w WinWorker) on_readable_parked(fd int, mut cs WinConn) {
 		if n > 0 {
 			break // the socket is empty
 		}
-		if (cs.read_buf.len == 0 && !cs.recv_at_once) || cs.takeover != unsafe { nil } {
+		if cs.takeover != unsafe { nil } {
+			if w.takeover_eof(fd, mut cs) {
+				w.end_burst(fd, mut cs)
+			}
+			return
+		}
+		if cs.read_buf.len == 0 && !cs.recv_at_once {
 			w.close_conn(fd, mut cs)
 			return
 		}
@@ -2166,11 +2178,12 @@ fn (mut w WinWorker) resume(fd int, mut cs WinConn, ext_fd int, ready_err bool) 
 // (file_first), now that it is over, and has the connection read on.
 fn (mut w WinWorker) go_on(fd int, mut cs WinConn) {
 	if w.dispatch(fd, mut cs) && cs.awaiting_fd < 0 && !cs.held && !cs.close_after_flush {
-		if cs.eof {
+		if cs.eof && !cs.flush_asked {
 			// The peer half-closed during the park: everything it sent is
-			// answered now, and nothing more can come.
+			// answered now, and nothing more can come. With parts to send
+			// (takeover_eof) the connection stays for them.
 			w.begin_close(mut cs)
-		} else if cs.tls != win_tls_plain {
+		} else if !cs.eof && cs.tls != win_tls_plain {
 			// No notice comes for what the session took in before the wait
 			// (tls_windows.c.v), so ask it now.
 			w.serve(fd, mut cs, -1)
