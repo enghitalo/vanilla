@@ -43,6 +43,7 @@ fn C.vtls_enable_ktls(sess voidptr, fd int) int
 fn C.vtls_ktls_active(sess voidptr) int
 fn C.vtls_ktls_failed(sess voidptr) int
 fn C.vtls_ktls_abort(sess voidptr)
+fn C.vtls_close_write(sess voidptr) int
 fn C.vtls_set_ktls(ctx voidptr, enabled int)
 fn C.vtls_set_ktls_rx_no_pad(ctx voidptr, enabled int)
 fn C.vtls_set_session_tickets(ctx voidptr, n int) int
@@ -381,10 +382,22 @@ pub fn (s &Session) alpn() string {
 	return unsafe { cstring_to_vstring(p) }
 }
 
+// close_write ends this side of the session: it sends a close_notify alert, on a
+// userspace session or a kTLS one, which tells the peer that nothing it got was cut
+// off (RFC 8446 §6.1). Returns 0 once it is out, `want_write` while the socket has no
+// room for it (call again on the next writable edge), `closed` on a fatal error. Call
+// it once everything that was written is sent, before the FIN (`shutdown(SHUT_WR)`),
+// and write nothing after it. On kTLS a close without it can lose the end of what
+// send(2) reported as taken (vanilla#556).
+pub fn (s &Session) close_write() int {
+	return C.vtls_close_write(s.sess)
+}
+
 // free ends the session and releases its memory. On a userspace session it
 // first sends a close_notify alert (best effort: the socket is non-blocking),
-// unless reset(-1) detached it; never on kTLS, where the kernel owns the
-// record framing. It does not close the fd: close it after. Call it once.
+// unless close_write did or reset(-1) detached it; never on kTLS, where the
+// kernel owns the record framing. It does not close the fd: close it after. Call
+// it once.
 pub fn (s &Session) free() {
 	C.vtls_session_free(s.sess)
 }

@@ -75,6 +75,8 @@ const char *vtls_get_alpn(void *sess);
 
 // Create a session bound to an already-accepted, non-blocking fd. NULL on error.
 void *vtls_session_new(vtls_ctx *ctx, int fd);
+// Release the session. A userspace one sends its close_notify first, best effort,
+// unless vtls_close_write sent it.
 void vtls_session_free(void *sess);
 
 // Return codes. read/write return byte counts >= 0 on success, so the "blocked"
@@ -182,6 +184,15 @@ int vtls_ktls_failed(void *sess);
 // MSG_MORE send left open, so the bytes already in it are not lost. No-op on
 // a userspace session.
 void vtls_ktls_abort(void *sess);
+
+// End this side of the session: send a close_notify, on a userspace session or a
+// kTLS one. VTLS_OK once it is out; VTLS_WANT_WRITE while the socket has no room for
+// it (call again when it is writable); VTLS_ERROR. Call it once everything that was
+// written is sent, before shutdown(SHUT_WR), and write nothing after it.
+// On kTLS it is also what makes sure of the last data: send(2) can report bytes as
+// taken while part of their record is still outside the TCP send buffer, and a
+// close or a shutdown would lose that part (vanilla#556).
+int vtls_close_write(void *sess);
 
 // Allow (1, the default) or forbid (0) kTLS for sessions created from now on.
 // Each session copies the setting at vtls_session_new; with 0 its

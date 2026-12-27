@@ -613,7 +613,7 @@ pub const max_pending_write_bytes = 8 * 1024 * 1024
 // Server.shutdown() closes it. One that a read, write or idle timeout ends is
 // closed at once.
 // Fixed, not a Limits field, and in force without any. io_uring closes at once
-// instead, and so does epoll over HTTPS (vanilla#272).
+// instead (vanilla#272).
 pub const staged_close_ms = 5000
 
 // idle_ms resolves the keep-alive idle budget: idle_timeout_ms when > 0,

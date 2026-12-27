@@ -193,8 +193,7 @@ Always set `read_timeout_ms` and `write_timeout_ms` with `max_connections`.
 Without them, peers that never send, or never read, keep their slots forever
 (field-by-field rules: [server/README.md](../server/README.md#request-limits-serverconfiglimits)).
 A connection that the server closes keeps its slot until its client closes too,
-5 s at most (`core.staged_close_ms`: every worker but io_uring's, and epoll's
-over HTTPS).
+5 s at most (`core.staged_close_ms`: every worker but io_uring's).
 
 **io_uring per-worker cap.** Each io_uring worker has a fixed table of 32768
 connection slots (`io_uring.max_conn_per_worker`). A connection accepted on a

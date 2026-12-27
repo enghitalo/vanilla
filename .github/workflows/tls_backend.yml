@@ -40,6 +40,7 @@ on:
       - 'tests/tls_workers_test.v'
       - 'tests/tls_static_test.v'
       - 'tests/tls_async_test.v'
+      - 'tests/tls_staged_close_test.v'
       - 'examples/https_upstream/**'
       - 'examples/https/**'
       - 'http2/**'
@@ -62,6 +63,7 @@ on:
       - 'tests/tls_workers_test.v'
       - 'tests/tls_static_test.v'
       - 'tests/tls_async_test.v'
+      - 'tests/tls_staged_close_test.v'
       - 'examples/https_upstream/**'
       - 'examples/https/**'
       - 'http2/**'
@@ -279,6 +281,14 @@ jobs:
           VANILLA_NO_IOURING: '1'
         run: |
           v -cc gcc -no-parallel -d vanilla_tls test tests/tls_async_test.v
+      # What the server does behind its last response (#272): close_notify, the
+      # FIN, then the client's end, a limit, or shutdown().
+      - name: TLS staged close e2e
+        shell: bash
+        env:
+          VANILLA_NO_IOURING: '1'
+        run: |
+          v -cc gcc -no-parallel -d vanilla_tls test tests/tls_staged_close_test.v
       # The pooled HTTPS client (http1_1/upstream, #229) through
       # examples/https_upstream's edge, against its fake upstream (a V
       # program the test builds, serving TLS with the test CA): response
@@ -340,6 +350,12 @@ jobs:
           VANILLA_NO_IOURING: '1'
         run: |
           v -cc gcc -no-parallel -d vanilla_tls test tests/tls_async_test.v
+      - name: TLS staged close e2e over kTLS
+        shell: bash
+        env:
+          VANILLA_NO_IOURING: '1'
+        run: |
+          v -cc gcc -no-parallel -d vanilla_tls test tests/tls_staged_close_test.v
       # HTTP/2 over TLS again (the binary and h2spec of that step above), now
       # that connections move to kTLS.
       - name: HTTP/2 over kTLS e2e and h2spec

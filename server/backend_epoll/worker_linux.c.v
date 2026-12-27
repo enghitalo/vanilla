@@ -588,6 +588,7 @@ fn process_events_plain(worker_id int, epoll_fd int, handler core.Handler, make_
 fn on_hangup(mut reactor Reactor, epoll_fd int, fd int, ev u32, known &ConnState, active_conns &core.Counter, mut st PlainState) {
 	mut cs := unsafe { known }
 	if unsafe { cs != nil } && cs.fin_sent && ev & u32(C.EPOLLERR) == 0 {
+		cs.fin = true
 		discard_while_closing(epoll_fd, fd, active_conns, mut st, mut cs)
 		return
 	}

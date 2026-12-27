@@ -261,7 +261,10 @@ mut:
 	// session (zero for a plain connection, and until a TLS connection's
 	// first event).
 	tls_pend int
-	sess     tls.Session
+	// tls_ending: a closing TLS connection sent its last byte, and the end of its
+	// session waits for room in the socket (tls_end).
+	tls_ending bool
+	sess       tls.Session
 }
 
 // PlainState is the per-worker connection table. `parked` counts armed
@@ -695,7 +698,7 @@ fn count_response(mut st PlainState, mut cs ConnState) {
 		cs.resp_seen = cs.write_buf.len
 		cs.resp_end = cs.write_buf.len
 	}
-	waits := cs.write_off < cs.resp_end || cs.file_remaining > 0
+	waits := cs.write_off < cs.resp_end || cs.file_remaining > 0 || cs.tls_ending
 	if waits != cs.write_counted {
 		cs.write_counted = waits
 		stdatomic.add_i64(&st.inflight.n, if waits { i64(1) } else { i64(-1) })
@@ -945,6 +948,10 @@ fn flush_batch(epoll_fd int, fd int, limits core.Limits, active_conns &core.Coun
 	cs.http_end = 0
 	end_write_wait(mut st, mut cs)
 	if cs.close_after_flush {
+		if cs.tls != tls_plain && !tls_end(mut cs) {
+			park_write(epoll_fd, fd, limits, mut st, mut cs)
+			return true // parked, still alive
+		}
 		close_drained(epoll_fd, fd, active_conns, mut st, mut cs)
 		return false
 	}
@@ -986,21 +993,19 @@ fn flush_then_close(epoll_fd int, fd int, limits core.Limits, active_conns &core
 // client's end (discard_while_closing), for core.staged_close_ms at most
 // (end_staged_close), whatever comes. Nothing is in progress any more. After the
 // client's end nothing can follow: closed at once.
-// Over TLS it is not staged yet: a close_notify has to go out before the FIN.
+// Over TLS the close_notify is out (tls_end), and the session's memory goes back
+// here (tls_close).
 @[noinline]
 fn close_drained(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
 	if cs.tls != tls_plain {
-		for C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), C.MSG_DONTWAIT) > 0 {
-		}
-		close_conn(epoll_fd, fd, active_conns, mut st)
-		return
+		tls_close(mut cs)
 	}
+	cs.fin_sent = true
 	got := discard(fd, mut cs, discard_most)
 	if got <= 0 || C.shutdown(fd, C.SHUT_WR) != 0 {
 		close_conn(epoll_fd, fd, active_conns, mut st)
 		return
 	}
-	cs.fin_sent = true
 	if cs.awaiting_fd >= 0 {
 		// A wake fn or a wait closed it while it was parked. What it waited for is
 		// not needed any more, and this gives the socket its registration back if
@@ -1226,7 +1231,7 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 		// handle_readable_plain sends everything once the body completes.
 		return true
 	}
-	if cs.write_off >= cs.write_buf.len && cs.file_remaining <= 0 {
+	if cs.write_off >= cs.write_buf.len && cs.file_remaining <= 0 && !cs.tls_ending {
 		// Spurious wake — nothing parked; stop watching writability.
 		epoll.mod_fd_in_epoll(epoll_fd, fd, client_in())
 		return true
@@ -1269,6 +1274,10 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 			}
 		}
 		break
+	}
+	if cs.close_after_flush && cs.tls != tls_plain && !tls_end(mut cs) {
+		count_response(mut st, mut cs)
+		return true // still parked: the end of its session waits
 	}
 	cs.write_buf.clear()
 	cs.write_off = 0
@@ -1417,6 +1426,7 @@ fn close_conn(epoll_fd int, fd int, active_conns &core.Counter, mut st PlainStat
 			cs.eof = false
 			cs.stranded = false
 			cs.tls_pend = 0
+			cs.tls_ending = false
 			st.conns[fd] = unsafe { nil }
 			st.free_conns << cs
 		}

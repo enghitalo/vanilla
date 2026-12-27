@@ -4,8 +4,8 @@
 // server's close_notify goes out before it ends its side, so the client reads the
 // whole response and a clean end of the TLS session, whatever it sends meanwhile.
 //
-// Every check takes the backend; kqueue and IOCP have it. epoll still closes an
-// HTTPS connection at once: its PR turns these on.
+// Every check takes the backend; kqueue, IOCP and epoll have it. On Linux they run
+// over userspace Mbed TLS and, when the kernel has kTLS, over that as well.
 //
 // Only runs with `-d vanilla_tls` (see tls_timeouts_test.v, also for why the
 // client is net.openssl and not net.mbedtls):
@@ -39,6 +39,7 @@ const ts_big_len = 1024 * 1024
 const ts_big_head = 'HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n'
 const ts_big_sndbuf = 2 * 1024 * 1024
 const ts_ok_close = 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok'
+const ts_until_close_head = 'HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n' // no length: the end is the close
 const ts_second = 'HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond'
 const ts_req = 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const ts_big_req = 'GET /big HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
@@ -47,6 +48,21 @@ const ts_second_req = 'GET /second HTTP/1.1\r\nHost: x\r\n\r\n'.bytes()
 const ts_backstop = time.Duration(10 * time.second)
 
 fn ts_handler(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut event_loop core.EventLoop) core.Step {
+	if req.len > 6 && req[5] == `n` { // GET /n<length>
+		mut n := 0
+		for i := 6; req[i] != ` `; i++ {
+			n = n * 10 + int(req[i] - `0`)
+		}
+		sndbuf := 64 * 1024
+		C.setsockopt(client_fd, C.SOL_SOCKET, C.SO_SNDBUF, &sndbuf, 4)
+		core.append_str(mut res, ts_until_close_head)
+		at := res.len
+		unsafe {
+			res.grow_len(n)
+			vmemset(&res[at], `x`, n)
+		}
+		return .close
+	}
 	if req.len > 6 && req[5] == `s` { // GET /second
 		core.append_str(mut res, ts_second)
 		return .done
@@ -66,12 +82,14 @@ fn ts_handler(req []u8, mut res []u8, client_fd int, worker_state voidptr, mut e
 	return .close
 }
 
-fn ts_start(backend server.IOBackend) !&vtest.Harness {
+fn ts_start(backend server.IOBackend, ktls bool) !&vtest.Harness {
 	os.signal_ignore(.pipe) // see tt_start in tls_timeouts_test.v
+	mut cfg := tls.new_self_signed()!
+	cfg.set_ktls(ktls)
 	return vtest.start(server.ServerConfig{
 		io_multiplexing: backend
 		workers:         1
-		tls_config:      tls.new_self_signed()!
+		tls_config:      cfg
 		handler:         ts_handler
 	})
 }
@@ -164,8 +182,8 @@ fn ts_conns_until(mut h vtest.Harness, n i64, ms int) bool {
 // What the client sends after the server's last byte costs it neither the part of
 // the response it has not read nor the end of the session. The answers to another
 // connection of the one worker show that the close ran before that.
-fn check_tls_staged_close_late_bytes(backend server.IOBackend) ! {
-	mut h := ts_start(backend)!
+fn check_tls_staged_close_late_bytes(backend server.IOBackend, ktls bool) ! {
+	mut h := ts_start(backend, ktls)!
 	defer {
 		h.stop()
 	}
@@ -192,9 +210,37 @@ fn check_tls_staged_close_late_bytes(backend server.IOBackend) ! {
 	}
 }
 
+// The response ends where the sockets are full, or nearly, for some of these lengths,
+// and the client reads only once the worker has done what it could. There may be no
+// room for the close_notify then (vanilla#548), and on kTLS not even for the last
+// record, which send(2) reported as taken (vanilla#556). Both arrive all the same.
+fn check_tls_staged_close_sends_the_end(backend server.IOBackend, ktls bool) ! {
+	mut h := ts_start(backend, ktls)!
+	defer {
+		h.stop()
+	}
+	mut other := ts_dial(h.port())!
+	defer {
+		other.close()
+	}
+	for n := 100_000; n < 600_000; n += 4099 {
+		mut c := ts_dial(h.port())!
+		c.write('GET /n${n} HTTP/1.1\r\nHost: x\r\n\r\n'.bytes())!
+		for _ in 0 .. 2 {
+			other.write(ts_second_req)!
+			assert other.read(ts_second.len) == ts_second.len
+		}
+		got := c.read(max_int)
+		assert got == ts_until_close_head.len + n, '${backend}, ktls ${ktls}: ${got} bytes of a response of ${n}'
+		assert c.ended_cleanly(), '${backend}, ktls ${ktls}: no close_notify after ${n} bytes'
+		assert c.fin_came(), '${backend}, ktls ${ktls}: no FIN after ${n} bytes'
+		c.close()
+	}
+}
+
 // A client that sees the end and keeps its socket open is cut at the limit.
-fn check_tls_staged_close_ends_at_the_limit(backend server.IOBackend) ! {
-	mut h := ts_start(backend)!
+fn check_tls_staged_close_ends_at_the_limit(backend server.IOBackend, ktls bool) ! {
+	mut h := ts_start(backend, ktls)!
 	defer {
 		h.stop()
 	}
@@ -215,8 +261,8 @@ fn check_tls_staged_close_ends_at_the_limit(backend server.IOBackend) ! {
 
 // A client that closes is gone at once. Neither drain() nor shutdown() waits for one
 // that does not.
-fn check_tls_staged_close_is_no_work_in_progress(backend server.IOBackend) ! {
-	mut h := ts_start(backend)!
+fn check_tls_staged_close_is_no_work_in_progress(backend server.IOBackend, ktls bool) ! {
+	mut h := ts_start(backend, ktls)!
 	defer {
 		h.stop()
 	}
@@ -249,7 +295,7 @@ fn check_tls_staged_close_is_no_work_in_progress(backend server.IOBackend) ! {
 fn test_kqueue_tls_staged_close_late_bytes() ! {
 	$if macos {
 		$if vanilla_tls ? {
-			check_tls_staged_close_late_bytes(unsafe { server.IOBackend(0) })!
+			check_tls_staged_close_late_bytes(unsafe { server.IOBackend(0) }, false)!
 		}
 	}
 }
@@ -257,7 +303,7 @@ fn test_kqueue_tls_staged_close_late_bytes() ! {
 fn test_kqueue_tls_staged_close_ends_at_the_limit() ! {
 	$if macos {
 		$if vanilla_tls ? {
-			check_tls_staged_close_ends_at_the_limit(unsafe { server.IOBackend(0) })!
+			check_tls_staged_close_ends_at_the_limit(unsafe { server.IOBackend(0) }, false)!
 		}
 	}
 }
@@ -265,7 +311,7 @@ fn test_kqueue_tls_staged_close_ends_at_the_limit() ! {
 fn test_kqueue_tls_staged_close_is_no_work_in_progress() ! {
 	$if macos {
 		$if vanilla_tls ? {
-			check_tls_staged_close_is_no_work_in_progress(unsafe { server.IOBackend(0) })!
+			check_tls_staged_close_is_no_work_in_progress(unsafe { server.IOBackend(0) }, false)!
 		}
 	}
 }
@@ -275,7 +321,7 @@ fn test_kqueue_tls_staged_close_is_no_work_in_progress() ! {
 fn test_iocp_tls_staged_close_late_bytes() ! {
 	$if windows {
 		$if vanilla_tls ? {
-			check_tls_staged_close_late_bytes(.iocp)!
+			check_tls_staged_close_late_bytes(.iocp, false)!
 		}
 	}
 }
@@ -283,7 +329,7 @@ fn test_iocp_tls_staged_close_late_bytes() ! {
 fn test_iocp_tls_staged_close_ends_at_the_limit() ! {
 	$if windows {
 		$if vanilla_tls ? {
-			check_tls_staged_close_ends_at_the_limit(.iocp)!
+			check_tls_staged_close_ends_at_the_limit(.iocp, false)!
 		}
 	}
 }
@@ -291,7 +337,89 @@ fn test_iocp_tls_staged_close_ends_at_the_limit() ! {
 fn test_iocp_tls_staged_close_is_no_work_in_progress() ! {
 	$if windows {
 		$if vanilla_tls ? {
-			check_tls_staged_close_is_no_work_in_progress(.iocp)!
+			check_tls_staged_close_is_no_work_in_progress(.iocp, false)!
+		}
+	}
+}
+
+// --- epoll (Linux) -----------------------------------------------------------
+
+fn test_epoll_tls_staged_close_late_bytes() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_staged_close_late_bytes(.epoll, false)!
+		}
+	}
+}
+
+fn test_epoll_ktls_staged_close_late_bytes() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			if !os.exists('/proc/net/tls_stat') {
+				eprintln('skipped: no kTLS in this kernel (modprobe tls)')
+				return
+			}
+			check_tls_staged_close_late_bytes(.epoll, true)!
+		}
+	}
+}
+
+fn test_epoll_tls_staged_close_sends_the_end() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_staged_close_sends_the_end(.epoll, false)!
+		}
+	}
+}
+
+fn test_epoll_ktls_staged_close_sends_the_end() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			if !os.exists('/proc/net/tls_stat') {
+				eprintln('skipped: no kTLS in this kernel (modprobe tls)')
+				return
+			}
+			check_tls_staged_close_sends_the_end(.epoll, true)!
+		}
+	}
+}
+
+fn test_epoll_tls_staged_close_ends_at_the_limit() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_staged_close_ends_at_the_limit(.epoll, false)!
+		}
+	}
+}
+
+fn test_epoll_ktls_staged_close_ends_at_the_limit() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			if !os.exists('/proc/net/tls_stat') {
+				eprintln('skipped: no kTLS in this kernel (modprobe tls)')
+				return
+			}
+			check_tls_staged_close_ends_at_the_limit(.epoll, true)!
+		}
+	}
+}
+
+fn test_epoll_tls_staged_close_is_no_work_in_progress() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			check_tls_staged_close_is_no_work_in_progress(.epoll, false)!
+		}
+	}
+}
+
+fn test_epoll_ktls_staged_close_is_no_work_in_progress() ! {
+	$if linux {
+		$if vanilla_tls ? {
+			if !os.exists('/proc/net/tls_stat') {
+				eprintln('skipped: no kTLS in this kernel (modprobe tls)')
+				return
+			}
+			check_tls_staged_close_is_no_work_in_progress(.epoll, true)!
 		}
 	}
 }

@@ -541,7 +541,7 @@ fn discard_while_closing(epoll_fd int, fd int, active_conns &core.Counter, mut s
 	unsafe {
 		cs.read_buf.len = 0
 	}
-	owes := cs.write_off < cs.write_buf.len || cs.file_remaining > 0
+	owes := cs.write_off < cs.write_buf.len || cs.file_remaining > 0 || cs.tls_ending
 	got := discard(fd, mut cs, discard_most)
 	if got == 2 {
 		epoll.mod_fd_in_epoll(epoll_fd, fd, if owes {

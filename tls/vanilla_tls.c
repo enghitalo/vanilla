@@ -54,6 +54,7 @@
 #define VTLS_ERESET() (errno == EPIPE || errno == ECONNRESET)
 #endif
 #if defined(VTLS_KTLS)
+#include <poll.h>
 #ifndef SOL_TLS
 #define SOL_TLS 282
 #endif
@@ -156,6 +157,7 @@ typedef struct {
     int bio_want;    // the receive callback answered WANT_READ in this Mbed TLS call
     int peer_closed; // the peer ended the session: EOF or close_notify (vtls_peer_closed)
     int close_notify; // ...with a close_notify alert, not a bare EOF (vtls_peer_close_notify)
+    int close_sent;  // our close_notify (vtls_close_write): 1 waits inside Mbed TLS, 2 is out
     int last_err;    // the Mbed TLS error that failed the handshake (vtls_handshake_error)
     unsigned char peer_ip[16]; // a client's IP-address host (ip_host), checked by verify_ip_san
     size_t peer_ip_len;        // 4 or 16; 0 = the host is a name (Mbed TLS checks it)
@@ -674,10 +676,11 @@ void vtls_session_free(void *sess) {
     vtls_session *s = (vtls_session *)sess;
     // On a kTLS socket the kernel owns record framing; a userspace close_notify via
     // mbedtls would write a spurious, wrongly-framed record. Skip it (a missing
-    // close_notify is tolerated by peers). For the plain userspace path, send it,
-    // unless the session was detached from its socket (vtls_session_reset(-1)).
+    // close_notify is tolerated by peers; vtls_close_write sends one). For the plain
+    // userspace path, send it, unless vtls_close_write did, or the session was
+    // detached from its socket (vtls_session_reset(-1)).
     VTLS_LOCK();
-    if (!s->ktls && s->net.fd >= 0) mbedtls_ssl_close_notify(&s->ssl);
+    if (!s->ktls && s->net.fd >= 0 && s->close_sent != 2) mbedtls_ssl_close_notify(&s->ssl);
     mbedtls_ssl_free(&s->ssl);
     VTLS_UNLOCK();
     free(s);
@@ -903,6 +906,7 @@ static void client_rearm(vtls_session *s, int fd) {
     s->closed = 0;
     s->peer_closed = 0;
     s->close_notify = 0;
+    s->close_sent = 0;
     s->last_err = 0;
     s->defer_send = 0;
     s->deferred = 0;
@@ -1264,18 +1268,14 @@ int vtls_ktls_active(void *sess) { return ((vtls_session *)sess)->ktls; }
 
 int vtls_ktls_failed(void *sess) { return ((vtls_session *)sess)->ktls_failed; }
 
-// A fatal internal_error alert on a kTLS socket, for a connection about to be
-// closed mid-response. The record type is set per sendmsg with a SOL_TLS /
+#if defined(VTLS_KTLS)
+// An alert on a kTLS socket. The record type is set per sendmsg with a SOL_TLS /
 // TLS_SET_RECORD_TYPE control message; a record of a new type makes the kernel
 // first push the data record a MSG_MORE send left open, which close() would
 // discard with every complete answer in it (neither a 0-byte send nor
-// shutdown(SHUT_WR) pushes it). Best effort: errors are ignored, the caller
-// closes next. A no-op on a userspace session.
-void vtls_ktls_abort(void *sess) {
-#if defined(VTLS_KTLS)
-    vtls_session *s = (vtls_session *)sess;
-    if (!s || !s->ktls) return;
-    unsigned char alert[2] = { 2, 80 }; // level fatal, internal_error
+// shutdown(SHUT_WR) pushes it). Returns what sendmsg(2) does.
+static ssize_t ktls_alert(int fd, unsigned char level, unsigned char description) {
+    unsigned char alert[2] = { level, description };
     union {
         char buf[CMSG_SPACE(1)];
         struct cmsghdr align;
@@ -1296,8 +1296,52 @@ void vtls_ktls_abort(void *sess) {
     cm->cmsg_len = CMSG_LEN(1);
     *CMSG_DATA(cm) = 21; // content type: alert
     // Never MSG_MORE: the ULP rejects it alongside a record type.
-    (void)sendmsg(s->net.fd, &msg, MSG_NOSIGNAL);
+    ssize_t r;
+    do {
+        r = sendmsg(fd, &msg, MSG_NOSIGNAL);
+    } while (r < 0 && errno == EINTR);
+    return r;
+}
+#endif
+
+// A fatal internal_error alert on a kTLS socket, for a connection about to be
+// closed mid-response. Best effort: errors are ignored, the caller closes next. A
+// no-op on a userspace session.
+void vtls_ktls_abort(void *sess) {
+#if defined(VTLS_KTLS)
+    vtls_session *s = (vtls_session *)sess;
+    if (s && s->ktls) (void)ktls_alert(s->net.fd, 2, 80);
 #else
     (void)sess; // never a kTLS session here
 #endif
+}
+
+int vtls_close_write(void *sess) {
+    vtls_session *s = (vtls_session *)sess;
+    if (s->close_sent == 2) return VTLS_OK;
+#if defined(VTLS_KTLS)
+    if (s->ktls) {
+        // Only into a socket with room to spare. Into a full one the alert can be
+        // taken as the data was, with part of its record, or of the one before,
+        // outside the TCP send buffer. The poll arms the writable edge, too.
+        struct pollfd p;
+        p.fd = s->net.fd;
+        p.events = POLLOUT;
+        p.revents = 0;
+        if (poll(&p, 1, 0) == 0) return VTLS_WANT_WRITE;
+        if (ktls_alert(s->net.fd, 1, 0) < 0) { // level warning, close_notify
+            return errno == EAGAIN || errno == EWOULDBLOCK ? VTLS_WANT_WRITE : VTLS_ERROR;
+        }
+        s->close_sent = 2;
+        return VTLS_OK;
+    }
+#endif
+    // The first call encrypts the alert; one it could not send whole waits inside
+    // Mbed TLS, and the next calls only flush it.
+    VTLS_LOCK();
+    int ret = mbedtls_ssl_close_notify(&s->ssl);
+    VTLS_UNLOCK();
+    s->close_sent = ret == 0 ? 2 : 1;
+    if (ret == 0) return VTLS_OK;
+    return ret == MBEDTLS_ERR_SSL_WANT_WRITE ? VTLS_WANT_WRITE : VTLS_ERROR;
 }

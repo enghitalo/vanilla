@@ -939,7 +939,7 @@ fn fin_while_parked(mut reactor Reactor, epoll_fd int, fd int, limits core.Limit
 // closed only its half, and still read (RFC 9112 §9.6).
 @[noinline]
 fn client_left(mut reactor Reactor, epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
-	if cs.write_off >= cs.write_buf.len && cs.file_remaining <= 0 {
+	if cs.write_off >= cs.write_buf.len && cs.file_remaining <= 0 && cs.tls == tls_plain {
 		close_client(mut reactor, epoll_fd, fd, active_conns, mut st)
 		return
 	}
@@ -1136,7 +1136,9 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 			// is still owed on the open write half (RFC 9112 §9.6, issue #103):
 			// send it, then close. With nothing pending there is nothing to send —
 			// close now.
-			if cs.body_drain == 0 && (cs.write_buf.len > cs.write_off || cs.file_remaining > 0) {
+			// Over TLS there is the end of the session (tls_end).
+			if cs.body_drain == 0
+				&& (cs.write_buf.len > cs.write_off || cs.file_remaining > 0 || !plain) {
 				flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 				return
 			}
@@ -1315,7 +1317,7 @@ fn takeover_eof(epoll_fd int, fd int, limits core.Limits, active_conns &core.Cou
 		if waiting && cs.write_deadline == 0 {
 			flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 		}
-	} else if waiting {
+	} else if waiting || cs.tls != tls_plain {
 		flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 	} else {
 		close_conn(epoll_fd, fd, active_conns, mut st)

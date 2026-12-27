@@ -77,12 +77,19 @@ fn set_errno(e i32) {
 // a record that is not application data (and keeps failing: the record stays
 // queued). For this request/response profile that is the peer's close_notify
 // (or an alert): the end of the stream as well, so the answers already owed
-// still go out before the close (a client may pipeline, then close).
+// still go out before the close (a client may pipeline, then close). Not once the
+// server's side has ended (close_drained): the client may still be reading, and
+// what it sends behind that record would reset the connection if it closed now. Its
+// FIN is waited for then.
 @[noinline]
 fn tls_recv(mut cs ConnState, fd int, ptr &u8, len int) int {
 	if cs.tls == tls_kernel {
 		n := C.vanilla_recv(fd, ptr, u64(len), 0)
 		if n < 0 && C.errno == C.EIO {
+			if cs.fin_sent && !cs.fin {
+				set_errno(C.EAGAIN)
+				return -1
+			}
 			return 0
 		}
 		return n
@@ -369,11 +376,27 @@ fn tls_file_failed(mut cs ConnState, sent i64) int {
 	return -1
 }
 
-// tls_close frees the connection's session (close_conn, before the fd is
-// closed). A userspace session sends its close_notify first; a kTLS one does
-// not (the kernel frames the records).
+// tls_end ends the server's side of the session of a closing connection, whose last
+// byte the socket has taken: the close_notify, ahead of the FIN. Returns false when
+// the socket has no room for it: the connection then stays parked on its writable
+// edge, as with a byte of the response left, for write_timeout_ms at most. On kTLS
+// that byte may really be left: the kernel can hold the end of the last record
+// outside the socket's buffer, and a FIN would go out ahead of it (vanilla#556).
+@[noinline]
+fn tls_end(mut cs ConnState) bool {
+	cs.tls_ending = cs.sess.close_write() == tls.want_write
+	return !cs.tls_ending
+}
+
+// tls_close frees the connection's session (close_drained, once its close_notify is
+// out, or close_conn, before the fd is closed: a userspace session sends it then, if
+// there is room). What a userspace client sends from here on is ciphertext that
+// nobody reads: the connection is a plain one. A kTLS socket keeps decrypting.
 @[noinline]
 fn tls_close(mut cs ConnState) {
 	cs.sess.free()
 	cs.sess = tls.Session{}
+	if cs.tls != tls_kernel {
+		cs.tls = tls_plain
+	}
 }

@@ -157,8 +157,14 @@ pub fn (s &Session) alpn() string {
 	return ''
 }
 
-// free ends the session: a close_notify on a userspace session (not on kTLS,
-// nor after reset(-1)), then its memory. It does not close the fd. The stub
+// close_write ends this side of the session: it sends a close_notify, and returns
+// 0, `want_write` or `closed`. The stub returns `closed`.
+pub fn (s &Session) close_write() int {
+	return closed
+}
+
+// free ends the session: a close_notify on a userspace session (not on kTLS, nor
+// after close_write or reset(-1)), then its memory. It does not close the fd. The stub
 // does nothing.
 pub fn (s &Session) free() {}
 
