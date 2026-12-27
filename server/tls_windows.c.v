@@ -27,11 +27,11 @@
 //     keeps returning it): a close_notify is data to the socket;
 //   • no 408: a request that times out is closed silently (sweep_timeouts),
 //     since the 408 would go out as plaintext, outside the session;
-//   • the session is freed with the connection (close_conn), after its
-//     close_notify.
-// The two places that only throw bytes away (close_drained,
-// discard_while_closing) read the socket itself: that is ciphertext nobody
-// will decrypt.
+//   • the session ends, with its close_notify, before the server's side of the
+//     connection does: once the last response is out (staged_close), or right
+//     before the socket is closed (close_conn).
+// What only throws bytes away (win_discard_input) reads the socket itself: that is
+// ciphertext nobody will decrypt.
 //
 // A plain-HTTP connection never runs any of it: cs.tls stays win_tls_plain, a
 // predictable branch per notice and per recv/send. A file body
@@ -46,7 +46,7 @@ fn C.WSASetLastError(err i32)
 
 // WinConn.tls: how the connection's bytes move. Ordered so that the handshake
 // is one compare (>= win_tls_handshake).
-const win_tls_plain = u8(0) // plain HTTP: recv/send on the socket
+const win_tls_plain = u8(0) // plain HTTP, or a session that has ended (win_tls_close): recv/send on the socket
 const win_tls_user = u8(1) // established: records through Mbed TLS in userspace
 const win_tls_handshake = u8(2) // the handshake is running
 
@@ -184,11 +184,12 @@ fn (mut w WinWorker) tls_handshake(fd int, mut cs WinConn) bool {
 	return false
 }
 
-// win_tls_close ends a TLS connection's session (close_conn, before the socket
-// is closed): its close_notify goes first (best effort, the socket does not
-// block), then the session is freed. A connection closed before its first
-// notice has no session yet. The state goes back to plain; conn_for sets it
-// again for an HTTPS server's next connection.
+// win_tls_close ends a TLS connection's session (staged_close, before the
+// shutdown; close_conn, before the socket is closed): its close_notify goes first
+// (best effort, the socket does not block), then the session is freed. A
+// connection closed before its first notice has no session yet. The state goes
+// back to plain: nothing of the session is left to ask. conn_for sets it again for
+// an HTTPS server's next connection.
 @[noinline]
 fn win_tls_close(mut cs WinConn) {
 	if cs.sess.active() {

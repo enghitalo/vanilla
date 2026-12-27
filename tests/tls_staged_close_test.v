@@ -4,8 +4,8 @@
 // server's close_notify goes out before it ends its side, so the client reads the
 // whole response and a clean end of the TLS session, whatever it sends meanwhile.
 //
-// Every check takes the backend; kqueue has it. epoll and IOCP still close an
-// HTTPS connection at once: their PRs turn these on.
+// Every check takes the backend; kqueue and IOCP have it. epoll still closes an
+// HTTPS connection at once: its PR turns these on.
 //
 // Only runs with `-d vanilla_tls` (see tls_timeouts_test.v, also for why the
 // client is net.openssl and not net.mbedtls):
@@ -266,6 +266,32 @@ fn test_kqueue_tls_staged_close_is_no_work_in_progress() ! {
 	$if macos {
 		$if vanilla_tls ? {
 			check_tls_staged_close_is_no_work_in_progress(unsafe { server.IOBackend(0) })!
+		}
+	}
+}
+
+// --- iocp (Windows) ----------------------------------------------------------
+
+fn test_iocp_tls_staged_close_late_bytes() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_staged_close_late_bytes(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_staged_close_ends_at_the_limit() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_staged_close_ends_at_the_limit(.iocp)!
+		}
+	}
+}
+
+fn test_iocp_tls_staged_close_is_no_work_in_progress() ! {
+	$if windows {
+		$if vanilla_tls ? {
+			check_tls_staged_close_is_no_work_in_progress(.iocp)!
 		}
 	}
 }

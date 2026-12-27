@@ -614,8 +614,7 @@ pub const max_pending_write_bytes = 8 * 1024 * 1024
 // Server.shutdown() closes it. One that a read, write or idle timeout ends is
 // closed at once.
 // Fixed, not a Limits field, and in force without any. The poll, IOCP and kqueue
-// workers do so over plain HTTP, the kqueue worker over HTTPS too; the others
-// close at once (vanilla#272).
+// workers do so; epoll and io_uring close at once (vanilla#272).
 pub const staged_close_ms = 5000
 
 // idle_ms resolves the keep-alive idle budget: idle_timeout_ms when > 0,

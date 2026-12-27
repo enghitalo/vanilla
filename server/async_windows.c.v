@@ -75,9 +75,9 @@ const win_write_buf_cap = 16 * 1024
 // call.
 const win_send_chunk = 1088 * 1024
 // The same for a connection that closes once its last bytes are out: closed (at
-// core.staged_close_ms, over TLS at once) with bytes of the client's to come, it
-// is reset, and what the kernel still holds is lost. So the kernel is to hold
-// little by then, as with the other backends.
+// core.staged_close_ms) with bytes of the client's to come, it is reset, and what
+// the kernel still holds is lost. So the kernel is to hold little by then, as with
+// the other backends.
 const win_last_send_chunk = 64 * 1024
 // The most one event reads of what a closing connection's client sends, to drop
 // it: one that sends without a pause must not keep the worker from the others.
@@ -190,8 +190,9 @@ mut:
 	flush_asked  bool
 	flush_queued bool
 	// TLS only (tls_windows.c.v). tls: how the connection's bytes move
-	// (win_tls_plain for plain HTTP). tls_pend: the length a write that stopped
-	// midway must be retried with (win_tls_send). sess: the Mbed TLS session.
+	// (win_tls_plain for plain HTTP, and once the session has ended). tls_pend: the
+	// length a write that stopped midway must be retried with (win_tls_send). sess:
+	// the Mbed TLS session.
 	tls      u8
 	tls_pend int
 	sess     tls.Session
@@ -819,13 +820,11 @@ fn win_conn_buf(size int) []u8 {
 // read of the response yet (RFC 9112 §9.6, vanilla#272). A client that has ended
 // its side already is closed at once. Nothing more is served, so buffers that
 // grew go back now; not a read buffer that a receive in the kernel writes to.
+// Over TLS the session ends first (win_tls_close), for its close_notify to go out
+// before the FIN: from then on the connection waits as a plain one.
 fn (mut w WinWorker) staged_close(fd int, mut cs WinConn) {
 	if cs.close_timer >= 0 {
 		return // already: room_op was still in the kernel
-	}
-	if cs.tls != win_tls_plain {
-		w.close_drained(fd, mut cs)
-		return
 	}
 	// What has arrived is read now; behind a real receive, once that is served
 	// (discard_while_closing).
@@ -833,6 +832,9 @@ fn (mut w WinWorker) staged_close(fd int, mut cs WinConn) {
 		&& win_discard_input(fd, mut cs, win_discard_most) <= 0) {
 		w.close_conn(fd, mut cs)
 		return
+	}
+	if cs.tls != win_tls_plain {
+		win_tls_close(mut cs)
 	}
 	socket.shutdown_write(fd)
 	if cs.receiving != win_recv_data {
@@ -869,16 +871,6 @@ fn win_discard_input(fd int, mut cs WinConn, most int) int {
 		left -= n
 	}
 	return 1
-}
-
-// close_drained is staged_close over TLS, for now: it closes at once, behind
-// what the client has sent already.
-fn (mut w WinWorker) close_drained(fd int, mut cs WinConn) {
-	if !cs.eof && cs.receiving != win_recv_data {
-		for C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0) > 0 {
-		}
-	}
-	w.close_conn(fd, mut cs)
 }
 
 // win_buf_view is a non-owning window on buf: the request a handler is given,
