@@ -1919,6 +1919,12 @@ fn test_epoll_tls_close_sends_everything() ! {
 	}
 }
 
+fn test_epoll_tls_cut_upload_keeps_the_answer_before_it() ! {
+	$if linux {
+		check_tls_cut_upload_keeps_the_answer_before_it(.epoll)!
+	}
+}
+
 fn test_epoll_tls_slow_reader_gets_every_byte() ! {
 	$if linux {
 		check_tls_slow_reader_gets_every_byte(.epoll)!

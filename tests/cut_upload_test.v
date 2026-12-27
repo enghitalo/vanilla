@@ -177,3 +177,13 @@ fn test_iocp_answers_before_a_cut_upload() ! {
 		}
 	}
 }
+
+fn test_epoll_answers_before_a_cut_upload() ! {
+	$if linux {
+		for file in [false, true] {
+			for arrives in [Arrives.apart, .together, .with_end] {
+				check_cut_upload(.epoll, file, arrives)!
+			}
+		}
+	}
+}

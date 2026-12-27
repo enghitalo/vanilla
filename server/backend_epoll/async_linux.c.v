@@ -1090,7 +1090,7 @@ fn serve_conn(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, limits 
 				return
 			}
 			if dn == 0 {
-				close_conn(epoll_fd, fd, active_conns, mut st)
+				cut_upload(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 				return
 			}
 			cs.body_drain -= dn
@@ -1702,6 +1702,27 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 		cs.read_buf.len = 0 // head (and any buffered body bytes) consumed
 	}
 	return 1
+}
+
+// cut_upload ends a connection whose client ended its side in the middle of a
+// streamed body. That request cannot complete: its held answer is dropped, with
+// the file region it may have handed off (an earlier one was out before the upload
+// was answered: start_body_drain). The answers before it are still owed (RFC 9112
+// §9.6, vanilla#538): they go out, and over TLS the end of the session (tls_end),
+// then the connection closes.
+@[noinline]
+fn cut_upload(epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) {
+	if cs.write_off >= cs.drain_off && cs.tls == tls_plain {
+		close_conn(epoll_fd, fd, active_conns, mut st)
+		return
+	}
+	unsafe {
+		cs.write_buf.len = cs.drain_off
+	}
+	cs.file_fd = -1 // borrowed: never closed here
+	cs.file_remaining = 0
+	cs.body_drain = 0
+	flush_then_close(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 }
 
 // drain_requests answers every complete request currently buffered, appending each
