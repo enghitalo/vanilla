@@ -40,6 +40,9 @@ const pl_write_buf_cap = 16 * 1024
 // The most one event reads of what a closing connection's client sends, to drop
 // it: one that sends without a pause must not keep the worker from the others.
 const pl_discard_most = 64 * 1024
+// The same right before the socket is closed, when what is left unread resets the
+// connection. Only a client that sends without a pause gets there.
+const pl_discard_last = 8 * 1024 * 1024
 
 // MSG_NOSIGNAL doesn't exist on the BSDs/macOS (SIGPIPE is suppressed per
 // socket via SO_NOSIGPIPE in socket.accept_client instead).
@@ -215,7 +218,7 @@ fn conn_buf(size int) []u8 {
 // grew go back now.
 fn (mut w WorkerState) staged_close(i int, active_conns &core.Counter) {
 	mut cs := w.conns[i]
-	if discard_input(mut cs) <= 0 {
+	if discard_input(mut cs, pl_discard_most) <= 0 {
 		w.close_conn_at(i, active_conns)
 		return
 	}
@@ -252,7 +255,7 @@ fn (mut w WorkerState) end_staged_closes(active_conns &core.Counter) {
 	for i < w.conns.len {
 		at := w.conns[i].close_at
 		if at != 0 && at <= now {
-			discard_input(mut w.conns[i]) // unread, it would reset the connection
+			discard_input(mut w.conns[i], pl_discard_last)
 			w.close_conn_at(i, active_conns)
 			continue // swap-remove: re-check index i
 		}
@@ -265,10 +268,10 @@ fn (mut w WorkerState) end_staged_closes(active_conns &core.Counter) {
 }
 
 // discard_input reads and drops what a closing connection's client sent, up to
-// pl_discard_most. Returns 1 if the connection goes on (poll reports what is left
+// `most` bytes. Returns 1 if the connection goes on (poll reports what is left
 // again), 0 at the client's EOF, -1 on an error.
-fn discard_input(mut cs PollConn) int {
-	mut left := pl_discard_most
+fn discard_input(mut cs PollConn, most int) int {
+	mut left := most
 	for left > 0 {
 		n := C.vanilla_recv(cs.fd, cs.read_buf.data, u64(int_min(cs.read_buf.cap, left)),
 			0)
@@ -420,7 +423,7 @@ fn begin_close(mut w WorkerState, mut cs PollConn) {
 // connection was closed.
 fn discard_while_closing(mut w WorkerState, i int, active_conns &core.Counter) bool {
 	mut cs := w.conns[i]
-	got := discard_input(mut cs)
+	got := discard_input(mut cs, pl_discard_most)
 	if got > 0 {
 		return true
 	}
@@ -1040,7 +1043,7 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 	w.stop_accepting(mut listener)
 	for w.conns.len > 0 {
 		if w.conns.last().close_at != 0 {
-			discard_input(mut w.conns[w.conns.len - 1]) // as in end_staged_closes
+			discard_input(mut w.conns[w.conns.len - 1], pl_discard_last)
 		}
 		w.close_conn_at(w.conns.len - 1, active_conns)
 	}

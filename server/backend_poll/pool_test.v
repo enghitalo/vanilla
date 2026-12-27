@@ -51,9 +51,24 @@ fn pl_pair() (int, int) {
 	return int(sv[0]), int(sv[1])
 }
 
+// pl_send_much sends more than one event drops (pl_discard_most), and returns how
+// much.
+fn pl_send_much(client int, fd int) int {
+	room := i32(4 * pl_discard_most)
+	C.setsockopt(client, C.SOL_SOCKET, C.SO_SNDBUF, &room, u32(sizeof(i32)))
+	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &room, u32(sizeof(i32)))
+	piece := []u8{len: 1024}
+	mut sent := 0
+	for sent < pl_discard_most + 10 * piece.len {
+		assert C.vanilla_send(client, piece.data, u64(piece.len), 0) == piece.len
+		sent += piece.len
+	}
+	return sent
+}
+
 // The staged close (vanilla#272) gives the buffers that grew back at once, and at
-// its limit reads what has arrived before it closes: unread, that would reset the
-// connection.
+// its limit reads all that has arrived before it closes: unread, that would reset
+// the connection.
 fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 	mut w := WorkerState{}
 	active := &core.Counter{
@@ -68,7 +83,7 @@ fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 	assert cs.read_buf.cap == pl_read_buf_cap && cs.write_buf.cap == pl_write_buf_cap
 	mut b := u8(0)
 	assert C.vanilla_recv(client, &b, 1, 0) == 0 // the server's side ended
-	assert C.vanilla_send(client, &b, 1, 0) == 1
+	pl_send_much(client, fd)
 	w.end_staged_closes(active)
 	assert w.conns.len == 1, 'closed before its time'
 	cs.close_at = 1
@@ -84,18 +99,10 @@ fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 // connections.
 fn test_one_event_drops_so_much_and_no_more() {
 	fd, client := pl_pair()
-	room := i32(4 * pl_discard_most)
-	C.setsockopt(client, C.SOL_SOCKET, C.SO_SNDBUF, &room, u32(sizeof(i32)))
-	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &room, u32(sizeof(i32)))
-	piece := []u8{len: 1024}
-	mut sent := 0
-	for sent < pl_discard_most + 10 * piece.len {
-		assert C.vanilla_send(client, piece.data, u64(piece.len), 0) == piece.len
-		sent += piece.len
-	}
+	sent := pl_send_much(client, fd)
 	mut w := WorkerState{}
 	mut cs := w.conn_for(fd)
-	assert discard_input(mut cs) == 1
+	assert discard_input(mut cs, pl_discard_most) == 1
 	mut left := 0
 	for {
 		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)
@@ -105,8 +112,8 @@ fn test_one_event_drops_so_much_and_no_more() {
 		left += n
 	}
 	assert left == sent - pl_discard_most, '${left} of ${sent} bytes left'
-	assert discard_input(mut cs) == 1 // nothing there: the connection goes on
+	assert discard_input(mut cs, pl_discard_most) == 1 // nothing there: the connection goes on
 	socket.close_socket(client)
-	assert discard_input(mut cs) == 0 // the client's end
+	assert discard_input(mut cs, pl_discard_most) == 0 // the client's end
 	w.close_conn_at(0, &core.Counter{ n: 1 })
 }
