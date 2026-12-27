@@ -2295,6 +2295,12 @@ fn test_epoll_slow_reader_does_not_fill_the_memory() ! {
 	}
 }
 
+fn test_epoll_write_timeout_spares_a_slow_upload() ! {
+	$if linux {
+		check_write_timeout_spares_a_slow_upload(.epoll)!
+	}
+}
+
 fn test_epoll_graceful_shutdown() ! {
 	$if linux {
 		check_graceful_shutdown(.epoll)!

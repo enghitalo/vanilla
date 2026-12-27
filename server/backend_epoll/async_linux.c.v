@@ -1705,6 +1705,13 @@ fn start_body_drain(h core.Handler, mut reactor Reactor, epoll_fd int, fd int, l
 		end_read_deadline(mut st, mut cs) // the whole body was buffered: complete
 		cs.sent_100 = false
 	} else if cs.write_off < cs.write_buf.len || cs.file_remaining > 0 {
+		if cs.write_deadline != 0 && cs.write_deadline != no_write_deadline {
+			// An earlier answer was going out. It waits for the body too, and the
+			// time that takes is not the client's to read (vanilla#530): the flush
+			// after the body starts a new deadline (park_write).
+			cs.write_deadline = no_write_deadline
+			st.parked--
+		}
 		begin_write_wait(mut st, mut cs) // the reply waits for the rest of the body
 	}
 	unsafe {
