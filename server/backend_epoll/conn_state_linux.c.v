@@ -728,12 +728,15 @@ fn end_write_wait(mut st PlainState, mut cs ConnState) {
 }
 
 // park_write arms the write deadline (once) and subscribes the fd to EPOLLOUT so
-// a batch that couldn't fully drain is resumed on the next writable edge.
+// a batch that couldn't fully drain is resumed on the next writable edge. The
+// deadline is what the client has to read what waits for it, so it counts from
+// here, on a clock read here: the batch clock was read before the handlers of the
+// batch ran, and what they took is not the client's time (vanilla#540).
 @[noinline]
 fn park_write(epoll_fd int, fd int, limits core.Limits, mut st PlainState, mut cs ConnState) {
 	begin_write_wait(mut st, mut cs)
 	if limits.write_timeout_ms > 0 && cs.write_deadline == no_write_deadline {
-		cs.write_deadline = st.now + u64(limits.write_timeout_ms) * 1_000_000
+		cs.write_deadline = time.sys_mono_now() + u64(limits.write_timeout_ms) * 1_000_000
 		st.parked++
 	}
 	drop_sent(mut cs)

@@ -1252,6 +1252,12 @@ fn test_epoll_a_deadline_closes_at_once() ! {
 	}
 }
 
+fn test_epoll_write_deadline_starts_at_the_send() ! {
+	$if linux {
+		check_write_deadline_starts_at_the_send(.epoll)!
+	}
+}
+
 // --- io_uring ----------------------------------------------------------------------
 
 fn test_iouring_takeover_close_backpressure() ! {
