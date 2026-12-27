@@ -189,6 +189,7 @@ fn (w &WinWorker) timer_wait_ms() int {
 // run long past the grace (#458). What is left ends with the worker (stop).
 @[direct_array_access]
 fn (mut w WinWorker) fire_timers() {
+	mut budget := win_discard_last
 	for w.timers.len > 0 && w.timers[0].at <= w.now && stdatomic.load_i64(&w.life.n) != life_ending {
 		t := w.timers[0]
 		mut cs := w.conns[win_slot(t.fd)]
@@ -196,7 +197,7 @@ fn (mut w WinWorker) fire_timers() {
 			w.cancel_park_timer(mut cs)
 			w.on_park_timeout(t.fd, mut cs)
 		} else if t.kind == win_timer_close {
-			w.end_staged_close(t.fd, mut cs)
+			budget = w.end_staged_close(t.fd, mut cs, budget)
 		} else {
 			w.cancel_wake_timer(mut cs)
 			w.deliver_wake(t.fd, mut cs, .timeout, 0, unsafe { nil }, 0)

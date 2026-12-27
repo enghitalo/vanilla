@@ -87,15 +87,63 @@ fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 	copy := C.dup(fd) // to look at what is left
 	assert copy >= 0
 	pl_send_much(client, fd)
-	w.end_staged_closes(active)
+	w.end_staged_closes(false, active)
 	assert w.conns.len == 1, 'closed before its time'
 	cs.close_at = 1
 	w.next_close = 1
-	w.end_staged_closes(active)
+	w.end_staged_closes(false, active)
 	assert w.conns.len == 0 && w.closing == 0
 	assert C.vanilla_recv(copy, &b, 1, 0) < 0, 'closed with bytes unread'
 	socket.close_socket(copy)
 	socket.close_socket(client)
+}
+
+// What is read right before the close is one budget for all the connections that end
+// in one pass (vanilla#272), whether their time is up or the worker ends: once it is
+// used up, one gets no more than an event drops.
+fn test_connections_that_end_together_share_the_last_read() {
+	mut data := []u8{len: 4 * 1024 * 1024}
+	room := i32(data.len)
+	for all in [false, true] {
+		mut w := WorkerState{}
+		active := &core.Counter{}
+		mut clients := []int{}
+		mut last, mut sent := -1, 0 // of the connection that is closed last
+		mut budget := pl_discard_last
+		for last < 0 {
+			fd, client := pl_pair()
+			C.setsockopt(client, C.SOL_SOCKET, C.SO_SNDBUF, &room, u32(sizeof(i32)))
+			C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &room, u32(sizeof(i32)))
+			mut cs := w.conn_for(fd)
+			w.staged_close(clients.len, active)
+			sent = C.vanilla_send(client, data.data, u64(data.len), 0) // as much as fits
+			assert sent > pl_discard_most
+			clients << client
+			if budget <= 0 {
+				last = C.dup(fd) // those before it use it up
+			}
+			budget -= sent / pl_discard_most * pl_discard_most
+			if !all {
+				cs.close_at = 1
+				w.next_close = 1
+			}
+		}
+		w.end_staged_closes(all, active)
+		assert w.conns.len == 0 && w.closing == 0
+		mut left := 0
+		for {
+			n := C.vanilla_recv(last, data.data, u64(data.len), 0)
+			if n <= 0 {
+				break
+			}
+			left += n
+		}
+		assert left == sent - pl_discard_most, 'all=${all}: ${left} of ${sent} bytes left'
+		socket.close_socket(last)
+		for client in clients {
+			socket.close_socket(client)
+		}
+	}
 }
 
 // One event drops no more than pl_discard_most of what a closing connection's
@@ -106,7 +154,7 @@ fn test_one_event_drops_so_much_and_no_more() {
 	sent := pl_send_much(client, fd)
 	mut w := WorkerState{}
 	mut cs := w.conn_for(fd)
-	assert discard_input(mut cs, pl_discard_most) == 1
+	assert discard_input(mut cs, pl_discard_most) == 2
 	mut left := 0
 	for {
 		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)

@@ -42,7 +42,9 @@ const pl_write_buf_cap = 16 * 1024
 const pl_discard_most = 64 * 1024
 // The same right before the socket is closed, when what is left unread resets the
 // connection: as much as a socket holds by default (Linux: tcp_rmem). Only a
-// client that sends without a pause has more.
+// client that sends without a pause has more. It is one budget for all the
+// connections that end in one pass: with one for each, many such clients would
+// hold the worker that many times as long.
 const pl_discard_last = 32 * 1024 * 1024
 
 // MSG_NOSIGNAL doesn't exist on the BSDs/macOS (SIGPIPE is suppressed per
@@ -244,19 +246,21 @@ fn (w &WorkerState) close_wait(wait_ms int) int {
 }
 
 // end_staged_closes closes the connections whose client did not end its side in
-// time (staged_close). One scan of the table when one may be due.
+// time (staged_close), or, when the worker ends, all that still wait for that. One
+// scan of the table when one may be due.
 @[noinline]
-fn (mut w WorkerState) end_staged_closes(active_conns &core.Counter) {
+fn (mut w WorkerState) end_staged_closes(all bool, active_conns &core.Counter) {
 	now := time.sys_mono_now()
-	if now < w.next_close {
+	if now < w.next_close && !all {
 		return
 	}
 	mut next := u64(0)
+	mut budget := pl_discard_last
 	mut i := 0
 	for i < w.conns.len {
 		at := w.conns[i].close_at
-		if at != 0 && at <= now {
-			w.end_staged_close(i, active_conns)
+		if at != 0 && (all || at <= now) {
+			budget = w.end_staged_close(i, budget, active_conns)
 			continue // swap-remove: re-check index i
 		}
 		if at != 0 && (next == 0 || at < next) {
@@ -269,15 +273,21 @@ fn (mut w WorkerState) end_staged_closes(active_conns &core.Counter) {
 
 // end_staged_close closes a connection whose client did not end its side: its time
 // is up, or the worker ends. What has arrived is read first: unread, it would
-// reset the connection.
-fn (mut w WorkerState) end_staged_close(i int, active_conns &core.Counter) {
-	discard_input(mut w.conns[i], pl_discard_last)
+// reset the connection. That is as much as one event reads, and more while there is
+// something left of `budget` (pl_discard_last), which it returns for the next one.
+fn (mut w WorkerState) end_staged_close(i int, budget int, active_conns &core.Counter) int {
+	mut left := budget
+	for discard_input(mut w.conns[i], pl_discard_most) == 2 && left > 0 {
+		left -= pl_discard_most
+	}
 	w.close_conn_at(i, active_conns)
+	return left
 }
 
 // discard_input reads and drops what a closing connection's client sent, up to
-// `most` bytes. Returns 1 if the connection goes on (poll reports what is left
-// again), 0 at the client's EOF, -1 on an error.
+// `most` bytes. Returns 2 when it has read that much, 1 when nothing is there now
+// (either way the connection goes on, and poll reports what is left or comes), 0 at
+// the client's EOF, -1 on an error.
 fn discard_input(mut cs PollConn, most int) int {
 	mut left := most
 	for left > 0 {
@@ -291,7 +301,7 @@ fn discard_input(mut cs PollConn, most int) int {
 		}
 		left -= n
 	}
-	return 1
+	return 2
 }
 
 // buf_view — the same non-owning window as the epoll backend's (see the
@@ -1045,16 +1055,13 @@ fn poll_worker(mut listener SharedListener, handler core.Handler, make_state fn 
 			sweep_timeouts(mut w, active_conns)
 		}
 		if w.closing > 0 {
-			w.end_staged_closes(active_conns)
+			w.end_staged_closes(false, active_conns)
 		}
 	}
 	w.stop_accepting(mut listener)
+	w.end_staged_closes(true, active_conns)
 	for w.conns.len > 0 {
-		if w.conns.last().close_at != 0 {
-			w.end_staged_close(w.conns.len - 1, active_conns)
-		} else {
-			w.close_conn_at(w.conns.len - 1, active_conns)
-		}
+		w.close_conn_at(w.conns.len - 1, active_conns)
 	}
 	if on_worker_stop != unsafe { nil } {
 		on_worker_stop(state)

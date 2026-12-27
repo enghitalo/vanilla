@@ -1092,8 +1092,12 @@ fn test_tombstone_run_watches() {
 // has arrived, but for what a receive in the kernel takes, and returns how much it
 // is.
 fn qt_send_much(client int, fd int, taken int) int {
-	data := []u8{len: win_discard_most + 10 * 1024}
-	room := i32(4 * win_discard_most)
+	return qt_send_bytes(client, fd, win_discard_most + 10 * 1024, taken)
+}
+
+fn qt_send_bytes(client int, fd int, size int, taken int) int {
+	data := []u8{len: size}
+	room := i32(4 * size)
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &room, u32(sizeof(i32)))
 	mut sent := 0
 	for sent < data.len {
@@ -1113,6 +1117,57 @@ fn qt_send_much(client int, fd int, taken int) int {
 	return sent
 }
 
+// What is read right before the close is one budget for all the connections that end
+// in one pass (vanilla#272), whether their time is up or the worker ends: once it is
+// used up, one gets no more than an event drops.
+fn test_connections_that_end_together_share_the_last_read() {
+	size := 2 * 1024 * 1024
+	for at_end in [false, true] {
+		mut w := qt_worker()
+		w.life = &core.Counter{}
+		mut fds := []int{}
+		mut clients := []int{}
+		for _ in 0 .. win_discard_last / size + 1 {
+			mut sv := [2]i32{}
+			assert C.socketpair(C.AF_UNIX, C.SOCK_STREAM, 0, &sv[0]) == 0
+			fd, client := int(sv[0]), int(sv[1])
+			socket.set_blocking(fd, false)
+			assert iocp.associate(w.port, fd, u64(fd))
+			mut cs := w.conn_for(fd)
+			cs.close_after_flush = true
+			w.staged_close(fd, mut cs)
+			qt_send_bytes(client, fd, size, 0)
+			fds << fd
+			clients << client
+		}
+		// The end of the worker goes by the socket's number.
+		last := C.dup(if at_end { fds.sorted().last() } else { fds.last() })
+		assert last >= 0
+		if at_end {
+			mut none_left := []iocp.Completion{}
+			w.stop(mut none_left, true)
+		} else {
+			w.now = time.sys_mono_now() + u64(core.staged_close_ms) * 1_000_000
+			w.fire_timers()
+		}
+		assert !fds.any(w.is_conn(it))
+		mut buf := []u8{len: size}
+		mut left := 0
+		for {
+			n := C.vanilla_recv(last, buf.data, u64(buf.len), 0)
+			if n <= 0 {
+				break
+			}
+			left += n
+		}
+		assert left == size - win_discard_most, 'at_end=${at_end}: ${left} of ${size} bytes left'
+		C.close(last)
+		for client in clients {
+			C.close(client)
+		}
+	}
+}
+
 // One event drops no more than win_discard_most of what a closing connection's
 // client sent (vanilla#272): the rest waits for the next notice, behind the other
 // connections.
@@ -1124,7 +1179,7 @@ fn test_one_event_drops_so_much_and_no_more() {
 	socket.set_blocking(fd, false)
 	sent := qt_send_much(client, fd, 0)
 	mut cs := w.conn_for(fd)
-	assert win_discard_input(fd, mut cs, win_discard_most) == 1
+	assert win_discard_input(fd, mut cs, win_discard_most) == 2
 	mut left := 0
 	for {
 		n := C.vanilla_recv(fd, cs.read_buf.data, u64(cs.read_buf.cap), 0)

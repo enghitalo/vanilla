@@ -84,7 +84,9 @@ const win_last_send_chunk = 64 * 1024
 const win_discard_most = 64 * 1024
 // The same right before the socket is closed, when what is left unread resets the
 // connection: more than a socket holds by default (16 MiB). Only a client that
-// sends without a pause has more.
+// sends without a pause has more. It is one budget for all the connections that end
+// in one pass: with one for each, many such clients would hold the worker that many
+// times as long.
 const win_discard_last = 32 * 1024 * 1024
 // A request whose Content-Length takes it above this is streamed: answered
 // from its head while its body is read and dropped (start_body_drain).
@@ -568,11 +570,12 @@ fn (mut w WinWorker) stop(mut unserved []iocp.Completion, exited bool) {
 	if w.mbox != unsafe { nil } {
 		w.on_mailbox_wake() // the wake it was sent may be behind win_key_exit
 	}
+	mut budget := win_discard_last
 	for i in 0 .. w.conns.len {
 		mut cs := w.conns[i]
 		if unsafe { cs != nil } {
 			if cs.close_timer >= 0 {
-				w.end_staged_close(cs.fd, mut cs)
+				budget = w.end_staged_close(cs.fd, mut cs, budget)
 			} else {
 				w.close_conn(cs.fd, mut cs)
 			}
@@ -847,17 +850,23 @@ fn (mut w WinWorker) staged_close(fd int, mut cs WinConn) {
 
 // end_staged_close closes a connection whose client did not end its side: its time
 // is up, or the worker ends. What has arrived is read first: unread, it would
-// reset the connection. Behind a real receive too: done, but not served yet, it
-// has taken only what its buffer holds. Both write to read_buf, whose bytes are
-// dropped.
-fn (mut w WinWorker) end_staged_close(fd int, mut cs WinConn) {
-	win_discard_input(fd, mut cs, win_discard_last)
+// reset the connection. That is as much as one event reads, and more while there is
+// something left of `budget` (win_discard_last), which it returns for the next one.
+// Behind a real receive too: done, but not served yet, it has taken only what its
+// buffer holds. Both write to read_buf, whose bytes are dropped.
+fn (mut w WinWorker) end_staged_close(fd int, mut cs WinConn, budget int) int {
+	mut left := budget
+	for win_discard_input(fd, mut cs, win_discard_most) == 2 && left > 0 {
+		left -= win_discard_most
+	}
 	w.close_conn(fd, mut cs)
+	return left
 }
 
 // win_discard_input reads and drops what a closing connection's client sent, up
-// to `most` bytes. Returns 1 if the connection goes on (the next notice comes at
-// once if something is left), 0 at the client's EOF, -1 on an error.
+// to `most` bytes. Returns 2 when it has read that much, 1 when nothing is there now
+// (either way the connection goes on, and the next notice comes at once if something
+// is left), 0 at the client's EOF, -1 on an error.
 fn win_discard_input(fd int, mut cs WinConn, most int) int {
 	mut left := most
 	for left > 0 {
@@ -870,7 +879,7 @@ fn win_discard_input(fd int, mut cs WinConn, most int) int {
 		}
 		left -= n
 	}
-	return 1
+	return 2
 }
 
 // win_buf_view is a non-owning window on buf: the request a handler is given,
