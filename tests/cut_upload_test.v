@@ -10,6 +10,7 @@ import time
 import transport
 import vtest
 
+#flag windows -I @VMODROOT/testkit/windows
 #include <sys/socket.h>
 #include "@VMODROOT/core/libc_shim.h"
 
@@ -57,7 +58,7 @@ fn cu_handler(req []u8, mut out []u8, _fd int, _state voidptr, mut _el core.Even
 
 // cu_read_to_end reads until the connection ends, or nothing came for 5 s.
 fn cu_read_to_end(fd int) []u8 {
-	mut got := []u8{cap: 4 * cu_len}
+	mut got := []u8{cap: 7 * cu_len}
 	mut buf := []u8{len: 256 * 1024}
 	mut idle := 0
 	for idle < 5000 {
@@ -108,7 +109,7 @@ fn check_cut_upload(backend server.IOBackend, file bool, arrives Arrives) ! {
 	window := 128 * 1024 // and it does not grow
 	C.setsockopt(fd, C.SOL_SOCKET, C.SO_RCVBUF, &window, sizeof(window))
 	assert testkit.fd_wait_writable(fd, 5000)
-	gets := 3
+	gets := 6 // more than the sockets take, and below core.max_pending_write_bytes
 	mut first := 'GET / HTTP/1.1\r\nHost: x\r\n\r\n'.repeat(gets).bytes()
 	mut upload := 'POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1500000\r\n\r\n'.bytes()
 	upload << []u8{len: 100_000}
@@ -150,6 +151,28 @@ fn test_kqueue_answers_before_a_cut_upload() ! {
 		for file in [false, true] {
 			for arrives in [Arrives.apart, .together, .with_end] {
 				check_cut_upload(unsafe { server.IOBackend(0) }, file, arrives)!
+			}
+		}
+	}
+}
+
+// Not with a file: the poll worker takes none (core.queue_file), and the handler
+// appends the body.
+fn test_poll_answers_before_a_cut_upload() ! {
+	$if linux {
+		$if vanilla_poll ? {
+			for arrives in [Arrives.apart, .together, .with_end] {
+				check_cut_upload(.poll, false, arrives)!
+			}
+		}
+	}
+}
+
+fn test_iocp_answers_before_a_cut_upload() ! {
+	$if windows {
+		for file in [false, true] {
+			for arrives in [Arrives.apart, .together, .with_end] {
+				check_cut_upload(.iocp, file, arrives)!
 			}
 		}
 	}

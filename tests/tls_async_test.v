@@ -1790,6 +1790,12 @@ fn test_kqueue_tls_cut_upload_keeps_the_answer_before_it() ! {
 	}
 }
 
+fn test_iocp_tls_cut_upload_keeps_the_answer_before_it() ! {
+	$if windows {
+		check_tls_cut_upload_keeps_the_answer_before_it(.iocp)!
+	}
+}
+
 fn test_kqueue_tls_slow_reader_gets_every_byte() ! {
 	$if macos {
 		check_tls_slow_reader_gets_every_byte(unsafe { server.IOBackend(0) })!

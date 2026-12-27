@@ -64,7 +64,7 @@ mut:
 	read_deadline     u64 // monotonic ns; >0 while waiting on a request: from accept for the first, from its first byte for a later one, or an idle deadline (see idle)
 	write_deadline    u64 // monotonic ns; >0 while a batch is pending
 	body_drain        i64 // >0 while a streamed large body is being discarded
-	drain_off         int // while body_drain > 0: where the streamed request's own held output (its reply, after its interim 100 if that is still unsent) starts in write_buf
+	drain_off         int // while body_drain > 0: where the streamed request's own held output (its reply, after its interim 100 if that is all that is unsent) starts in write_buf
 	close_after_flush bool
 	sent_100          bool
 	idle              bool // read_deadline is an idle deadline (nothing of a request has arrived yet): the first byte clears it, expiry closes silently
@@ -433,6 +433,24 @@ fn begin_close(mut w WorkerState, mut cs PollConn) {
 	cs.close_after_flush = true
 }
 
+// cut_upload ends a connection whose client ended its side in the middle of a
+// streamed body. That request cannot complete: its held answer is dropped. The
+// answers before it are still owed (RFC 9112 §9.6, vanilla#538). Returns false when
+// they are out: nothing is left to wait for.
+@[noinline]
+fn cut_upload(mut w WorkerState, mut cs PollConn) bool {
+	if cs.write_off >= cs.drain_off {
+		return false
+	}
+	unsafe {
+		cs.write_buf.len = cs.drain_off
+	}
+	cs.body_drain = 0
+	begin_close(mut w, mut cs)
+	cs.eof = true
+	return true
+}
+
 // discard_while_closing reads and drops what a closing connection receives,
 // while its last bytes go out (close_after_flush), and then until the client ends
 // its side (staged_close): nothing more is served, and unread bytes would turn
@@ -684,6 +702,9 @@ fn serve_readable(h core.Handler, mut w WorkerState, i int, limits core.Limits, 
 				return false
 			}
 			if dn == 0 {
+				if cut_upload(mut w, mut cs) {
+					break
+				}
 				w.close_conn_at(i, active_conns)
 				return false
 			}
