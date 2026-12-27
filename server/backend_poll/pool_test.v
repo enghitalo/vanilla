@@ -85,6 +85,7 @@ fn test_a_staged_close_gives_buffers_back_and_reads_first() {
 	mut b := u8(0)
 	assert C.vanilla_recv(client, &b, 1, 0) == 0 // the server's side ended
 	copy := C.dup(fd) // to look at what is left
+	assert copy >= 0
 	pl_send_much(client, fd)
 	w.end_staged_closes(active)
 	assert w.conns.len == 1, 'closed before its time'

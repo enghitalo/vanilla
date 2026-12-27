@@ -848,7 +848,8 @@ fn (mut w WinWorker) staged_close(fd int, mut cs WinConn) {
 // end_staged_close closes a connection whose client did not end its side: its time
 // is up, or the worker ends. What has arrived is read first: unread, it would
 // reset the connection. Behind a real receive too: done, but not served yet, it
-// has taken only what its buffer holds.
+// has taken only what its buffer holds. Both write to read_buf, whose bytes are
+// dropped.
 fn (mut w WinWorker) end_staged_close(fd int, mut cs WinConn) {
 	win_discard_input(fd, mut cs, win_discard_last)
 	w.close_conn(fd, mut cs)
