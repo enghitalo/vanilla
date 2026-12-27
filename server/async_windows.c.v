@@ -240,7 +240,7 @@ mut:
 	watches    []WinWatch        // by win_slot of the watched fd; empty until the first watch
 	parked     int               // armed deadlines, read + write (gates the sweep)
 	idle_ns    u64               // Limits.idle_ms() in ns; 0 = no idle deadlines
-	now        u64               // monotonic ns, read once per wake (only when a timeout is set) and reused by every arm and the sweep
+	now        u64               // monotonic ns, read once per wake (only when a timeout is set) and reused by the sweep and by the read and idle deadlines
 	next_sweep u64               // monotonic ns; the sweep is rate-limited to one scan per sweep interval
 	req_cap    int               // Limits.max_request_bytes, or its default
 	limits     Limits
@@ -1458,7 +1458,10 @@ fn (mut w WinWorker) flush(fd int, mut cs WinConn) int {
 			}
 			if n < 0 && win_would_block() && w.wait_writable(fd, mut cs) {
 				if w.limits.write_timeout_ms > 0 && cs.write_deadline == 0 {
-					cs.write_deadline = w.now + u64(w.limits.write_timeout_ms) * 1_000_000
+					// From now, not from w.now, which is older by what the handlers
+					// of this batch took: the client had nothing to read yet.
+					cs.write_deadline = time.sys_mono_now() +
+						u64(w.limits.write_timeout_ms) * 1_000_000
 					w.parked++
 				}
 				win_drop_sent(mut cs)
