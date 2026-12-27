@@ -1,0 +1,98 @@
+name: (Windows) HTTPS on IOCP
+
+# The only job that builds with `-d vanilla_tls` on Windows: every other one
+# compiles the TLS stub there. It runs the test_iocp_* functions of the TLS
+# suites, for changes to TLS, the suites and what is for Windows alone. A change
+# to code that the other systems run too (http1_1, static_assets) meets these
+# suites in the TLS jobs there.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'tls/**'
+      - 'iocp/**'
+      - 'core/**'
+      - '*/*windows*'
+      - 'server/tls_*'
+      - 'tests/tls_*'
+      - '.github/workflows/tls_on_windows.yml'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'tls/**'
+      - 'iocp/**'
+      - 'core/**'
+      - '*/*windows*'
+      - 'server/tls_*'
+      - 'tests/tls_*'
+      - '.github/workflows/tls_on_windows.yml'
+
+env:
+  # The release tarball and its sha256, which GitHub shows beside the file.
+  MBEDTLS_VERSION: 4.2.0
+  MBEDTLS_SHA256: 2bed9d713b4668f76553b097e72b8aa30bc8f112a940d7ae228d524bbde6ffea
+
+# As in build_test_examples_on_windows.yml: a new push to a pull request cancels
+# that PR's run still in progress; on main one run at a time goes on to its end,
+# and only the last one to come in is kept behind it.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  tls:
+    runs-on: windows-latest
+    name: tests/ (HTTPS on IOCP, -d vanilla_tls)
+    timeout-minutes: 20 # a liveness regression hangs a test instead of failing it
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up V
+        uses: vlang/setup-v@v1.7
+        with:
+          version-file: .v-version
+          clean: false # cleaning races ::add-matcher:: (vlang/setup-v#118, #370)
+      - name: Remove Vlang folder to avoid conflicts
+        shell: bash
+        run: |
+          rm -rfv vlang || true
+      # Static, and built by the gcc that builds the tests. The tarball has the
+      # generated sources in it, which a checkout of the tag lacks.
+      - name: Cache Mbed TLS ${{ env.MBEDTLS_VERSION }}
+        id: mbedtls-cache
+        uses: actions/cache@v4
+        with:
+          path: mbedtls
+          # A change to this file (the version, the hash, how it is built)
+          # builds it anew.
+          key: mbedtls-${{ env.MBEDTLS_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/tls_on_windows.yml') }}
+      - name: Build Mbed TLS ${{ env.MBEDTLS_VERSION }} from source
+        if: steps.mbedtls-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o mbedtls.tar.bz2 \
+            "https://github.com/Mbed-TLS/mbedtls/releases/download/mbedtls-$MBEDTLS_VERSION/mbedtls-$MBEDTLS_VERSION.tar.bz2"
+          echo "$MBEDTLS_SHA256  mbedtls.tar.bz2" | sha256sum -c
+          tar xjf mbedtls.tar.bz2
+          cmake -S "mbedtls-$MBEDTLS_VERSION" -B mbedtls-build -G Ninja \
+            -DCMAKE_C_COMPILER=gcc -DCMAKE_BUILD_TYPE=Release \
+            -DENABLE_TESTING=OFF -DENABLE_PROGRAMS=OFF -DGEN_FILES=OFF \
+            -DCMAKE_INSTALL_PREFIX="$(cygpath -m "$GITHUB_WORKSPACE/mbedtls")"
+          cmake --build mbedtls-build
+          cmake --install mbedtls-build
+      # gcc: takeover and core.queue_file are inert under tcc (#173). One command
+      # per suite, so that one that fails does not hide the others. Their client is
+      # V's net.openssl, on the OpenSSL that the runner has. The upstream default
+      # config has no MBEDTLS_THREADING_C: tls/ checks that the shim serializes the
+      # crypto calls of that build.
+      - name: tls/ and the TLS suites on IOCP
+        shell: bash
+        run: |
+          at="$(cygpath -m "$PWD/mbedtls")"
+          failed=0
+          for t in tls tests/tls_*_test.v; do
+            v -cc gcc -no-parallel -d vanilla_tls -d vanilla_expect_serialized_crypto \
+              -cflags "-I$at/include -L$at/lib" test "$t" || failed=1
+          done
+          exit $failed
