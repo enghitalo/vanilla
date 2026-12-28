@@ -785,15 +785,12 @@ fn check_slow_reader_parks_mid_file(backend server.IOBackend, ktls bool, same_wr
 // reaches a client that pauses before it reads, then the connection answers
 // the next request. With `pipelined`, that request is not sent afterwards but
 // behind the file: in the same write (1), or once the worker is mid-file and
-// parked (2). On userspace TLS the worker sends the file a chunk at a time,
-// so what it holds unsent stays far below the cap (appended whole, the body
-// would trip it: the connection closed after one write); on kTLS sendfile(2)
-// streams it. Either way a request behind the file is answered only once the
-// file is out: the plain path would read the rest of the file into the write
-// buffer to keep that order, and past the cap that closes the connection. Not
+// parked (2). On userspace TLS the worker sends the file a chunk at a time, so
+// what it holds unsent stays far below the cap; on kTLS sendfile(2) streams it.
+// Either way a request behind the file is answered only once the file is out. Not
 // under tcc, where the handler appends the body whole (the sendfile slot is
-// inert), so the cap applies; for the same reason there is no kqueue run of
-// it (no hand-off on an HTTPS connection there).
+// inert), so there is no file; for the same reason there is no kqueue run of it (no
+// hand-off on an HTTPS connection there).
 fn check_past_cap_file(backend server.IOBackend, ktls bool, pipelined int) ! {
 	$if tinyc {
 		return
@@ -867,7 +864,7 @@ fn ts_shutdown(h &vtest.Harness, grace_ms int) i64 {
 // tests/shutdown_drain_test.v.
 fn check_shutdown_waits_for_the_body(backend server.IOBackend, ktls bool) ! {
 	$if tinyc {
-		return // the handler appends the body whole, past the pending-write cap
+		return // the handler appends the body whole: there is no file
 	}
 	mut fx := ts_fixture('shutdown', false)!
 	defer {

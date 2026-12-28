@@ -18,9 +18,9 @@ module backend_epoll
 //     partial bytes are compacted to the front, and the whole batch goes out
 //     in ONE send;
 //   • backpressure — a batch that can't be sent in one go is parked and
-//     drained on EPOLLOUT (write_timeout guarded), never truncated; a peer
-//     that pipelines requests without reading responses is closed once its
-//     pending batch exceeds core.max_pending_write_bytes.
+//     drained on EPOLLOUT (write_timeout guarded), never truncated; with more
+//     than core.max_pending_write_bytes waiting, the peer's next request is
+//     neither read nor served until all of it is out.
 import core
 import epoll
 import http1_1.response
@@ -134,9 +134,6 @@ mut:
 	// handler appended its headers to write_buf and handed the body off via
 	// core.queue_file). file_fd is BORROWED (the asset table owns it) and is
 	// never closed here; file_off is advanced by the kernel as bytes go out.
-	// It stays set after the region was read into write_buf
-	// (materialise_file), until the flush that empties the buffer: pending_own
-	// reads it.
 	file_fd        int = -1
 	file_off       i64
 	file_remaining i64
@@ -171,7 +168,7 @@ mut:
 	no_sendfile bool
 	// held: a connection whose file region did not fit the socket when something
 	// was due behind it (its next request, a 100 Continue, a 413), or one with
-	// more than core.max_pending_write_bytes waiting when an upload was
+	// more than core.max_pending_write_bytes waiting when its next request was
 	// (send_file_first). It reads and answers nothing meanwhile (handle_readable):
 	// the worker loop serves it again once all that is out.
 	held bool
@@ -220,9 +217,9 @@ mut:
 	// starts in write_buf (start_body_drain). Everything before it answers
 	// earlier requests.
 	drain_off int
-	// On a taken-over connection: where the bytes HTTP/1.1 appended before the
-	// takeover end in write_buf (install_takeover). Read only while file_fd is
-	// set (pending_own).
+	// On a connection that is parked or taken over: where the bytes that were in
+	// write_buf by then end (drain_requests, install_takeover). 0 once write_buf
+	// is emptied. For pending_own.
 	http_end int
 	// On a taken-over connection that is parked: where the bytes its ConnHandler
 	// has not consumed yet start in read_buf (drain_takeover). 0 otherwise.
@@ -278,6 +275,9 @@ mut:
 	// uses it, so the request path never reads the clock itself.
 	now        u64
 	next_sweep u64 // monotonic ns; the sweep scans the table only once now >= this
+	// turn_sent is what the connection being served sent ahead of its next requests
+	// (file_ahead) since serve_conn began, over all the reads of its burst.
+	turn_sent i64
 	// The listener's local address, set once at startup: an untagged
 	// leftover fd is detached only if it is not a socket accepted on it
 	// (leftover_fd). listen_port is its TCP port; listen_uds is set for an
@@ -725,8 +725,8 @@ fn park_write(epoll_fd int, fd int, limits core.Limits, mut st PlainState, mut c
 // sent as waits. So the buffer stops growing at that cap, and the moves copy no
 // more bytes than were sent. With more than the cap waiting there is no move,
 // which would hold the worker for long (72 ms for 261 MB): such a buffer grows
-// little further, because whoever adds to it is cut (pending_own,
-// cut_slow_reader) or waits (start_body_drain).
+// little further, because whoever adds to it waits (drain_requests,
+// start_body_drain) or is cut (pending_own, cut_slow_reader).
 // A write that TLS has to retry may come from another address: Mbed TLS holds
 // the record, and only the length counts (tls_send).
 @[inline]
@@ -810,16 +810,16 @@ fn materialise_file(mut cs ConnState) bool {
 
 // send_file_first sends what the connection owes ahead of a file region an
 // earlier request queued, and the file, before anything else is appended: the
-// next pipelined request's answer (file_ahead), an upload's, which waits
-// behind too many bytes as well (start_body_drain), a 100 Continue (serve_conn)
-// or a 413 (refuse_large_request). The region keeps sendfile(2), where
-// materialise_file would read all of it into write_buf. Returns 1 when all of
-// it went out, -1 when the connection was closed or is now closing (the file
-// came up short: what it had goes out, then the close), and 0 when the
-// socket could not take it all: the connection is then held (ConnState.held)
-// and the worker loop resumes it from the writable edge that finishes the
-// file. The caller ends the read deadline of the request it holds back (the
-// file runs on write_timeout_ms), so a slow download does not reap it.
+// next pipelined request's answer (file_ahead), an upload's (start_body_drain),
+// a 100 Continue (serve_conn) or a 413 (refuse_large_request). The first two wait
+// behind too many bytes as well, with or without a file. The region keeps
+// sendfile(2), where materialise_file would read all of it into write_buf.
+// Returns 1 when all of it went out, -1 when the connection was closed or is now
+// closing (the file came up short: what it had goes out, then the close), and 0
+// when the socket could not take it all: the connection is then held
+// (ConnState.held) and the worker loop resumes it from the writable edge that
+// finishes the file. The caller ends the read deadline of the request it holds
+// back (the file runs on write_timeout_ms), so a slow download does not reap it.
 @[noinline]
 fn send_file_first(epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) int {
 	if !flush_batch(epoll_fd, fd, limits, active_conns, mut st, mut cs) || cs.close_after_flush {
@@ -832,18 +832,34 @@ fn send_file_first(epoll_fd int, fd int, limits core.Limits, active_conns &core.
 	return 1
 }
 
-// file_ahead puts a file region ahead of the next pipelined request's answer. A
-// small one is read into write_buf, while little waits there, so that a burst of
-// small files goes out in one send: 16 files of 1 KiB cost 2 to 3 us of CPU each,
-// and 17 to 20 when each is sent on its own. Between 64 and 256 KiB sendfile(2)
-// becomes the cheaper one. Returns what send_file_first does.
+// hold leaves all that the connection owes to its next writable event, which the
+// worker's next wait reports at once if the socket has room. Returns 0, as
+// send_file_first does.
+@[noinline]
+fn hold(epoll_fd int, fd int, limits core.Limits, mut st PlainState, mut cs ConnState) int {
+	park_write(epoll_fd, fd, limits, mut st, mut cs)
+	cs.held = true
+	return 0
+}
+
+// file_ahead puts what waits ahead of the next pipelined request's answer: a file
+// region, or more than core.max_pending_write_bytes. A small file is read into
+// write_buf, while little waits there, so that a burst of small files goes out in
+// one send: 16 files of 1 KiB cost 2 to 3 us of CPU each, and 17 to 20 when each is
+// sent on its own. Between 64 and 256 KiB sendfile(2) becomes the cheaper one.
+// Once a burst has sent that cap here (PlainState.turn_sent), the connection is held
+// before it is known whether the socket takes the rest: a client that reads as fast
+// as it is answered always makes room, and its burst would keep the worker from
+// every other connection until its end. Returns what send_file_first does.
 @[noinline]
 fn file_ahead(epoll_fd int, fd int, limits core.Limits, active_conns &core.Counter, mut st PlainState, mut cs ConnState) int {
 	waits := i64(cs.write_buf.len - cs.write_off)
 	if cs.file_remaining > small_file_max
 		|| waits + cs.file_remaining > small_files_wait_max {
-		// Not up to core.max_pending_write_bytes: the head of the next answer would
-		// go past it, and close the connection (drain_requests).
+		st.turn_sent += waits + cs.file_remaining
+		if st.turn_sent > core.max_pending_write_bytes {
+			return hold(epoll_fd, fd, limits, mut st, mut cs)
+		}
 		return send_file_first(epoll_fd, fd, limits, active_conns, mut st, mut cs)
 	}
 	if materialise_file(mut cs) {
@@ -906,7 +922,7 @@ fn flush_batch(epoll_fd int, fd int, limits core.Limits, active_conns &core.Coun
 	// request regrows it (#279). Handlers take vbytes views of `out` instead.
 	cs.write_buf.clear()
 	cs.write_off = 0
-	cs.file_fd = -1 // borrowed — never closed here
+	cs.http_end = 0
 	end_write_wait(mut st, mut cs)
 	if cs.close_after_flush {
 		close_drained(epoll_fd, fd, active_conns, mut st, mut cs)
@@ -1130,7 +1146,7 @@ fn handle_writable_plain(epoll_fd int, fd int, known &ConnState, active_conns &c
 	}
 	cs.write_buf.clear()
 	cs.write_off = 0
-	cs.file_fd = -1 // borrowed — never closed here
+	cs.http_end = 0
 	end_write_wait(mut st, mut cs)
 	// A closing connection (begin_close) and this was the last, backpressured
 	// chunk of its reply: the response is fully out, so close.

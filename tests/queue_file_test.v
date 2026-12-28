@@ -4,9 +4,8 @@
 // (which steps keep a region, which calls may queue one) is in
 // tests/backend_behaviors_test.v, and the interim 100 Continue behind a
 // region in tests/expect_100_file_test.v. Here, what happens to the bytes:
-//   * a 24 MiB file goes out and the connection lives on: its body never
-//     enters the write buffer, whose pending cap (core.max_pending_write_bytes,
-//     8 MiB) would close the connection after it;
+//   * a 24 MiB file goes out and the connection lives on, though the body is
+//     three times what may wait to be sent (core.max_pending_write_bytes);
 //   * a region that starts and ends off any page or chunk boundary (a Range),
 //     through a socket that takes it a few KiB at a time: every send that
 //     stops midway resumes where it stopped;
@@ -256,11 +255,9 @@ fn qf_len_reached(n int) fn (acc []u8) bool {
 }
 
 // check_large_file_keeps_connection: GET /whole, then GET / on the same
-// connection. The 24 MiB body is three times the write buffer's pending cap:
-// copied through the buffer it would end the connection after the first
-// response (the worker's rule for a peer that does not read), so the second
-// answer proves the body went out as a file. Byte-exact, which also covers
-// every resume of a send that the socket stopped midway.
+// connection. The 24 MiB body is three times the cap on what waits to be sent.
+// Byte-exact, which also covers every resume of a send that the socket stopped
+// midway.
 fn check_large_file_keeps_connection(backend server.IOBackend) ! {
 	accepted := &core.Counter{}
 	mut want := qf_want(qf_get_whole)
